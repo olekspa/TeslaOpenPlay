@@ -4,19 +4,23 @@ TeslaOpenPlay is a self-hosted, touch-friendly media browser for watching while 
 
 ## Run locally
 
-Install Node.js 22.12 or later and Python 3.12 or later. From the repository root:
+Install Node.js 22.12 or later and Python 3.12 or later. From the repository root, run `npm ci` and then set up Python for your platform.
+
+Linux and macOS
 
 ```sh
-npm ci
-python -m venv .venv
-# Linux and macOS
+python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-youtube.txt
-# Windows PowerShell
-.\.venv\Scripts\python.exe -m pip install -r requirements-youtube.txt
-npm run dev
 ```
 
-Open [the local development page](http://127.0.0.1:5173). Set `JELLYFIN_URL` in the shell before starting if Jellyfin is on another machine. The default is `http://127.0.0.1:8096`. Jellyfin supports password sign-in and Quick Connect. OpenPlay configures yt-dlp to use Node.js for YouTube extraction. The Python requirements include yt-dlp's EJS package. See [yt-dlp's runtime and EJS setup](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+Windows PowerShell
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-youtube.txt
+```
+
+Run `npm run dev` and open the local development page. Set `JELLYFIN_URL` in the shell before starting if Jellyfin is on another machine. The default is `http://127.0.0.1:8096`. Jellyfin supports password sign-in and Quick Connect. OpenPlay configures yt-dlp to use Node.js for YouTube extraction. The Python requirements include yt-dlp's EJS package. [Local development page](http://127.0.0.1:5173) · [yt-dlp runtime and EJS setup](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
 ```sh
 npm test
@@ -26,6 +30,17 @@ npm start
 ```
 
 The built app listens at `http://127.0.0.1:8787` by default. The configuration template lists environment variables. Export them from your shell or use a Node environment-file launcher. Keep real credentials in your runtime or Jellyfin account.
+
+## Run the production container
+
+```sh
+docker build --pull --tag tesla-open-play .
+docker run --rm --init --read-only --tmpfs /tmp -p 127.0.0.1:8787:8787 tesla-open-play
+```
+
+Open [the local app](http://127.0.0.1:8787). For Jellyfin, pass `-e JELLYFIN_URL=...` before the image name, using an address reachable from inside the container. If both apps run in Docker, connect them to the same Docker network and use Jellyfin's service name. On Docker Desktop, `http://host.docker.internal:8096` reaches a Jellyfin server on the host.
+
+The container includes direct YouTube and Jellyfin playback support, serves a prebuilt frontend, and runs as an unprivileged user. The experimental Firefox capture adapter uses the separate Linux setup described below.
 
 ## Playback paths
 
