@@ -18,6 +18,9 @@ test('Jellyfin HLS accepts either UUID spelling and retains item and origin cont
 
 test('authenticated proxy, session and SponsorBlock contracts', async t => {
   let seenRange, seenAuth, seenMediaQuery, approved = false;
+  let holdQuickConnect = false;
+  const quickConnectStarted = Promise.withResolvers();
+  const finishQuickConnect = Promise.withResolvers();
   let playbackCount = 0;
   let playbackDevice;
   const stopped = [];
@@ -37,7 +40,13 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
       return res.end();
     }
     if(req.url.startsWith('/Users/AuthenticateByName')) return res.end(JSON.stringify({AccessToken:'test-secret',User:{Id:'user1',Name:'Test'}}));
-    if(req.url === '/QuickConnect/Initiate') return res.end(JSON.stringify({ Code: '123456', Secret: 'upstream-secret' }));
+    if (req.url === '/QuickConnect/Initiate') {
+      if (holdQuickConnect) {
+        quickConnectStarted.resolve();
+        await finishQuickConnect.promise;
+      }
+      return res.end(JSON.stringify({ Code: '123456', Secret: 'upstream-secret' }));
+    }
     if(req.url === '/QuickConnect/Connect?secret=upstream-secret') return res.end(JSON.stringify({ Authenticated: approved }));
     if(req.url === '/Users/AuthenticateWithQuickConnect') {
       const chunks = [];
@@ -187,7 +196,7 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   const sponsors=await (await fetch(base+'/api/youtube/sponsors/abcdefghijk')).json(); assert.equal(sponsors.segments.length,1);
   await fetch(base+'/api/jellyfin/logout',{method:'POST',headers:{cookie}}); assert.equal((await fetch(base+'/api/jellyfin/me',{headers:{cookie}})).status,401);
   const quick = (action, body) => fetch(base + '/api/jellyfin/quick-connect/' + action, {
-    method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body),
+    method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body), signal:AbortSignal.timeout(5000),
   });
   const challenge = await (await quick('start', {})).json();
   assert.equal(challenge.code,'123456');
@@ -199,4 +208,18 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   const quickCookie = loggedIn.headers.get('set-cookie').split(';')[0];
   assert.equal((await fetch(base+'/api/jellyfin/me',{headers:{cookie:quickCookie}})).status,200);
   assert.equal((await quick('poll',{handle:challenge.handle})).status,410);
+  await Promise.all(Array.from({ length: 63 }, async () => {
+    const response = await quick('start', {});
+    assert.equal(response.status, 200);
+    await response.body.cancel();
+  }));
+  holdQuickConnect = true;
+  const lastChallenge = quick('start', {});
+  try {
+    await quickConnectStarted.promise;
+    assert.equal((await quick('start', {})).status, 429);
+  } finally {
+    finishQuickConnect.resolve();
+  }
+  assert.equal((await lastChallenge).status, 200);
 });

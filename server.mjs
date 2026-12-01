@@ -23,6 +23,8 @@ if (localCapture && (host !== '127.0.0.1' || !Number.isInteger(capturePort) || c
 const sessions = new Map();
 const quickConnect = new Map();
 const quickConnectTTL = 5 * 60 * 1000;
+const maxQuickConnect = 64;
+let startingQuickConnect = 0;
 const sessionIdleMs = 24 * 60 * 60 * 1000;
 const maxSessions = 64;
 const maxBodyBytes = 32 * 1024;
@@ -135,7 +137,10 @@ async function releaseMedia(session, key) {
   if (!response.ok) throw new Error('Jellyfin did not confirm encoding cleanup.');
 }
 
-setInterval(() => expireEntries(sessions), 60_000).unref();
+setInterval(() => {
+  expireEntries(sessions);
+  expireEntries(quickConnect);
+}, 60_000).unref();
 
 function catalogueCards(session, items) {
   session.catalogue ??= new Map();
@@ -210,18 +215,29 @@ async function route(req, res) {
     return send(res, 200, { secureContext: Boolean(req.socket.encrypted) || host === '127.0.0.1' || host === 'localhost', webCodecs: 'browser-detected', canvasRenderer: true, localCapture, signedInYoutube, notes: ['WebCodecs decode mode depends on the browser and codec.', 'No <video> element is used by the custom renderer.'] });
   }
   if (url.pathname === '/api/jellyfin/quick-connect/start' && req.method === 'POST') {
-    const now = Date.now();
     expireEntries(quickConnect);
-    if (quickConnect.size >= 64) return send(res, 429, { error: 'Too many pending codes. Try again in a few minutes.' });
-    const deviceId = randomBytes(12).toString('hex');
-    const headers = { 'Authorization': authHeader({ deviceId }) };
-    const challenge = await requestJson(`${jellyfinBase}/QuickConnect/Initiate`, { method: 'POST', headers });
-    if (!/^[a-z0-9]{6}$/i.test(challenge.Code || '') || !challenge.Secret) {
-      return send(res, 502, { error: 'Jellyfin returned an invalid Quick Connect code.' });
+    if (quickConnect.size + startingQuickConnect >= maxQuickConnect) {
+      return send(res, 429, { error: 'Too many pending codes. Try again in a few minutes.' });
     }
-    const handle = randomBytes(24).toString('base64url');
-    quickConnect.set(handle, { secret: challenge.Secret, deviceId, expires: now + quickConnectTTL, polling: false });
-    return send(res, 200, { code: challenge.Code, handle, expiresIn: quickConnectTTL / 1000 });
+    startingQuickConnect++;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once('close', cancel);
+    try {
+      const deviceId = randomBytes(12).toString('hex');
+      const headers = { 'Authorization': authHeader({ deviceId }) };
+      const challenge = await requestJson(`${jellyfinBase}/QuickConnect/Initiate`, { method: 'POST', headers, signal: controller.signal });
+      if (res.destroyed) return;
+      if (!/^[a-z0-9]{6}$/i.test(challenge.Code || '') || !challenge.Secret) {
+        return send(res, 502, { error: 'Jellyfin returned an invalid Quick Connect code.' });
+      }
+      const handle = randomBytes(24).toString('base64url');
+      quickConnect.set(handle, { secret: challenge.Secret, deviceId, expires: Date.now() + quickConnectTTL, polling: false });
+      return send(res, 200, { code: challenge.Code, handle, expiresIn: quickConnectTTL / 1000 });
+    } finally {
+      res.off('close', cancel);
+      startingQuickConnect--;
+    }
   }
   if (url.pathname === '/api/jellyfin/quick-connect/poll' && req.method === 'POST') {
     const { handle } = await readJson(req, 512);
