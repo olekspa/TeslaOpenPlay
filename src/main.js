@@ -645,11 +645,12 @@ function leaveJellyfin() {
   return releaseJellyfin();
 }
 
-window.addEventListener('pagehide', () => {
+function suspendBackgroundPlayback() {
   ++playbackRequest;
   if (jellyfinItem) {
     cancelJellyfinWait();
-    void player.pause();
+    if (player.playing || playbackState === 'loading') void player.pause();
+    player.discardPreparedAudio();
     void releaseJellyfin().catch(() => {});
   } else if (youtube.session) {
     youtube.suspendForPageHide();
@@ -658,7 +659,12 @@ window.addEventListener('pagehide', () => {
   } else {
     player.discardPreparedAudio();
   }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) suspendBackgroundPlayback();
 });
+window.addEventListener('pagehide', suspendBackgroundPlayback);
 
 function addJellyfinCards(grid, items, path) {
   for (const item of items) {

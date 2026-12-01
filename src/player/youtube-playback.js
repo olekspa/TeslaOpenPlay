@@ -63,8 +63,12 @@ export class YouTubePlayback {
       void this.player.stop();
       return;
     }
-    // An in-flight Firefox control may still need its regular serialized cleanup.
-    if (this.sourceOwned) return;
+    // Opening Firefox may have started the source before a capture lease exists.
+    // Cancel the selection and let its queued control finish before stopping it.
+    if (this.sourceOwned) {
+      void this.stop().catch(error => { if (!this.session) this.message(error.message); });
+      return;
+    }
     if (this.mode === 'direct' && this.session?.started && this.player.playing) {
       void this.player.pause();
     } else if (this.mode === 'starting' || (this.mode === 'direct' && !this.session?.started)) {

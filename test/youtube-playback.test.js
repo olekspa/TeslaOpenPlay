@@ -258,3 +258,18 @@ test('page exit leaves Firefox cleanup to the viewer lease', async () => {
   await playback.stop();
   assert.ok(!calls.some(call => call[0] === 'capture:stop'));
 });
+
+test('page exit cancels an opening Firefox source and stops it after its pending command', async () => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { playback, calls } = fixture({ start() { started.resolve(); return finish.promise; } });
+  const selected = playback.select(first, { firefox: true });
+  await started.promise;
+  playback.suspendForPageHide();
+  assert.equal(playback.mode, 'idle');
+  assert.ok(!calls.some(call => call[0] === 'capture:stop'));
+  finish.resolve();
+  await Promise.all([selected, playback.pending]);
+  assert.equal(playback.sourceOwned, false);
+  assert.deepEqual(calls.filter(call => ['capture:stop', 'begin'].includes(call[0])), [['capture:stop']]);
+});
