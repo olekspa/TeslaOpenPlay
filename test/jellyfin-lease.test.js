@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
-test('abandoned Jellyfin grants stop only started encodings, and logout stops the active grant', { timeout: 12000 }, async t => {
+test('Jellyfin transfers stay open on progress and abandoned grants release resources', { timeout: 16000 }, async t => {
   const item = 'a'.repeat(32);
   const directItem = 'b'.repeat(32);
   const startedStops = [];
@@ -22,9 +22,22 @@ test('abandoned Jellyfin grants stop only started encodings, and logout stops th
       return json({ MediaSources: [{ Id: 'direct', Container: 'mp4', SupportsDirectPlay: true }] });
     }
     if (url.pathname === '/Videos/' + directItem + '/stream') {
-      res.writeHead(206, { 'content-type': 'video/mp4', 'content-range': 'bytes 0-9/10' });
-      if (req.headers.range === 'bytes=0-9') {
-        res.write('x');
+      const range = req.headers.range;
+      if (range === 'bytes=30-31') return;
+      res.writeHead(206, { 'content-type': 'video/mp4' });
+      if (range === 'bytes=0-9' || range === 'bytes=10-13') {
+        res.write('a');
+        let index = 0;
+        const timer = setInterval(() => {
+          if (range === 'bytes=0-9') res.write('x');
+          else if (++index === 3) res.end('d');
+          else res.write('abcd'[index]);
+        }, 550);
+        res.on('close', () => clearInterval(timer));
+        return;
+      }
+      if (range === 'bytes=20-21') {
+        res.write('a');
         return;
       }
       return res.end('fixture');
@@ -46,7 +59,7 @@ test('abandoned Jellyfin grants stop only started encodings, and logout stops th
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   const child = spawn(process.execPath, ['server.mjs', '--api-only'], {
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), OPENPLAY_HLS_IDLE_MS: '1200',
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), OPENPLAY_HLS_IDLE_MS: '1200', OPENPLAY_DIRECT_IDLE_MS: '1200',
       JELLYFIN_URL: 'http://127.0.0.1:' + jellyfin.address().port },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -88,6 +101,15 @@ test('abandoned Jellyfin grants stop only started encodings, and logout stops th
   const reopenedDirect = await negotiateDirect();
   assert.equal(await (await get(reopenedDirect.streamUrl)).text(), 'fixture');
   assert.equal(startedStops.length, 1, 'Direct grant needs no encoder stop');
+  const directRange = range => fetch(base + reopenedDirect.streamUrl, { headers: { cookie, range } });
+  const progressing = await directRange('bytes=10-13');
+  assert.equal(progressing.status, 206);
+  assert.equal(await progressing.text(), 'abcd', 'Steady response outlives its idle timeout');
+  const stalled = await directRange('bytes=20-21');
+  assert.equal(stalled.status, 206);
+  await assert.rejects(stalled.text(), { name: 'TypeError' });
+  assert.equal((await directRange('bytes=30-31')).status, 504);
+
 
   const resumed = await negotiate();
   assert.match(await (await get(resumed.streamUrl)).text(), /^#EXTM3U/);

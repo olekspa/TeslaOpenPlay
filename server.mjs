@@ -3,7 +3,7 @@ import { createJellyfinHls, jellyfinHlsRoute, jellyfinQuality, rewriteJellyfinPl
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +28,7 @@ const maxQuickConnect = 64;
 let startingQuickConnect = 0;
 const sessionIdleMs = 24 * 60 * 60 * 1000;
 const mediaIdleMs = Math.min(30 * 60_000, Math.max(1000, Number(process.env.OPENPLAY_MEDIA_IDLE_MS ?? process.env.OPENPLAY_HLS_IDLE_MS) || 5 * 60_000));
+const directMediaIdleMs = Math.min(300_000, Math.max(1000, Number(process.env.OPENPLAY_DIRECT_IDLE_MS) || 60_000));
 const maxSessions = 64;
 const encodingStops = [];
 let activeEncodingStops = 0;
@@ -540,11 +541,17 @@ async function route(req, res) {
       stream.activeReads++;
       if (hls) stream.started = true;
     }
+    const directIdle = hls ? null : setTimeout(() => {
+      controller.abort(new DOMException('Jellyfin media idle timeout.', 'TimeoutError'));
+    }, directMediaIdleMs).unref();
     res.once('close', () => {
+      clearTimeout(directIdle);
       if (readsMedia && --stream.activeReads === 0) stream.idleSince = Date.now();
       controller.abort();
     });
-    const signal = AbortSignal.any([controller.signal, stream.controller.signal, AbortSignal.timeout(hls ? 70_000 : 60_000)]);
+    const signals = [controller.signal, stream.controller.signal];
+    if (hls) signals.push(AbortSignal.timeout(70_000));
+    const signal = AbortSignal.any(signals);
     let upstream;
     try {
       upstream = await fetch(streamUrl, { method: req.method, headers, redirect: 'manual', signal });
@@ -552,6 +559,7 @@ async function route(req, res) {
       if (stream.controller.signal.aborted && !res.destroyed) return send(res, 410, { error: 'This playback session has ended.' });
       throw error;
     }
+    directIdle?.refresh();
     if (upstream.status >= 300 && upstream.status < 400) {
       await upstream.body?.cancel();
       return send(res, 502, { error: 'Jellyfin returned a media redirect that OpenPlay cannot proxy.' });
@@ -567,7 +575,18 @@ async function route(req, res) {
     res.writeHead(upstream.status, responseHeaders);
     if (req.method === 'HEAD' || !upstream.body) return res.end();
     try {
-      await pipeline(Readable.fromWeb(upstream.body), res);
+      const body = Readable.fromWeb(upstream.body);
+      if (!directIdle) {
+        await pipeline(body, res);
+      } else {
+        const activity = new Transform({
+          transform(chunk, _encoding, callback) {
+            directIdle.refresh();
+            callback(null, chunk);
+          },
+        });
+        await pipeline(body, activity, res, { signal });
+      }
     } catch (error) {
       if (!controller.signal.aborted) throw error;
     }
