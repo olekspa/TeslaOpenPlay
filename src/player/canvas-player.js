@@ -262,8 +262,11 @@ export class CanvasPlayer {
       const when = base + relative - start;
       const offset = Math.max(0, start - relative, this.audio.currentTime - when);
       if (offset >= item.buffer.duration) continue;
-      const node = this.audio.createBufferSource(); node.buffer = item.buffer; node.connect(this.audio.destination);
-      node.onended = () => this.nodes.delete(node); this.nodes.add(node);
+      const node = this.audio.createBufferSource();
+      node.buffer = item.buffer;
+      this.nodes.add(node);
+      node.onended = () => this.releaseAudioNode(node);
+      node.connect(this.audio.destination);
       const begin = Math.max(when, this.audio.currentTime);
       node.start(begin, offset);
       audioEnd = Math.max(audioEnd, begin + item.buffer.duration - offset);
@@ -367,6 +370,11 @@ export class CanvasPlayer {
     this.preparedAudio = this.audio;
     this.audio = null;
   }
+  releaseAudioNode(node) {
+    this.nodes.delete(node);
+    node.onended = null;
+    node.disconnect();
+  }
   async stop({ keepAudio = false } = {}) {
     ++this.generation;
     this.playing = false;
@@ -386,8 +394,10 @@ export class CanvasPlayer {
     this.audio = null;
     this.releaseBrowserAudio(this.browserAudio);
     this.browserAudio = null;
-    for (const node of this.nodes) { try { node.stop(); } catch {} }
-    this.nodes.clear();
+    for (const node of this.nodes) {
+      this.releaseAudioNode(node);
+      try { node.stop(); } catch {}
+    }
     for (const input of this.inputs.splice(0)) input.dispose();
     if (audio && audio.state !== 'closed') audio.close().catch(() => {});
   }

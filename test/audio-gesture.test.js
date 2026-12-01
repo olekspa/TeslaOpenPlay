@@ -73,6 +73,43 @@ test('Stop returns even when the browser has not finished closing audio', async 
   assert.equal(player.audio, null);
 });
 
+test('finished and stopped audio sources detach even when reusing the AudioContext', async () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  const sources = [];
+  const context = player.audio = {
+    state: 'running', currentTime: 0, destination: {},
+    createBufferSource() {
+      const source = {
+        connected: false, stopped: false,
+        connect() { this.connected = true; },
+        disconnect() { this.connected = false; },
+        start() {},
+        stop() { this.stopped = true; },
+      };
+      sources.push(source);
+      return source;
+    },
+  };
+  player.metrics = {};
+  const buffer = { duration: 0.5 };
+  await player.scheduleAudio([{ timestamp: 0, buffer }, { timestamp: 0.5, buffer }], 0, 0, 0, player.generation);
+  const [ended, queued] = sources;
+  assert.equal(ended.connected, true);
+  assert.equal(queued.connected, true);
+  ended.onended();
+  assert.equal(ended.connected, false);
+  assert.equal(ended.onended, null);
+  assert.equal(player.nodes.size, 1);
+
+  await player.stop({ keepAudio: true });
+  assert.equal(player.preparedAudio, context);
+  assert.equal(queued.connected, false);
+  assert.equal(queued.stopped, true);
+  assert.equal(queued.onended, null);
+  assert.equal(ended.stopped, false);
+  assert.equal(player.nodes.size, 0);
+});
+
 test('Stop releases the startup watchdog while audio resume is still pending', async t => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
   const cleared = t.mock.method(globalThis, 'clearTimeout');
