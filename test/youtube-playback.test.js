@@ -1,0 +1,142 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fetchYouTubeMedia, YouTubePlayback } from '../src/player/youtube-playback.js';
+
+const first = { id: 'abcdefghijk', title: 'First video' };
+const second = { id: 'lmnopqrstuv', title: 'Second video' };
+const rejected = () => Object.assign(new Error('Media refused'), { code: 'YOUTUBE_MEDIA_REJECTED' });
+
+function fixture({ resolve, open, available = true, start, positionConfirmed = true } = {}) {
+  const calls = [];
+  const messages = [];
+  const player = {
+    position: 0,
+    async stop(options) { calls.push(['player:stop', options]); },
+    async pause() { calls.push(['player:pause']); },
+  };
+  let requests = 0;
+  const playback = new YouTubePlayback({
+    player,
+    async api(url, options) {
+      if (url.includes('/sponsors/')) return { segments: [{ segment: [1, 2], category: 'sponsor' }] };
+      requests++;
+      calls.push(['resolve', url.split('/').at(-1)]);
+      return resolve ? resolve(options) : { streamUrl: '/media/' + requests, duration: 100 };
+    },
+    capture: {
+      available: async () => available,
+      async open(item, at) { calls.push(['capture:open', item.id, at]); await open?.(); },
+      async play(id, at) { calls.push(['capture:play', id, at]); return { sourcePlaying: true, positionConfirmed }; },
+      async start() { calls.push(['capture:start']); await start?.(); },
+      async stop() { calls.push(['capture:stop']); return { sourcePaused: true }; },
+    },
+    begin: (title, url, options) => calls.push(['begin', url, options]),
+    message: text => messages.push(text),
+    update() {},
+  });
+  return { playback, player, calls, messages };
+}
+
+test('direct playback is selected even when capture is available', async () => {
+  const { playback, calls } = fixture();
+  await playback.select(first);
+  assert.equal(playback.mode, 'direct');
+  assert.deepEqual(calls.map(call => call[0]), ['player:stop', 'resolve', 'begin']);
+  assert.deepEqual(calls.at(-1)[2].sponsors, [{ segment: [1, 2], category: 'sponsor' }]);
+  assert.ok(calls.at(-1)[2].startupMs <= 18_000);
+  assert.equal(calls.at(-1)[2].browserAudio, false);
+});
+
+test('separate YouTube audio starts with native browser output', async () => {
+  const { playback, calls } = fixture({
+    resolve: () => ({ streamUrl: '/video', audioUrl: '/audio', duration: 100 }),
+  });
+  await playback.select(first);
+  assert.equal(calls.at(-1)[2].browserAudio, true);
+});
+
+test('resolver failure falls back once, and capture playback failure cleans it up', async () => {
+  const { playback, calls } = fixture({ resolve() { throw new Error('No usable source'); } });
+  await playback.select(first);
+  assert.equal(playback.mode, 'capture');
+  assert.equal(calls.at(-1)[1], '/capture/index.m3u8');
+  assert.ok(playback.handlePlayerError(new Error('Playlist failed')));
+  await playback.pending;
+  assert.equal(playback.mode, 'failed');
+  assert.equal(calls.filter(call => call[0] === 'capture:open').length, 1);
+  assert.equal(calls.at(-1)[0], 'capture:stop');
+});
+
+test('rejected media refreshes only once and passes the last position to fallback', async () => {
+  const { playback, player, calls, messages } = fixture({ positionConfirmed: false });
+  await playback.select(first);
+  playback.markFrame();
+  player.position = 37.5;
+  assert.ok(playback.handlePlayerError(rejected()));
+  await playback.pending;
+  assert.equal(calls.at(-1)[1], '/media/2');
+  assert.equal(calls.at(-1)[2].startAt, 37.5);
+  assert.ok(playback.handlePlayerError(rejected()));
+  await playback.pending;
+  assert.deepEqual(calls.find(call => call[0] === 'capture:open'), ['capture:open', first.id, 37.5]);
+  assert.equal(calls.filter(call => call[0] === 'resolve').length, 2);
+  assert.match(messages.at(-1), /resume position could not be confirmed/);
+});
+
+test('mid-play congestion does not start capture, and unavailable capture preserves direct errors', async () => {
+  const { playback, calls, messages } = fixture({ available: false });
+  await playback.select(first);
+  playback.markFrame();
+  assert.equal(playback.handlePlayerError(new Error('Network stalled')), false);
+  assert.ok(playback.handlePlayerError(rejected()));
+  await playback.pending;
+  assert.ok(playback.handlePlayerError(rejected()));
+  await playback.pending;
+  assert.equal(playback.mode, 'failed');
+  assert.equal(messages.at(-1), 'Media refused');
+  assert.equal(calls.some(call => call[0] === 'capture:open'), false);
+});
+
+test('Stop waits for a late capture start and cleans up without starting the canvas', async () => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { playback, calls } = fixture({
+    resolve() { throw new Error('Media refused'); },
+    start() { started.resolve(); return finish.promise; },
+  });
+  const selected = playback.select(first);
+  await started.promise;
+  const stopped = playback.stop();
+  finish.resolve();
+  await Promise.all([selected, stopped]);
+  assert.equal(playback.mode, 'idle');
+  assert.equal(calls.at(-1)[0], 'capture:stop');
+  assert.equal(calls.some(call => call[0] === 'begin'), false);
+});
+
+test('a replacement waits for late Firefox navigation and cleanup before taking over', async () => {
+  const opened = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { playback, calls } = fixture({ open() { opened.resolve(); return finish.promise; } });
+  const selected = playback.select(first, { firefox: true });
+  await opened.promise;
+  const next = playback.select(second);
+  finish.resolve();
+  await Promise.all([selected, next]);
+  assert.equal(playback.mode, 'direct');
+  assert.deepEqual(calls.slice(-3).map(call => call[0]), ['capture:stop', 'resolve', 'begin']);
+  assert.equal(calls.some(call => call[0] === 'capture:play'), false);
+});
+
+test('known live video starts capture without resolving VOD media', async () => {
+  const { playback, calls } = fixture();
+  await playback.select({ ...first, live: true });
+  assert.equal(playback.mode, 'capture');
+  assert.equal(calls.some(call => call[0] === 'resolve'), false);
+});
+
+test('media fetch labels expired opaque URLs and preserves normal range responses', async t => {
+  t.mock.method(globalThis, 'fetch', async url => new Response(null, { status: url.endsWith('expired') ? 404 : 206 }));
+  await assert.rejects(fetchYouTubeMedia('/media/expired'), { code: 'YOUTUBE_MEDIA_REJECTED' });
+  assert.equal((await fetchYouTubeMedia('/media/video')).status, 206);
+});

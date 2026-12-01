@@ -1,0 +1,125 @@
+"""Run a bounded OpenPlay browser-capture test on the configured capture host.
+
+The signed-in browser container and its PulseAudio service must already exist.
+The generated rolling HLS lives in the container's /dev/shm, not on disk.
+This is a local diagnostic; it does not configure a service or remote access.
+"""
+import argparse
+import os
+import re
+import secrets
+import pathlib
+import subprocess
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--duration', type=int, default=90)
+parser.add_argument('--run-id', default=None)
+parser.add_argument('--lease-seconds', type=int, default=0)
+parser.add_argument('--quality', choices=('360p15', '720p15', '720p30'), default='720p30')
+parser.add_argument('--video-id', default=None)
+args = parser.parse_args()
+if not 10 <= args.duration <= 28800:
+    parser.error('duration must be between 10 and 28800 seconds')
+run_id = args.run_id or secrets.token_hex(16)
+if not re.fullmatch(r'[0-9a-f]{32}', run_id):
+    parser.error('run-id must be 32 lowercase hexadecimal characters')
+if args.lease_seconds and not 10 <= args.lease_seconds <= 300:
+    parser.error('lease-seconds must be zero or between 10 and 300')
+if args.video_id is not None and not re.fullmatch(r'[A-Za-z0-9_-]{11}', args.video_id):
+    parser.error('invalid video-id')
+vm_local = os.environ.get('OPENPLAY_VM_LOCAL') == '1'
+if vm_local and os.name == 'nt':
+    parser.error('VM-local mode requires the Linux VM')
+ssh = (['bash', '-c'] if vm_local else
+       ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '--',
+        os.environ.get('OPENPLAY_CAPTURE_SSH_TARGET', 'openplay-capture')])
+remote = '' if vm_local else os.environ.get('OPENPLAY_CAPTURE_SSH_HOP', '').strip()
+if remote:
+    remote += ' '
+container = 'docker exec --user 1000:1000 '
+# The marker in argv lets the adapter verify PID ownership before a signal.
+argv = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+        '-init_hw_device', 'vaapi=va:/dev/dri/renderD128', '-filter_hw_device', 'va',
+        '-f', 'x11grab', '-video_size', '1280x720', '-framerate', ('30' if args.quality == '720p30' else '15'), '-i', ':0.0',
+        '-f', 'pulse', '-i', 'null.monitor', '-t', str(args.duration),
+        '-vf', ('format=nv12,hwupload' if args.quality.startswith('720p') else 'scale=640:360,format=nv12,hwupload'), '-c:v', 'h264_vaapi',
+        '-qp', '24', '-g', ('60' if args.quality == '720p30' else '30'), '-keyint_min', ('60' if args.quality == '720p30' else '30'), '-sc_threshold', '0',
+        '-c:a', 'aac', '-b:a', '96k', '-metadata', 'comment=openplay-'+run_id,
+        '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
+        '-hls_delete_threshold', '12',
+        '-hls_flags', 'delete_segments+independent_segments+temp_file',
+        '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
+        '-hls_segment_filename', '/dev/shm/openplay-live/seg%05d.m4s',
+        '/dev/shm/openplay-live/index.m3u8']
+pause_script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
+wrapper = f'''import ctypes, os, re, signal, subprocess, sys, time
+directory = '/dev/shm/openplay-live'
+os.makedirs(directory, exist_ok=True)
+pidfile = directory + '/run-{run_id}.pid'
+lease = directory + '/lease-{run_id}'
+source_file = directory + '/source-{run_id}'
+ttl = {args.lease_seconds}
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+if ttl:
+    open(lease, 'a').close()
+    os.utime(lease, None)
+video_id = {args.video_id!r}
+if video_id is not None:
+    with open(source_file, 'w') as f:
+        f.write(video_id)
+expected_parent = os.getpid()
+def stop_if_parent_dies():
+    # The container supervisor is single-threaded. Fail closed if Linux cannot
+    # arrange a signal for the encoder when this supervisor unexpectedly exits.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+        os._exit(126)
+    if os.getppid() != expected_parent:
+        os._exit(126)
+
+proc = subprocess.Popen({argv!r}, preexec_fn=stop_if_parent_dies)
+with open(pidfile, 'w') as f:
+    f.write(str(proc.pid))
+lease_expired = False
+try:
+    while proc.poll() is None:
+        if ttl:
+            try:
+                expired = time.time() - os.path.getmtime(lease) > ttl
+            except FileNotFoundError:
+                expired = True
+            if expired:
+                lease_expired = True
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                break
+        time.sleep(1)
+finally:
+    try:
+        with open(source_file) as f:
+            video_id = f.read(12)
+        if re.fullmatch(r'[A-Za-z0-9_-]{{11}}', video_id):
+            # On abandoned-viewer cleanup, Firefox may register its media
+            # session slightly late. Retry only the same selected video.
+            for attempt in range(5 if lease_expired else 1):
+                result = subprocess.run([sys.executable, '-', 'pause-matching', video_id], input={pause_script!r},
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+                if result.returncode == 0 and result.stdout.strip() == b'ok':
+                    break
+                if lease_expired and attempt < 4:
+                    time.sleep(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for path in (pidfile, lease, source_file):
+        try: os.unlink(path)
+        except FileNotFoundError: pass
+sys.exit(proc.returncode or 0)
+'''
+command = (remote + 'docker exec -i --user 1000:1000 -e DISPLAY=:0 '
+           '-e PULSE_SERVER=unix:/tmp/pulseaudio.sock openplay-browser-gpu python3 -')
+print(f'Capturing the VM browser for at most {args.duration} seconds.',flush=True)
+subprocess.run(ssh+[command], input=wrapper.encode(), check=True, timeout=args.duration+30)

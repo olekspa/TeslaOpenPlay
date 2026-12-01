@@ -1,0 +1,132 @@
+import { extractorCommand } from './extractor-command.mjs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { randomBytes } from 'node:crypto';
+import https from 'node:https';
+import { pipeline } from 'node:stream/promises';
+const exec = promisify(execFile);
+const python = process.env.YTDLP_PYTHON || (process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python');
+const entries = new Map();
+const ttl = 45 * 60 * 1000;
+const sponsorBase = process.env.SPONSORBLOCK_BASE || 'https://sponsor.ajay.app';
+const idPattern = /^[\w-]{11}$/;
+const categories = ['sponsor','selfpromo','interaction','intro','outro','preview','filler','music_offtopic'];
+const maxExtractors = 2;
+let activeExtractors = 0;
+
+async function extract(target, flat = false, signal) {
+  const { command, args } = extractorCommand(target, { flat, python, container: process.env.YOUTUBE_BROWSER_CONTAINER || '', profile: process.env.YOUTUBE_FIREFOX_PROFILE === '1' });
+  signal?.throwIfAborted();
+  if (activeExtractors >= maxExtractors) throw Object.assign(new Error('YouTube is busy. Try again shortly.'), { statusCode: 503 });
+  activeExtractors++;
+  try {
+    const { stdout } = await exec(command, args, { timeout: 60000, maxBuffer: 24 * 1024 * 1024, windowsHide: true, signal });
+    return JSON.parse(stdout);
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason;
+    if (error.code === 'ENOENT') throw new Error('YouTube extractor is not installed. See the setup instructions.');
+    throw new Error('YouTube extraction failed or timed out. Try another video.');
+  } finally {
+    activeExtractors--;
+  }
+}
+function validStream(url) {
+  try { const u = new URL(url); return u.protocol === 'https:' && !u.username && !u.password && (u.hostname === 'googlevideo.com' || u.hostname.endsWith('.googlevideo.com')); } catch { return false; }
+}
+function register(format) {
+  if (!validStream(format.url)) throw new Error('Unsupported YouTube media host.');
+  for (const [key, value] of entries) if (value.expires < Date.now()) entries.delete(key);
+  while (entries.size >= 200) entries.delete(entries.keys().next().value);
+  const key = randomBytes(24).toString('base64url');
+  entries.set(key, { url: format.url, expires: Date.now() + ttl });
+  return `/api/youtube/media/${key}`;
+}
+export async function searchYouTube(query, signal) {
+  const data = await extract(`ytsearch12:${query}`, true, signal);
+  return (data.entries || []).filter(x => idPattern.test(x.id || '')).map(x => ({ id:x.id, title:x.title || 'Untitled', uploader:x.channel || x.uploader || '', duration:x.duration || 0, live:x.is_live === true || x.live_status === 'is_live' }));
+}
+export async function getYouTubeStreams(id, signal) {
+  if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
+  const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
+  if (data.is_live || data.live_status === 'is_live') throw new Error('Live streams are not supported yet.');
+  const formats = (data.formats || []).filter(f => f.protocol === 'https' && validStream(f.url));
+  const videos = formats.filter(f => f.ext === 'mp4' && /^avc1/.test(f.vcodec || '') && f.height && f.height <= 1080)
+    .sort((a,b) => ((b.height <= 720 ? b.height : 0)-(a.height <= 720 ? a.height : 0)) || ((b.acodec !== 'none')-(a.acodec !== 'none')) || ((b.tbr || 0)-(a.tbr || 0)));
+  const audios = formats.filter(f => f.vcodec === 'none' && f.ext === 'm4a' && /^mp4a\.40\.2/.test(f.acodec || '') && !/-\d+$/.test(f.format_id || '')).sort((a,b) => (b.abr || 0)-(a.abr || 0));
+  if (!videos.length) throw new Error('No compatible H.264 MP4 stream was found for this video.');
+  let audio;
+  let video;
+  for (const candidate of videos.slice(0, 6)) {
+    if (!(await probeFormat(candidate, signal))) continue;
+    if (candidate.acodec !== 'none') { video = candidate; break; }
+    if (audio === undefined) {
+      audio = null;
+      for (const track of audios.slice(0, 4)) if (await probeFormat(track, signal)) { audio = track; break; }
+    }
+    if (audio) { video = candidate; break; }
+  }
+  if (!video) throw new Error('YouTube refused the available streams. Try another video or refresh the extractor.');
+  return { id, title:data.title || 'YouTube', duration:data.duration || 0, streamUrl:register(video), audioUrl:video.acodec === 'none' ? register(audio) : null, height:video.height };
+}
+export async function getSponsors(id) {
+  if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
+  const q = new URLSearchParams({ videoID:id, categories:JSON.stringify(categories), actionTypes:JSON.stringify(['skip']) });
+  const response = await fetch(`${sponsorBase}/api/skipSegments?${q}`, { signal:AbortSignal.timeout(15000) });
+  if (response.status === 404) return [];
+  if (!response.ok) throw new Error('SponsorBlock is unavailable.');
+  const data = await response.json();
+  return data.filter(s => s.actionType === 'skip' && Array.isArray(s.segment) && s.segment.length === 2 && s.segment.every(Number.isFinite) && s.segment[0] >= 0 && s.segment[1] > s.segment[0]).map(s => ({segment:s.segment,category:s.category,actionType:'skip'}));
+}
+function upstreamRequest(url, method, headers, signal) {
+  return new Promise((resolve, reject) => {
+    const request = https.request(url, { method, headers, signal }, resolve);
+    request.setTimeout(30000, () => request.destroy(new Error('Media request timed out.')));
+    request.on('error', reject); request.end();
+  });
+}
+async function probeFormat(format, signal) {
+  let url = format.url;
+  for (let n = 0; n < 4; n++) {
+    signal?.throwIfAborted();
+    if (!validStream(url)) return false;
+    let response;
+    try {
+      const timeout = AbortSignal.timeout(6000);
+      response = await upstreamRequest(url, 'GET', { 'user-agent': 'Python-urllib/3.12', range: 'bytes=0-0' },
+        signal ? AbortSignal.any([signal, timeout]) : timeout);
+    } catch {
+      signal?.throwIfAborted();
+      return false;
+    }
+    const status = response.statusCode;
+    const location = response.headers.location;
+    response.destroy();
+    if ([301,302,303,307,308].includes(status) && location) { url = new URL(location, url).href; continue; }
+    return status === 206 && /^bytes 0-0\/\d+$/.test(response.headers['content-range'] || '');
+  }
+  return false;
+}
+export async function proxyYouTube(req, res, key) {
+  if (!['GET','HEAD'].includes(req.method)) { res.writeHead(405); return res.end(); }
+  const entry = entries.get(key);
+  if (!entry || entry.expires < Date.now()) { entries.delete(key); res.writeHead(404); return res.end(); }
+  const controller = new AbortController();
+  res.on('close', () => controller.abort());
+  let url = entry.url, response;
+  for (let n=0;n<4;n++) {
+    if (!validStream(url)) throw new Error('Invalid media redirect.');
+    const headers = { 'user-agent':'Python-urllib/3.12' };
+    for (const h of ['range','if-range']) if (req.headers[h]) headers[h] = req.headers[h];
+    response = await upstreamRequest(url, req.method, headers, controller.signal);
+    if (![301,302,303,307,308].includes(response.statusCode)) break;
+    const location = response.headers.location;
+    response.resume();
+    if (!location || n === 3) throw new Error('Media redirect failed.');
+    url = new URL(location,url).href;
+  }
+  const headers = { 'cache-control':'private, no-store', 'x-content-type-options':'nosniff', 'content-security-policy':"sandbox; default-src 'none'" };
+  for (const h of ['content-type','content-length','content-range','accept-ranges','etag','last-modified']) if (response.headers[h]) headers[h] = response.headers[h];
+  res.writeHead(response.statusCode,headers);
+  if (req.method === 'HEAD') { response.resume(); return res.end(); }
+  await pipeline(response,res);
+}

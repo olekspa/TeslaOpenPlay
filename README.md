@@ -1,0 +1,42 @@
+# TeslaOpenPlay
+
+TeslaOpenPlay is a self-hosted, touch-friendly media browser for watching while parked. It brings YouTube search and Jellyfin browsing together in a web app that draws video on a canvas with WebCodecs and supports Web Audio playback.
+
+## Run locally
+
+Install Node.js 22.12 or later and Python 3.12 or later. From the repository root:
+
+```sh
+npm ci
+python -m venv .venv
+# Linux and macOS
+.venv/bin/python -m pip install -r requirements-youtube.txt
+# Windows PowerShell
+.\.venv\Scripts\python.exe -m pip install -r requirements-youtube.txt
+npm run dev
+```
+
+Open [the local development page](http://127.0.0.1:5173). Set `JELLYFIN_URL` in the shell before starting if Jellyfin is on another machine. The default is `http://127.0.0.1:8096`. Jellyfin supports password sign-in and Quick Connect. A supported external JavaScript runtime such as Deno may be needed for yt-dlp's YouTube extraction. See [yt-dlp's runtime and EJS setup](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+
+```sh
+npm test
+python -m unittest discover -s test
+npm run build
+npm start
+```
+
+The built app listens at `http://127.0.0.1:8787` by default. The configuration template lists environment variables. Export them from your shell or use a Node environment-file launcher. Keep real credentials in your runtime or Jellyfin account.
+
+## Playback paths
+
+- **YouTube** uses yt-dlp for search and stream negotiation. Direct playback selects compatible media, proxies byte ranges through short-lived same-origin URLs, and can use SponsorBlock as a source of skip intervals. Upstream restrictions can prevent playback for individual titles.
+- **Jellyfin** keeps access tokens in server memory. Local files can direct-play when the client supports their tracks. Jellyfin can also prepare HLS, subject to its server configuration, the selected source, and the browser's codec support.
+- **Experimental Firefox capture** requires a dedicated Linux browser container, X11, PulseAudio, and an Intel VA-API device. Run the loopback adapter with `OPENPLAY_VM_LOCAL=1` on the capture host. For an SSH-connected adapter, configure an OpenSSH host alias named `openplay-capture` or set `OPENPLAY_CAPTURE_SSH_TARGET`. Enable app access with `OPENPLAY_LOCAL_CAPTURE=1` on the Node server. The adapter uses a dedicated Firefox session, so reserve that browser profile for OpenPlay.
+
+## Access and support
+
+The development server and capture adapter are designed for loopback. For remote use, put the app behind an authenticated HTTPS proxy, set `COOKIE_SECURE=true`, and keep the app and adapter behind the proxy. HTTPS and browser-supported WebCodecs are required outside loopback. The gateway examples include private tailnet and experimental public-edge configurations. The tailnet identity gateway requires a trusted Tailscale Serve proxy.
+
+Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
+
+Project code is available under the [MIT License](LICENSE). Third-party packages retain their own licenses. TeslaOpenPlay is an independent project.

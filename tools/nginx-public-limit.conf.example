@@ -1,0 +1,28 @@
+# EXPERIMENT ONLY: replace placeholders; listen on loopback behind HTTPS Funnel.
+# This is a single global bucket because Funnel proxy addresses need verification.
+# It can protect CPU from bursts but cannot prevent denial of service.
+worker_processes 1;
+pid __ROOT__/nginx.pid;
+error_log __ROOT__/error.log warn;
+events { worker_connections 512; }
+http {
+    client_body_temp_path __ROOT__/body;
+    proxy_temp_path __ROOT__/proxy;
+    fastcgi_temp_path __ROOT__/fastcgi;
+    uwsgi_temp_path __ROOT__/uwsgi;
+    scgi_temp_path __ROOT__/scgi;
+    limit_req_zone $server_name zone=global:1m rate=5r/s;
+    server {
+        listen 127.0.0.1:__PORT__;
+        server_name _;
+        access_log off;
+        client_max_body_size 16k;
+        limit_req_status 429;
+        limit_req zone=global burst=15 nodelay;
+        location / {
+            proxy_pass http://127.0.0.1:__AUTH_PORT__;
+            proxy_read_timeout 85s;
+            proxy_set_header Host $http_host;
+        }
+    }
+}

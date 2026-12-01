@@ -1,0 +1,74 @@
+/** Loopback-only route guard for an authenticated public proxy. Never expose directly. */
+import http from 'node:http';
+
+const host = process.env.OPENPLAY_PUBLIC_HOST || '';
+const listenPort = Number(process.env.OPENPLAY_PUBLIC_GATEWAY_PORT || 18792);
+const appPort = Number(process.env.OPENPLAY_APP_PORT || 18787);
+const pairingDir = process.env.OPENPLAY_PAIRING_DIRECTORY;
+const upstreamAuth = process.env.OPENPLAY_PUBLIC_AUTH_MODE === 'upstream';
+if (!/^[a-z0-9.-]+\.ts\.net:10000$/.test(host) ||
+    ![listenPort, appPort].every(n=>Number.isInteger(n) && n>0 && n<65536)) {
+  throw new Error('A valid public hostname and loopback ports are required.');
+}
+if (!pairingDir && !upstreamAuth) throw new Error('OpenPlay public authentication is not configured.');
+const pairing = pairingDir
+  ? (await import('./public_pairing.mjs')).createPairing(pairingDir, `https://${host}`)
+  : null;
+const jellyfinSession = /^\/api\/jellyfin\/(?:login|logout|quick-connect\/(?:start|poll))$/;
+const jellyfinRead = /^\/api\/jellyfin\/(?:me|search|catalogue|(?:playback|poster)\/[\da-f-]{8,})$/i;
+const jellyfinMedia = /^\/jf\/(?:Videos\/[\da-f-]{8,}\/stream|hls\/[\w-]{32}\/[\w-]{24}\.(?:m3u8|mp4|m4s|ts))$/i;
+const allowed = path => path === '/' || /^\/assets\/[a-zA-Z0-9_.-]+$/.test(path) ||
+  path === '/api/capabilities' || /^\/api\/youtube\/(?:search|library|sponsors\/[\w-]{11}|streams\/[\w-]{11}|media\/[\w-]+)$/.test(path) ||
+  /^\/capture\/(?:status|control|start|stop|index\.m3u8|init\.mp4|seg\d{5}\.m4s)$/.test(path) ||
+  jellyfinSession.test(path) || jellyfinRead.test(path) || jellyfinMedia.test(path);
+function deny(res, code=403) { res.writeHead(code, {'cache-control':'no-store', 'content-type':'text/plain; charset=utf-8'}); res.end('Access denied.'); }
+const server = http.createServer((req, res) => {
+  if (req.headers.host !== host) return deny(res);
+  let url;
+  try { url = new URL(req.url, `https://${host}`); } catch { return deny(res,400); }
+  if (pairing && url.pathname === '/pair') {
+    if (req.method === 'POST') {
+      void pairing.enter(req, res).catch(() => { if (!res.headersSent) deny(res, 502); else res.destroy(); });
+      return;
+    }
+    if (req.method === 'GET') return pairing.page(res);
+    return deny(res, 405);
+  }
+  if (pairing && !pairing.paired(req)) {
+    if (req.method === 'GET' && url.pathname === '/') {
+      res.writeHead(303, { location: '/pair', 'cache-control': 'no-store' });
+      return res.end();
+    }
+    return deny(res, 401);
+  }
+  if (!allowed(url.pathname) || !['GET','HEAD','POST'].includes(req.method)) return deny(res,404);
+  const isControl = /^\/capture\/(?:control|start|stop)$/.test(url.pathname);
+  const isJellyfin = jellyfinSession.test(url.pathname) || jellyfinRead.test(url.pathname) || jellyfinMedia.test(url.pathname);
+  const isWrite = isControl || jellyfinSession.test(url.pathname);
+  if (req.method === 'POST' && (!isWrite || req.headers.origin !== `https://${host}` || req.headers['content-type']?.split(';')[0] !== 'application/json')) return deny(res);
+  if (req.method !== 'POST' && isWrite) return deny(res,404);
+  const headers = { host:`127.0.0.1:${appPort}` };
+  for (const key of ['accept','range','if-range','content-type']) if (req.headers[key]) headers[key]=req.headers[key];
+  if (isJellyfin) {
+    const session = req.headers.cookie?.match(/(?:^|;\s*)(media_session=[A-Za-z0-9_-]{43})(?=;|$)/)?.[1];
+    if (session) headers.cookie = session;
+  }
+  if (req.method === 'POST') headers.origin=`http://127.0.0.1:${appPort}`;
+  const jellyfinPlayback = jellyfinMedia.test(url.pathname) || url.pathname.startsWith('/api/jellyfin/playback/');
+  const upstream = http.request({host:'127.0.0.1',port:appPort,path:url.pathname+url.search,method:req.method,headers,timeout:jellyfinPlayback ? 80000 : 55000}, response => {
+    const resultHeaders = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
+    for (const key of ['content-type','content-length','content-range','accept-ranges','etag','last-modified','content-security-policy','cache-control','retry-after']) if(response.headers[key]) resultHeaders[key]=response.headers[key];
+    if (jellyfinSession.test(url.pathname) && response.headers['set-cookie']) resultHeaders['set-cookie'] = response.headers['set-cookie'];
+    res.writeHead(response.statusCode || 502, resultHeaders); response.pipe(res);
+  });
+  upstream.on('timeout',()=>upstream.destroy());
+  res.on('close',()=>{ if (!res.writableFinished && req.method !== 'POST') upstream.destroy(); });
+  upstream.on('error',()=>{ if (!res.headersSent) deny(res,502); else res.destroy(); });
+  if (req.method === 'POST') {
+    let size=0;
+    const limit = isControl ? 512 : 16 * 1024;
+    req.on('data',chunk=>{ size+=chunk.length; if(size>limit){upstream.destroy();req.destroy();} });
+  }
+  req.pipe(upstream);
+});
+server.listen(listenPort,'127.0.0.1',()=>console.log('Public route guard listening on loopback'));

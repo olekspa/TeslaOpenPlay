@@ -1,0 +1,31 @@
+# Allowlist public source. Local notes, recordings, profiles and build products
+# can coexist in this workspace without entering a normal git add.
+/*
+!/.gitignore
+!/.env.example
+!/LICENSE
+!/README.md
+!/package.json
+!/package-lock.json
+!/requirements-youtube.txt
+!/index.html
+!/vite.config.js
+!/server.mjs
+!/jellyfin-hls.mjs
+!/youtube.mjs
+!/extractor-command.mjs
+!/src/
+!/test/
+!/tools/
+/tools/vm_browser_test.py
+/tools/stage_public_gateway.py
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!/.env.example
+*.pem
+*.key
+*.log
+/test/fixtures/*
+!/test/fixtures/audio-delayed.mp4

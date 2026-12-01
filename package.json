@@ -1,0 +1,21 @@
+{
+  "name": "tesla-open-play",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": "^20.19.0 || >=22.12.0" },
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"node server.mjs --api-only\" \"vite --host 127.0.0.1\"",
+    "build": "vite build",
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "mediabunny": "^1.66.2"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "vite": "^8.3.8"
+  }
+}

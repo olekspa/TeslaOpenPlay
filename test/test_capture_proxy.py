@@ -1,0 +1,279 @@
+import importlib.util
+import json
+import runpy
+import shlex
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from unittest.mock import patch, Mock
+
+spec = importlib.util.spec_from_file_location('capture_proxy', Path(__file__).resolve().parents[1]/'tools'/'capture_proxy.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+class CaptureControlTests(unittest.TestCase):
+    def test_open_uses_only_validated_video_id(self):
+        commands = module.control_commands('open', 'abcdefghijk')
+        self.assertEqual(len(commands), 7)
+        self.assertTrue(commands[0].endswith('key Escape'))
+        self.assertTrue(commands[2].endswith('about:blank'))
+        self.assertTrue(commands[5].endswith('watch?v=abcdefghijk'))
+        for bad in ('bad', 'abcdefghij;', 'abcdefghij/', None):
+            with self.assertRaises(ValueError): module.control_commands('open', bad)
+
+    def test_only_known_controls_are_allowed(self):
+        for action in ('toggle', 'back', 'forward'):
+            self.assertEqual(len(module.control_commands(action)), 1)
+        with self.assertRaises(ValueError): module.control_commands('anything-else')
+
+    def test_capture_requires_confirmed_fullscreen_before_starting(self):
+        server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        request = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/start',
+            data=b'{"videoId":"abcdefghijk","quality":"360p15"}',
+            headers={'Origin':'http://127.0.0.1:5173','Content-Type':'application/json'})
+        with patch.object(module, 'require_video_fullscreen', side_effect=module.VideoPresentationError), patch.object(module, 'start_capture') as start:
+            with self.assertRaises(urllib.error.HTTPError) as rejected:
+                urllib.request.urlopen(request, timeout=3)
+            self.assertEqual(rejected.exception.code, 409)
+            start.assert_not_called()
+        with patch.object(module, 'require_video_fullscreen') as verify, patch.object(module, 'start_capture') as start:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                self.assertEqual(response.status, 200)
+            verify.assert_called_once_with('abcdefghijk')
+            start.assert_called_once_with('360p15', 'abcdefghijk')
+
+    def test_fullscreen_check_sends_the_helper_to_container_stdin(self):
+        with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'fullscreen\n')) as run:
+            module.require_video_fullscreen('abcdefghijk')
+            command = shlex.split(run.call_args.args[0][-1])
+            self.assertIn('-i', command)
+            self.assertEqual(command[-4:], ['python3', '-', 'capture-fullscreen', 'abcdefghijk'])
+            self.assertIn(b'VIDEO_PRESENTATION', run.call_args.kwargs['input'])
+
+    def test_resume_position_is_bounded_and_quoted_in_the_navigation_command(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk&t=42'
+        with patch.object(module, 'HOP', ''):
+            self.assertEqual(shlex.split(module.control_commands('open', 'abcdefghijk', 42)[5])[-1], url)
+        with patch.object(module, 'HOP', 'ssh vm '):
+            outer = shlex.split(module.control_commands('open', 'abcdefghijk', 42)[5])[-1]
+            self.assertEqual(outer, shlex.quote(url))
+            self.assertEqual(shlex.split(outer), [url])
+        for invalid in ('42', -1, 604801, True):
+            with self.assertRaises(ValueError):
+                module.control_commands('open', 'abcdefghijk', invalid)
+
+    def test_resume_confirmation_checks_the_reported_position(self):
+        positions = [Mock(returncode=0, stdout=b'unavailable'), Mock(returncode=0, stdout=b'43000000')]
+        with patch.object(module.subprocess, 'run', side_effect=positions) as run, patch.object(module.time, 'sleep'):
+            self.assertTrue(module.confirm_source_position('abcdefghijk', 42))
+            self.assertTrue(all('position abcdefghijk' in call.args[0][-1] for call in run.call_args_list))
+        with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'12000000')), patch.object(module.time, 'sleep'):
+            self.assertFalse(module.confirm_source_position('abcdefghijk', 42))
+
+    def test_source_readiness_requires_matching_window_title(self):
+        matching = Mock(returncode=0, stdout=b'Example Video - YouTube - Mozilla Firefox')
+        with patch.object(module.subprocess, 'run', return_value=matching):
+            module.wait_for_source_title('Example Video', timeout=1)
+        for title in ('', '\n', 'x' * 201, None):
+            with self.assertRaises(ValueError): module.normalize_source_title(title)
+
+    def test_blank_readiness_requires_a_blank_browser_title(self):
+        matching = Mock(returncode=0, stdout=b'Mozilla Firefox\n')
+        with patch.object(module.subprocess, 'run', return_value=matching):
+            module.wait_for_blank_title(timeout=1)
+
+    def test_ensure_source_plays_without_toggling_an_existing_session(self):
+        with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'playing')) as run:
+            self.assertTrue(module.ensure_source_playing('abcdefghijk'))
+            self.assertEqual(run.call_count, 1)
+        with self.assertRaises(ValueError): module.ensure_source_playing('invalid')
+
+    def test_ensure_source_waits_for_delayed_session_before_toggle(self):
+        unavailable = Mock(returncode=0, stdout=b'unavailable')
+        playing = Mock(returncode=0, stdout=b'playing')
+        with patch.object(module.subprocess, 'run', side_effect=[unavailable, unavailable, playing]) as run, patch.object(module.time, 'sleep'):
+            self.assertTrue(module.ensure_source_playing('abcdefghijk'))
+            self.assertEqual(run.call_count, 3)
+            self.assertTrue(all('ensure-play' in call.args[0][-1] for call in run.call_args_list))
+
+    def test_stop_closes_active_tab_if_pause_is_unavailable(self):
+        results = [Mock(returncode=1)] + [Mock(returncode=0)] * 4
+        with patch.object(module.subprocess, 'run', side_effect=results) as run, patch.object(module, 'wait_for_blank_title') as ready, patch.object(module.time, 'sleep'):
+            self.assertEqual(module.pause_source(), 'closed')
+            self.assertEqual(run.call_count, 5)
+            self.assertIn('about:blank', run.call_args_list[3].args[0][-1])
+            ready.assert_called_once()
+
+    def test_stop_attempts_page_reset_after_pause_times_out(self):
+        results = [subprocess.TimeoutExpired('pause', 15)] + [Mock(returncode=0)] * 4
+        with patch.object(module.subprocess, 'run', side_effect=results), patch.object(module, 'wait_for_blank_title') as ready, patch.object(module.time, 'sleep'):
+            self.assertEqual(module.pause_source(), 'closed')
+            ready.assert_called_once()
+
+    def test_capture_is_reused_and_waits_for_new_playlist(self):
+        process = Mock()
+        process.poll.return_value = None
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_quality', '360p15'), patch.object(module, 'capture_baseline', 10), patch.object(module, 'playlist_version', return_value=10), patch.object(module.subprocess, 'Popen') as spawn:
+            module.start_capture('360p15')
+            spawn.assert_not_called()
+            self.assertEqual(module.capture_status(), 'starting')
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_baseline', 10), patch.object(module, 'playlist_version', return_value=11):
+            self.assertEqual(module.capture_status(), 'ready')
+
+    def test_refuses_to_overlap_existing_ffmpeg(self):
+        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=0)), patch.object(module.subprocess, 'Popen') as spawn:
+            with self.assertRaises(OSError): module.start_capture()
+            spawn.assert_not_called()
+
+    def test_active_capture_quality_cannot_change_without_stopping(self):
+        process = Mock()
+        process.poll.return_value = None
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_quality', '360p15'):
+            with self.assertRaises(OSError): module.start_capture('720p15')
+
+    def test_reused_capture_updates_its_source_marker(self):
+        process = Mock()
+        process.poll.return_value = None
+        token = 'a' * 32
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_quality', '360p15'), patch.object(module, 'capture_run_id', token), patch.object(module, 'update_capture_source') as update:
+            module.start_capture('360p15', 'abcdefghijk')
+            update.assert_called_once_with(token, 'abcdefghijk')
+        with self.assertRaises(ValueError): module.start_capture('360p15', '../invalid')
+
+    def test_quality_is_an_explicit_allowlisted_profile(self):
+        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module, 'playlist_version', return_value=0), patch.object(module.subprocess, 'Popen') as spawn, patch.dict(module.os.environ, {'OPENPLAY_CAPTURE_QUALITY': '720p15'}):
+            module.start_capture()
+            self.assertEqual(spawn.call_args.args[0][-2:], ['--quality', '720p15'])
+        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module, 'playlist_version', return_value=0), patch.object(module.subprocess, 'Popen') as spawn, patch.dict(module.os.environ, {'OPENPLAY_CAPTURE_QUALITY': 'invalid'}):
+            with self.assertRaises(ValueError): module.start_capture()
+            spawn.assert_not_called()
+
+    def test_long_capture_remains_leased_and_bounded(self):
+        script = Path(__file__).resolve().parents[1] / 'tools' / 'start_vm_capture.py'
+        args = ['start_vm_capture.py', '--duration', '28800', '--lease-seconds', '75']
+        with patch.object(sys, 'argv', args), patch('subprocess.run') as run:
+            runpy.run_path(str(script), run_name='__main__')
+        wrapper = run.call_args.kwargs['input']
+        self.assertIn(b"'-t', '28800'", wrapper)
+        self.assertIn(b'ttl = 75', wrapper)
+        self.assertEqual(run.call_args.kwargs['timeout'], 28830)
+        with patch.object(sys, 'argv', ['start_vm_capture.py', '--duration', '28801']):
+            with self.assertRaises(SystemExit): runpy.run_path(str(script), run_name='__main__')
+
+    def test_720p30_profile_uses_full_resolution_and_two_second_gop(self):
+        script = Path(__file__).resolve().parents[1] / 'tools' / 'start_vm_capture.py'
+        with patch.object(sys, 'argv', ['start_vm_capture.py', '--quality', '720p30']), patch('subprocess.run') as run:
+            runpy.run_path(str(script), run_name='__main__')
+        wrapper = run.call_args.kwargs['input']
+        self.assertIn(b"'-framerate', '30'", wrapper)
+        self.assertIn(b"'format=nv12,hwupload'", wrapper)
+        self.assertIn(b"'-g', '60'", wrapper)
+        self.assertNotIn(b'scale=640:360', wrapper)
+
+    def test_expired_viewer_lease_retries_only_the_selected_source(self):
+        script = Path(__file__).resolve().parents[1] / 'tools' / 'start_vm_capture.py'
+        args = ['start_vm_capture.py', '--duration', '90', '--lease-seconds', '10', '--video-id', 'abcdefghijk']
+        with patch.object(sys, 'argv', args), patch('subprocess.run') as launcher:
+            runpy.run_path(str(script), run_name='__main__')
+        wrapper = launcher.call_args.kwargs['input'].decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper = wrapper.replace('/dev/shm/openplay-live', tmp.replace('\\', '/'))
+            proc = Mock(pid=123, returncode=0)
+            proc.poll.return_value = None
+            attempts = [Mock(returncode=0, stdout=b'unavailable\n'), Mock(returncode=0, stdout=b'ok\n')]
+            with patch('subprocess.Popen', return_value=proc), patch('subprocess.run', side_effect=attempts) as pause, patch('os.path.getmtime', return_value=0), patch('time.time', return_value=100), patch('time.sleep'), patch('signal.SIGHUP', 1, create=True), patch('signal.signal'):
+                with self.assertRaises(SystemExit) as exited:
+                    exec(compile(wrapper, '<capture-supervisor>', 'exec'), {})
+            self.assertEqual(exited.exception.code, 0)
+            self.assertEqual(pause.call_count, 2)
+            self.assertTrue(all(call.args[0][-2:] == ['pause-matching', 'abcdefghijk'] for call in pause.call_args_list))
+
+    def test_stop_targets_only_owned_capture(self):
+        process = Mock()
+        process.poll.return_value = None
+        token = 'a' * 32
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_run_id', token), patch.object(module.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+            module.stop_capture()
+            args, kwargs = run.call_args
+            self.assertTrue(args[0][-1].endswith('python3 - ' + token))
+            self.assertIn(b"comment=openplay-", kwargs['input'])
+            self.assertIn(b"os.kill(pid, signal.SIGINT)", kwargs['input'])
+            process.wait.assert_called_once_with(timeout=15)
+
+    def test_stop_does_not_report_success_if_supervisor_is_still_running(self):
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired('capture', 15)
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_run_id', 'a' * 32), patch.object(module.subprocess, 'run', return_value=Mock(returncode=0)):
+            with self.assertRaisesRegex(OSError, 'still stopping'):
+                module.stop_capture()
+
+    def test_stop_rejects_invalid_identity(self):
+        process = Mock()
+        process.poll.return_value = None
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_run_id', '../invalid'), patch.object(module.subprocess, 'run') as run:
+            with self.assertRaises(OSError): module.stop_capture()
+            run.assert_not_called()
+
+    def test_stop_reports_unavailable_source_without_hiding_encoder_success(self):
+        server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with patch.object(module, 'stop_capture'), patch.object(module, 'pause_source', side_effect=OSError('no media session')):
+            req = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/stop', data=b'{}',
+                headers={'Origin':'http://127.0.0.1:5173', 'Content-Type':'application/json'})
+            with urllib.request.urlopen(req, timeout=3) as response:
+                self.assertEqual(json.load(response), {'ok': True, 'sourcePaused': False})
+
+    def test_stdio_reader_rejects_paths_and_invalid_lease_ids(self):
+        requests = [{'name': '../secret'}, {'name': '/etc/passwd'},
+                    {'name': 'index.m3u8', 'token': '../invalid'}, {'name': 'seg00001.m4s/../../secret'}]
+        worker = Path(__file__).resolve().parents[1] / 'tools' / 'vm_capture_reader.py'
+        payload = ''.join(json.dumps(item) + '\n' for item in requests)
+        result = subprocess.run([sys.executable, str(worker)], input=payload, text=True,
+                                capture_output=True, check=True, timeout=5)
+        self.assertEqual([json.loads(line) for line in result.stdout.splitlines()],
+                         [{'error': 'unavailable'}] * len(requests))
+
+    def test_source_pause_is_explicit_and_rejects_ambiguous_sessions(self):
+        spec = importlib.util.spec_from_file_location('source_control', Path(__file__).resolve().parents[1]/'tools'/'vm_source_control.py')
+        source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(source)
+        with patch.object(source.sys, 'argv', ['source', 'pause']), patch.object(source, 'find_session_bus', return_value='test'), patch.object(source, 'call', side_effect=["(['org.mpris.MediaPlayer2.firefox.test'],)", '()']) as call:
+            source.main()
+            self.assertIn('org.mpris.MediaPlayer2.Player.Pause', call.call_args.args)
+        with patch.object(source.sys, 'argv', ['source', 'pause']), patch.object(source, 'find_session_bus', return_value='test'), patch.object(source, 'call', return_value="(['org.mpris.MediaPlayer2.firefox.a', 'org.mpris.MediaPlayer2.firefox.b'],)") as call:
+            with self.assertRaises(RuntimeError): source.main()
+            self.assertEqual(call.call_count, 1)
+
+    def test_source_play_does_not_control_wrong_video(self):
+        spec = importlib.util.spec_from_file_location('source_control', Path(__file__).resolve().parents[1]/'tools'/'vm_source_control.py')
+        source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(source)
+        calls = ["(['org.mpris.MediaPlayer2.firefox.test'],)", "({'xesam:url': 'https://www.youtube.com/watch?v=other_video'},)"]
+        with patch.object(source.sys, 'argv', ['source', 'ensure-play', 'abcdefghijk']), patch.object(source, 'find_session_bus', return_value='test'), patch.object(source, 'call', side_effect=calls) as call, patch('builtins.print'):
+            source.main()
+            self.assertEqual(call.call_count, 2)
+
+    def test_idle_pause_only_targets_matching_video(self):
+        spec = importlib.util.spec_from_file_location('source_control', Path(__file__).resolve().parents[1]/'tools'/'vm_source_control.py')
+        source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(source)
+        names = "(['org.mpris.MediaPlayer2.firefox.test'],)"
+        with patch.object(source.sys, 'argv', ['source', 'pause-matching', 'abcdefghijk']), patch.object(source, 'find_session_bus', return_value='test'), patch.object(source, 'call', side_effect=[names, "({'xesam:url': 'https://www.youtube.com/watch?v=other_video'},)"]) as call, patch('builtins.print'):
+            source.main()
+            self.assertEqual(call.call_count, 2)
+        with patch.object(source.sys, 'argv', ['source', 'pause-matching', 'abcdefghijk']), patch.object(source, 'find_session_bus', return_value='test'), patch.object(source, 'call', side_effect=[names, "({'xesam:url': 'https://www.youtube.com/watch?v=abcdefghijk'},)", '()']) as call, patch('builtins.print'):
+            source.main()
+            self.assertIn('org.mpris.MediaPlayer2.Player.Pause', call.call_args.args)
+
+if __name__ == '__main__': unittest.main()

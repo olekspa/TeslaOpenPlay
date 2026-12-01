@@ -1,0 +1,16 @@
+# EXAMPLE ONLY: this listener must stay on loopback behind HTTPS Funnel.
+# Replace the password placeholder with a unique high-entropy bcrypt hash.
+# Authenticates every request before the separate route guard permits access.
+{
+    admin off
+}
+http://:18791 {
+    bind 127.0.0.1
+    basicauth {
+        openplay {$OPENPLAY_BCRYPT_HASH}
+    }
+    reverse_proxy 127.0.0.1:18792 {
+        header_up -Authorization
+        header_up -Tailscale-*
+    }
+}

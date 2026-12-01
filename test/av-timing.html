@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OpenPlay synthetic A/V timing check</title>
+<button id="start">Start timing check</button>
+<canvas width="320" height="180"></canvas>
+<output id="result">Not started</output>
+<script type="module">
+import { CanvasPlayer } from '/src/player/canvas-player.js';
+const NativeAudioContext = window.AudioContext;
+let context, firstAudioTime, firstVideoTime;
+window.AudioContext = class extends NativeAudioContext {
+  constructor(...args) { super(...args); context = this; }
+  createBufferSource() {
+    const node = super.createBufferSource();
+    const start = node.start.bind(node);
+    node.start = (when, offset) => { if (firstAudioTime === undefined) firstAudioTime = when; return start(when, offset); };
+    // The test records scheduling without producing an audible tone.
+    node.connect = () => node;
+    return node;
+  }
+};
+const draw = CanvasRenderingContext2D.prototype.drawImage;
+CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+  if (this.canvas === document.querySelector('canvas') && firstVideoTime === undefined && context) firstVideoTime = context.currentTime;
+  return draw.apply(this, args);
+};
+const result = document.querySelector('#result');
+const player = new CanvasPlayer(document.querySelector('canvas'), {
+  onState: state => { if (state === 'error') result.textContent = 'Playback error'; },
+  onError: error => { result.textContent = 'Error: ' + error.message; }
+});
+document.querySelector('#start').onclick = () => {
+  result.textContent = 'Running';
+  player.play('/test/fixtures/audio-delayed.mp4');
+  const timer = setInterval(() => {
+    if (firstAudioTime !== undefined && firstVideoTime !== undefined) {
+      const delta = firstAudioTime - firstVideoTime;
+      result.textContent = `Audio scheduled ${delta.toFixed(3)} seconds after the first frame`;
+      clearInterval(timer);
+      setTimeout(() => player.stop(), 50);
+    }
+  }, 50);
+  setTimeout(() => { clearInterval(timer); if(result.textContent === 'Running') result.textContent = 'Timed out'; }, 15000);
+};
+</script>

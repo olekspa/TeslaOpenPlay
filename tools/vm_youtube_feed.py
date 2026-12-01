@@ -1,0 +1,210 @@
+"""Read structured cards from the signed-in Firefox session inside VM100."""
+import json
+import re
+import socket
+import sys
+import time
+from urllib.parse import urlencode
+
+
+PAGES = {
+    'home': '/',
+    'subscriptions': '/feed/subscriptions',
+    'history': '/feed/history',
+    'watch-later': '/playlist?list=WL',
+    'liked': '/playlist?list=LL',
+    'search': '/results',
+}
+
+READ_PAGE = r"""
+const cards = [];
+const seen = new Set();
+const avatar = document.querySelector('#avatar-btn, ytd-masthead #buttons yt-avatar-shape, ytd-masthead button[aria-label="Account menu"]');
+const config = window.wrappedJSObject?.ytcfg?.get?.('LOGGED_IN');
+for (const link of document.querySelectorAll('ytd-page-manager a[href*="/watch?"], ytd-page-manager a[href^="/shorts/"]')) {
+  if (!link.getClientRects().length) continue;
+  const url = new URL(link.href, location.href);
+  if (url.origin !== 'https://www.youtube.com') continue;
+  const id = url.pathname === '/watch' ? url.searchParams.get('v') : url.pathname.split('/')[2];
+  if (!/^[\w-]{11}$/.test(id || '') || seen.has(id)) continue;
+  const card = link.closest('ytd-video-renderer, ytd-grid-video-renderer, ytd-rich-item-renderer, yt-lockup-view-model, ytd-playlist-video-renderer, ytd-reel-item-renderer, ytd-compact-video-renderer');
+  const label = card?.querySelector('a#video-title, a#video-title-link, .ytLockupMetadataViewModelTitle, .yt-lockup-metadata-view-model__title, a[title][href*="/watch?"]');
+  const title = (label?.getAttribute('title') || label?.textContent || link.getAttribute('title') || link.textContent).trim();
+  if (!title || title.length > 240) continue;
+  const rows = [...(card?.querySelectorAll('.ytContentMetadataViewModelMetadataRow, .yt-content-metadata-view-model__metadata-row') || [])];
+  const parts = rows.flatMap(row => {
+    const text = [...row.querySelectorAll('.ytContentMetadataViewModelMetadataText')];
+    return (text.length ? text : [row]).map(node => node.textContent.trim()).filter(Boolean);
+  });
+  const uploader = (card?.querySelector('ytd-channel-name a, #channel-name, #byline')?.textContent || parts[0] || '').trim();
+  const stats = card?.querySelector('#metadata-line');
+  const metadata = (stats ? [...stats.children].map(node => node.textContent.trim()).filter(Boolean).join(' · ') :
+    parts.filter(part => part !== uploader).join(' · ')).slice(0, 120);
+  const durationText = (card?.querySelector('ytd-thumbnail-overlay-time-status-renderer #text, yt-thumbnail-badge-view-model .ytBadgeShapeText, .yt-thumbnail-overlay-badge-view-model__badge .yt-badge-shape__text, thumbnail-overlay-badge-view-model .yt-badge-shape__text, yt-thumbnail-overlay-badge-view-model .yt-badge-shape__text')?.textContent || '').trim();
+  const durationLabel = /^\d{1,3}:\d{2}(?::\d{2})?$/.test(durationText) ? durationText : '';
+  seen.add(id);
+  const live = Boolean(card?.querySelector('[overlay-style="LIVE"], .badge-style-type-live-now, yt-thumbnail-badge-view-model .ytBadgeShapeLive'));
+  cards.push({id, title, uploader: uploader.slice(0, 100), metadata, durationLabel, live});
+  if (cards.length >= 30) break;
+}
+return {
+  signedIn: config === true || Boolean(avatar),
+  signedOut: Boolean(document.querySelector('ytd-masthead a[href*="accounts.google.com"], ytd-masthead a[href*="ServiceLogin"]')),
+  items: cards
+};
+"""
+
+ACCOUNT = r"""
+const name = document.querySelector('ytd-multi-page-menu-renderer #account-name');
+return name?.textContent?.trim().slice(0, 120) || '';
+"""
+
+VIDEO_PRESENTATION = r"""
+const url = new URL(location.href);
+if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
+    url.searchParams.get('v') !== arguments[0]) return 'waiting';
+const player = document.querySelector('#movie_player');
+const video = player?.querySelector('video');
+if (!video || video.readyState < 2 || video.paused || video.ended ||
+    player.classList.contains('ad-showing')) return 'waiting';
+const full = document.fullscreenElement;
+const box = player.getBoundingClientRect();
+const picture = video.getBoundingClientRect();
+if (full?.contains(video) && document.hasFocus() &&
+    innerWidth >= screen.width - 2 && innerHeight >= screen.height - 2 &&
+    box.left <= 2 && box.top <= 2 && box.right >= innerWidth - 2 && box.bottom >= innerHeight - 2 &&
+    picture.width > 0 && picture.height > 0) return 'fullscreen';
+if (full) return 'waiting';
+return player.querySelector('button.ytp-fullscreen-button') ? 'can-enter' : 'waiting';
+"""
+
+
+class Marionette:
+    def __init__(self, connection):
+        self.connection = connection
+        self.reader = connection.makefile('rb')
+        self.message_id = 0
+        self.read()
+
+    def read(self):
+        prefix = bytearray()
+        while len(prefix) < 12:
+            digit = self.reader.read(1)
+            if digit == b':':
+                length = int(prefix)
+                if length > 2 * 1024 * 1024:
+                    raise RuntimeError('Unexpected browser response')
+                return json.loads(self.reader.read(length))
+            if not digit or not digit.isdigit():
+                break
+            prefix.extend(digit)
+        raise RuntimeError('Invalid Firefox automation response')
+
+    def call(self, command, **kwargs):
+        self.message_id += 1
+        message = json.dumps([0, self.message_id, command, kwargs]).encode('utf-8')
+        self.connection.sendall(str(len(message)).encode('ascii') + b':' + message)
+        kind, message_id, error, result = self.read()
+        if kind != 1 or message_id != self.message_id or error:
+            raise RuntimeError('Firefox could not ' + command)
+        return result
+
+    def script(self, code, *args):
+        return self.call('WebDriver:ExecuteScript', script=code, args=list(args))['value']
+
+
+def ensure_fullscreen(browser, video_id):
+    browser.call('WebDriver:NewSession', capabilities={})
+    try:
+        browser.call('WebDriver:SetTimeouts', implicit=0, script=2000)
+        deadline = time.monotonic() + 8
+        clicked = False
+        stable_since = None
+        while time.monotonic() < deadline:
+            state = browser.script(VIDEO_PRESENTATION, video_id)
+            if state == 'fullscreen':
+                stable_since = stable_since or time.monotonic()
+                if time.monotonic() - stable_since >= 0.6:
+                    return True
+            else:
+                stable_since = None
+            if state == 'can-enter' and not clicked:
+                try:
+                    element = browser.call('WebDriver:FindElement', using='css selector',
+                                           value='#movie_player button.ytp-fullscreen-button')
+                    browser.call('WebDriver:ElementClick', id=element['value']['element-6066-11e4-a52e-4f735466cecf'])
+                    clicked = True
+                except (KeyError, RuntimeError):
+                    pass
+            time.sleep(0.25)
+        return False
+    finally:
+        browser.call('WebDriver:DeleteSession')
+
+
+def read_page(browser, page, query):
+    url = 'https://www.youtube.com' + PAGES[page]
+    if page == 'search':
+        url += '?' + urlencode({'search_query': query})
+    browser.call('WebDriver:NewSession', capabilities={'alwaysMatch': {'pageLoadStrategy': 'eager'}})
+    initial = browser.call('WebDriver:GetWindowHandle')['value']
+    scratch = None
+    try:
+        scratch = browser.call('WebDriver:NewWindow', type='tab')['handle']
+        browser.call('WebDriver:SwitchToWindow', handle=scratch)
+        browser.call('WebDriver:SetTimeouts', pageLoad=8000, script=3000)
+        browser.call('WebDriver:Navigate', url=url)
+        deadline = time.monotonic() + 5
+        while True:
+            result = browser.script(READ_PAGE)
+            if result['signedOut'] or (result['signedIn'] and result['items']) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.4)
+        if not result['signedIn']:
+            return {'signedIn': False, 'items': []}
+        if page == 'home':
+            browser.script('document.querySelector("#avatar-btn, ytd-masthead #buttons yt-avatar-shape, ytd-masthead button[aria-label=\'Account menu\']")?.click(); return null;')
+            for _ in range(8):
+                name = browser.script(ACCOUNT)
+                if name:
+                    result['account'] = name
+                    break
+                time.sleep(0.2)
+        return {key: value for key, value in result.items() if key != 'signedOut'}
+    finally:
+        if scratch:
+            try:
+                browser.call('WebDriver:SwitchToWindow', handle=scratch)
+                browser.call('WebDriver:CloseWindow')
+                browser.call('WebDriver:SwitchToWindow', handle=initial)
+            except (RuntimeError, OSError):
+                pass
+        try:
+            browser.call('WebDriver:DeleteSession')
+        except (RuntimeError, OSError):
+            pass
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == 'capture-fullscreen':
+        video_id = sys.argv[2]
+        if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+            raise ValueError('Invalid YouTube video ID')
+        with socket.create_connection(('127.0.0.1', 2828), timeout=5) as connection:
+            print('fullscreen' if ensure_fullscreen(Marionette(connection), video_id) else 'unavailable')
+        return
+    if len(sys.argv) not in (2, 3) or sys.argv[1] not in PAGES:
+        raise ValueError('Invalid YouTube page')
+    query = sys.argv[2] if len(sys.argv) == 3 else ''
+    if len(query) > 180 or (sys.argv[1] == 'search') != bool(query):
+        raise ValueError('Invalid YouTube search')
+    with socket.create_connection(('127.0.0.1', 2828), timeout=11) as connection:
+        print(json.dumps(read_page(Marionette(connection), sys.argv[1], query), ensure_ascii=True))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

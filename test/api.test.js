@@ -1,0 +1,148 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+
+test('authenticated proxy, session and SponsorBlock contracts', async t => {
+  let seenRange, seenAuth, seenMediaQuery, approved = false;
+  const libraryId = 'a'.repeat(32);
+  const movieId = 'b'.repeat(32);
+  const transcodeId = 'c'.repeat(32);
+  const upstream=http.createServer(async (req,res)=>{
+    res.setHeader('content-type','application/json');
+    if(req.url.startsWith('/Users/AuthenticateByName')) return res.end(JSON.stringify({AccessToken:'test-secret',User:{Id:'user1',Name:'Test'}}));
+    if(req.url === '/QuickConnect/Initiate') return res.end(JSON.stringify({ Code: '123456', Secret: 'upstream-secret' }));
+    if(req.url === '/QuickConnect/Connect?secret=upstream-secret') return res.end(JSON.stringify({ Authenticated: approved }));
+    if(req.url === '/Users/AuthenticateWithQuickConnect') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { Secret: 'upstream-secret' });
+        res.end(JSON.stringify({AccessToken:'test-secret',User:{Id:'user1',Name:'Test'}}));
+      });
+      return;
+    }
+    if(req.url === '/UserViews?userId=user1') return res.end(JSON.stringify({Items:[
+      {Id:libraryId,Name:'Movies',Type:'CollectionFolder',CollectionType:'movies'},
+    ]}));
+    if(req.url.startsWith('/Items/Latest?')) return res.end('[]');
+    if(req.url.startsWith('/Items?')) {
+      const query = new URL(req.url,'http://localhost').searchParams;
+      assert.equal(query.get('parentId'),libraryId);
+      assert.equal(query.get('userId'),'user1');
+      const firstPage = query.get('startIndex') === '0';
+      return res.end(JSON.stringify({Items:[{Id:movieId,Name:'Test Movie',Type:'Movie',ImageTags:{Primary:'tag'}}],TotalRecordCount:firstPage ? 2 : 1}));
+    }
+    if(req.url.startsWith('/Items/'+movieId+'/Images/Primary?')) {
+      assert.match(req.headers.authorization,/test-secret/);
+      res.setHeader('content-type','image/jpeg');
+      return res.end('fixture');
+    }
+    if(req.url.startsWith('/Items/'+transcodeId+'/PlaybackInfo?')) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const profile = JSON.parse(Buffer.concat(chunks));
+      if (profile.DeviceProfile.TranscodingProfiles[0].AudioCodec === 'opus') {
+        assert.equal(profile.EnableDirectPlay,false);
+        assert.equal(profile.AllowAudioStreamCopy,false);
+      }
+      return res.end(JSON.stringify({MediaSources:[{
+        SupportsDirectPlay:false,SupportsTranscoding:true,RunTimeTicks:120000000,
+        TranscodingUrl:'/Videos/'+transcodeId+'/master.m3u8?api_key=test-secret',
+      },{
+        SupportsDirectPlay:false,SupportsTranscoding:true,RunTimeTicks:120000000,
+        TranscodingUrl:'/Videos/'+transcodeId+'/master.m3u8?source=alternate',
+      }]}));
+    }
+    if(req.url.startsWith('/Videos/'+transcodeId+'/')) {
+      const target = new URL(req.url,'http://localhost');
+      assert.match(req.headers.authorization,/test-secret/);
+      assert.equal(target.searchParams.has('api_key'),false);
+      if (target.pathname.endsWith('/master.m3u8')) {
+        assert.equal(target.searchParams.get('MaxHeight'),'720');
+        return res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2800000\nmain.m3u8\n');
+      }
+      if (target.pathname.endsWith('/main.m3u8')) {
+        return res.end('#EXTM3U\n#EXT-X-MAP:URI="hls1/main/-1.mp4"\n#EXTINF:4,\nhls1/main/0.mp4\n#EXT-X-ENDLIST\n');
+      }
+      return res.end('segment');
+    }
+    if(req.url.startsWith('/Items/')) return res.end(JSON.stringify({MediaSources:[{Id:'source',Name:'Test',Container:'mp4',SupportsDirectPlay:true}]}));
+    if(req.url.startsWith('/Videos/')) { seenRange=req.headers.range; seenAuth=req.headers.authorization; seenMediaQuery=new URL(req.url,'http://localhost').searchParams; res.writeHead(206,{'content-type':'video/mp4','content-range':'bytes 0-2/3'}); return res.end('abc'); }
+    if(req.url.startsWith('/api/skipSegments')) return res.end(JSON.stringify([{actionType:'skip',segment:[1,2]},{actionType:'mute',segment:[3,4]}]));
+    res.writeHead(404); res.end('{}');
+  });
+  upstream.listen(0,'127.0.0.1'); await once(upstream,'listening'); t.after(()=>upstream.close());
+  const portServer=http.createServer(); portServer.listen(0,'127.0.0.1'); await once(portServer,'listening'); const port=portServer.address().port; await new Promise(r=>portServer.close(r));
+  const child=spawn(process.execPath,['server.mjs','--api-only'],{env:{...process.env,PORT:String(port),JELLYFIN_URL:`http://127.0.0.1:${upstream.address().port}`,SPONSORBLOCK_BASE:`http://127.0.0.1:${upstream.address().port}`},stdio:['ignore','pipe','pipe']}); t.after(()=>child.kill()); await once(child.stdout,'data');
+  const base=`http://127.0.0.1:${port}`;
+  assert.equal((await fetch(base+'/api/jellyfin/me')).status,401);
+  assert.equal((await fetch(base+'/api/jellyfin/me',{headers:{cookie:'other=%broken'}})).status,401);
+  assert.equal((await fetch(base+'/api/jellyfin/login',{
+    method:'POST',headers:{origin:'https://example.invalid','content-type':'application/json'},
+    body:JSON.stringify({username:'x',password:'y'}),
+  })).status,403);
+  const login=await fetch(base+'/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'x',password:'y'})}); assert.equal(login.status,200); const cookie=login.headers.get('set-cookie').split(';')[0];
+  assert.equal((await fetch(base+'/api/jellyfin/me',{headers:{cookie:`other=%broken; ${cookie}`}})).status,200);
+  assert.equal((await fetch(base+'/api/jellyfin/logout',{method:'POST',headers:{cookie,'sec-fetch-site':'cross-site'}})).status,403);
+  const catalogue = base+'/api/jellyfin/catalogue';
+  const poster = base+'/api/jellyfin/poster/'+movieId;
+  const folder = catalogue+'?parent='+libraryId;
+  assert.equal((await fetch(catalogue)).status,401);
+  assert.equal((await fetch(folder,{headers:{cookie}})).status,404);
+  const home = await (await fetch(catalogue,{headers:{cookie}})).json();
+  assert.equal(home.libraries[0].folder,true);
+  assert.equal(home.libraries[0].name,'Movies');
+  const children = await (await fetch(folder,{headers:{cookie}})).json();
+  assert.equal(children.next,1);
+  assert.equal(children.items[0].name,'Test Movie');
+  assert.equal((await (await fetch(folder+'&start=1',{headers:{cookie}})).json()).next,null);
+  assert.equal((await fetch(poster)).status,401);
+  assert.equal((await fetch(poster,{headers:{cookie}})).headers.get('content-type'),'image/jpeg');
+  const info=await (await fetch(base+'/api/jellyfin/playback/abcdef12',{headers:{cookie}})).json(); assert.ok(!info.streamUrl.includes('test-secret'));
+  const stream=await fetch(base+info.streamUrl+'&static=false&mediaSourceId=override',{headers:{cookie,range:'bytes=0-2'}}); assert.equal(stream.status,206); assert.equal(await stream.text(),'abc'); assert.equal(seenRange,'bytes=0-2'); assert.match(seenAuth,/test-secret/);
+  assert.equal(seenMediaQuery.get('static'),'true');
+  assert.equal(seenMediaQuery.get('mediaSourceId'),'source');
+  assert.equal((await fetch(base+info.streamUrl)).status,401);
+  const other=await fetch(base+'/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'y',password:'z'})});
+  assert.equal((await fetch(poster,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
+  assert.equal((await fetch(base+info.streamUrl,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
+  const converted = await (await fetch(base+'/api/jellyfin/playback/'+transcodeId,{headers:{cookie}})).json();
+  assert.equal(converted.serverTranscoding,true);
+  assert.equal(converted.duration,12);
+  assert.equal(converted.sourceIndex,0);
+  assert.equal(converted.nextSource,1);
+  const alternate = await (await fetch(base+'/api/jellyfin/playback/'+transcodeId+'?source=1',{headers:{cookie}})).json();
+  assert.equal(alternate.sourceIndex,1);
+  assert.equal(alternate.nextSource,null);
+  assert.equal((await fetch(base+converted.streamUrl)).status,401);
+  assert.equal((await fetch(base+converted.streamUrl,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
+  const master = await (await fetch(base+converted.streamUrl,{headers:{cookie}})).text();
+  assert.doesNotMatch(master,/test-secret|\/Videos\//);
+  const variant = master.trim().split('\n').at(-1);
+  const playlist = await (await fetch(base+variant,{headers:{cookie}})).text();
+  const map = playlist.match(/URI="([^"]+)"/)[1];
+  const segment = playlist.trim().split('\n').at(-2);
+  assert.match(map,/^\/jf\/hls\//);
+  assert.match(segment,/^\/jf\/hls\//);
+  assert.equal(await (await fetch(base+segment,{headers:{cookie}})).text(),'segment');
+  const opus = await (await fetch(base+'/api/jellyfin/playback/'+transcodeId+'?conversion=opus',{headers:{cookie}})).json();
+  assert.equal(opus.serverTranscoding,true);
+  assert.equal((await fetch(base+'/jf/Users',{headers:{cookie}})).status,403);
+  const sponsors=await (await fetch(base+'/api/youtube/sponsors/abcdefghijk')).json(); assert.equal(sponsors.segments.length,1);
+  await fetch(base+'/api/jellyfin/logout',{method:'POST',headers:{cookie}}); assert.equal((await fetch(base+'/api/jellyfin/me',{headers:{cookie}})).status,401);
+  const quick = (action, body) => fetch(base + '/api/jellyfin/quick-connect/' + action, {
+    method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body),
+  });
+  const challenge = await (await quick('start', {})).json();
+  assert.equal(challenge.code,'123456');
+  assert.equal(challenge.Secret,undefined);
+  assert.notEqual(challenge.handle,'upstream-secret');
+  assert.deepEqual(await (await quick('poll',{handle:challenge.handle})).json(),{state:'pending'});
+  approved = true;
+  const loggedIn = await quick('poll',{handle:challenge.handle});
+  const quickCookie = loggedIn.headers.get('set-cookie').split(';')[0];
+  assert.equal((await fetch(base+'/api/jellyfin/me',{headers:{cookie:quickCookie}})).status,200);
+  assert.equal((await quick('poll',{handle:challenge.handle})).status,410);
+});
