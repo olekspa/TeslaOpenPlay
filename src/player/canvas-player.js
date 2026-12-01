@@ -166,7 +166,9 @@ export class CanvasPlayer {
         const reason = stalled === 'clock' ? 'The playback clock stopped advancing.'
           : `The ${stalled} stream stopped delivering data.`;
         const recovery = options.live ? 'Select the video again.' : 'Select Play to retry.';
-        this.fail(new Error(`${reason} ${recovery}`), generation);
+        this.fail(Object.assign(new Error(`${reason} ${recovery}`), {
+          code: stalled === 'clock' ? 'PLAYBACK_CLOCK_STALLED' : 'PLAYBACK_MEDIA_STALLED',
+        }), generation);
       }, 1000);
       stopWatch = this.stopPlaybackWatch = () => clearInterval(watch);
       const audioDone = track && !firstAudio.done

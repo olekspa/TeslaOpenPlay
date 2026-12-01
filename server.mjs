@@ -442,6 +442,8 @@ async function route(req, res) {
       const selection = {
         itemId, grant: key, sourceIndex: index, nextSource: nextSource < 0 ? null : nextSource,
         duration: Number(source.RunTimeTicks || 0) / 10_000_000,
+        sourceHeight: source.MediaStreams?.find(stream => stream.Type === 'Video')?.Height,
+        sourceBitrate: source.Bitrate,
       };
       if (session.media.size >= 32) void releaseMedia(session, session.media.keys().next().value).catch(() => {});
       const grant = { controller: new AbortController() };

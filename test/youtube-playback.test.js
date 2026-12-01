@@ -5,6 +5,7 @@ import { fetchYouTubeMedia, YouTubePlayback } from '../src/player/youtube-playba
 const first = { id: 'abcdefghijk', title: 'First video' };
 const second = { id: 'lmnopqrstuv', title: 'Second video' };
 const rejected = () => Object.assign(new Error('Media refused'), { code: 'YOUTUBE_MEDIA_REJECTED' });
+const stalled = () => Object.assign(new Error('Media stalled'), { code: 'PLAYBACK_MEDIA_STALLED' });
 
 function fixture({ resolve, open, available = true, start, positionConfirmed = true } = {}) {
   const calls = [];
@@ -21,7 +22,7 @@ function fixture({ resolve, open, available = true, start, positionConfirmed = t
       if (url.includes('/sponsors/')) return { segments: [{ segment: [1, 2], category: 'sponsor' }] };
       requests++;
       calls.push(['resolve', url.split('/').at(-1)]);
-      return resolve ? resolve(options) : { streamUrl: '/media/' + requests, duration: 100 };
+      return resolve ? resolve(options, url) : { streamUrl: '/media/' + requests, duration: 100 };
     },
     capture: {
       available: async () => available,
@@ -102,6 +103,41 @@ test('mid-play congestion does not start capture, and unavailable capture preser
   assert.equal(playback.mode, 'failed');
   assert.equal(messages.at(-1), 'Media refused');
   assert.equal(calls.some(call => call[0] === 'capture:open'), false);
+});
+
+test('a stalled HD stream switches once at the current position and keeps the cap for refresh', async () => {
+  const { playback, player, calls } = fixture({
+    resolve: (options, url) => ({ streamUrl: '/fixture', height: url.includes('quality=480') ? 480 : 720 }),
+  });
+  await playback.select(first);
+  playback.markFrame();
+  player.position = 27;
+  assert.equal(playback.handlePlayerError(Object.assign(new Error('Paused clock'), { code: 'PLAYBACK_CLOCK_STALLED' })), false);
+  assert.equal(playback.handlePlayerError(stalled()), true);
+  await playback.pending;
+  assert.equal(calls.at(-2)[1], first.id + '?quality=480');
+  assert.equal(calls.at(-1)[2].startAt, 27);
+  assert.equal(playback.handlePlayerError(stalled()), false);
+  assert.equal(playback.handlePlayerError(rejected()), true);
+  await playback.pending;
+  assert.equal(calls.at(-2)[1], first.id + '?quality=480');
+  assert.ok(!calls.some(call => call[0] === 'capture:open'));
+});
+
+test('a failed automatic downgrade preserves direct mode without starting capture', async () => {
+  const { playback, calls, messages } = fixture({
+    resolve(options, url) {
+      if (url.includes('quality=480')) throw new Error('Fixture has no compatible source');
+      return { streamUrl: '/fixture', height: 720 };
+    },
+  });
+  await playback.select(first);
+  playback.markFrame();
+  assert.equal(playback.handlePlayerError(stalled()), true);
+  await playback.pending;
+  assert.equal(playback.mode, 'direct');
+  assert.match(messages.at(-1), /Could not switch/);
+  assert.ok(!calls.some(call => call[0] === 'capture:open'));
 });
 
 test('Stop waits for a late capture start and cleans up without starting the canvas', async () => {

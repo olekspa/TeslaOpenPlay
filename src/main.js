@@ -419,7 +419,8 @@ async function playJellyfin(item, startAt = 0) {
   const request = ++playbackRequest;
   const controller = jellyfinLookup = new AbortController();
   const started = performance.now();
-  const bandwidthSaver = qualitySelect.value === '480p30';
+  let bandwidthSaver = qualitySelect.value === '480p30';
+  let reducedOnStall = false;
   let alternateTried = false;
   let renewed = false;
   let attempts = 0;
@@ -475,7 +476,8 @@ async function playJellyfin(item, startAt = 0) {
             const wasPlaying = played;
             played = true;
             clearJellyfinElapsed();
-            message(wasPlaying ? '' : 'Playing · ' + (media.serverTranscoding ? 'Jellyfin converted stream' : 'Jellyfin direct stream'));
+            message(wasPlaying ? '' : reducedOnStall ? 'Playing · 480p bandwidth saver' :
+              'Playing · ' + (media.serverTranscoding ? 'Jellyfin converted stream' : 'Jellyfin direct stream'));
           } else {
             wait({
               opening: media.serverTranscoding ? 'Waiting for Jellyfin to prepare the stream' : 'Waiting for stream data',
@@ -486,8 +488,22 @@ async function playJellyfin(item, startAt = 0) {
         },
         recoverJellyfin(error) {
           if (request !== playbackRequest) return false;
-          void releaseJellyfin().catch(() => {});
+          const releasing = releaseJellyfin();
           clearJellyfinElapsed();
+          if (error.code === 'PLAYBACK_MEDIA_STALLED' && played && !bandwidthSaver && attempts < 4 &&
+              (media.serverTranscoding || media.sourceHeight > 480 || media.sourceBitrate > 2_100_000)) {
+            bandwidthSaver = reducedOnStall = true;
+            const position = player.position;
+            wait('Switching Jellyfin to 480p bandwidth saver');
+            void releasing.then(() => open(conversion, media.sourceIndex, media.nextSource ?? alternateSource, position)).catch(failure => {
+              if (request !== playbackRequest) return;
+              clearJellyfinElapsed();
+              player.discardPreparedAudio();
+              message(failure.message);
+            });
+            return true;
+          }
+          void releasing.catch(() => {});
           if (error.code === 'JELLYFIN_MEDIA_GONE' && !renewed && attempts < 4) {
             renewed = true;
             wait('Reopening the Jellyfin stream');
@@ -499,7 +515,7 @@ async function playJellyfin(item, startAt = 0) {
             const fallback = !media.serverTranscoding && !conversion ? 'aac' :
               conversion !== 'opus' && codec && error.track === 'audio' ? 'opus' : null;
             if (fallback) {
-              void open(fallback, media.sourceIndex, media.nextSource ?? alternateSource);
+              void open(fallback, media.sourceIndex, media.nextSource ?? alternateSource, position);
               return true;
             }
             if (tryAnother(media.nextSource ?? alternateSource)) return true;
@@ -520,7 +536,7 @@ async function playJellyfin(item, startAt = 0) {
     function tryAnother(nextSource) {
       if (alternateTried || !Number.isInteger(nextSource)) return false;
       alternateTried = true;
-      void open(undefined, nextSource);
+      void open(undefined, nextSource, null, position);
       return true;
     }
   }
@@ -528,6 +544,7 @@ async function playJellyfin(item, startAt = 0) {
 
 function clearJellyfinElapsed() {
   clearInterval(jellyfinWaitTimer);
+  jellyfinWaitTimer = undefined;
   $('#playback-elapsed').hidden = true;
 }
 
@@ -736,6 +753,7 @@ $('#yt-search').onsubmit = event => {
   if (query) void loadYouTubeLibrary('search', query);
 };
 $('#toggle').onclick = async () => {
+  if (jellyfinWaitTimer) return;
   if (['starting', 'capture-starting'].includes(youtube.mode) || playbackState === 'loading') {
     message('Wait until playback is ready.');
     return;
@@ -785,6 +803,7 @@ for (const event of ['pointerup', 'pointercancel', 'blur']) {
 }
 seekControl.onchange = event => {
   scrubbing = false;
+  if (jellyfinWaitTimer) return;
   if (player.duration <= 0) return;
   const position = player.duration * Number(event.target.value) / 1000;
   if (jellyfinItem && !jellyfinGrant && !player.paused && position < player.duration) void playJellyfin(jellyfinItem, position);

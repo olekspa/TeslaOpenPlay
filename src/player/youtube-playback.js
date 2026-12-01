@@ -90,18 +90,20 @@ export class YouTubePlayback {
     }
   }
 
-  async openDirectOrCapture(session, position) {
+  async openDirectOrCapture(session, position, allowCapture = true) {
     try {
       const remaining = session.deadline - Date.now();
       if (remaining <= 0) throw new Error('Direct playback took too long to start.');
       const signal = AbortSignal.any([session.controller.signal, AbortSignal.timeout(remaining)]);
-      this.message(session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
+      this.message(!allowCapture ? 'Trying a lighter YouTube stream…' :
+        session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
       const qualityQuery = session.quality === '480p30' ? '?quality=480' : '';
       const media = await this.api('/api/youtube/streams/' + session.item.id + qualityQuery, { signal });
       const sponsors = await session.sponsors;
       if (this.session !== session) return;
       const startupMs = session.deadline - Date.now();
       if (startupMs <= 0) throw new Error('Direct playback took too long to start.');
+      session.height = media.height;
       this.setMode('direct');
       this.begin(media.title || session.item.title, media.streamUrl, {
         audioUrl: media.audioUrl, duration: media.duration, sponsors: sponsors || [],
@@ -109,6 +111,7 @@ export class YouTubePlayback {
         startAt: position, startupMs, fetchFn: fetchYouTubeMedia, preserveAudioOnError: true,
       });
       const notices = [];
+      if (!allowCapture && media.height === 480) notices.push('Stream stalled. Retrying in 480p.');
       if (Number.isFinite(media.height) && media.height > 0 && media.height < 480) {
         const limit = session.quality === '480p30' ? '480p source' : '480p or higher source';
         notices.push(`Playing at ${media.height}p. A compatible ${limit} was unavailable.`);
@@ -116,7 +119,9 @@ export class YouTubePlayback {
       if (!sponsors) notices.push('SponsorBlock is unavailable for this video.');
       if (notices.length) this.message(notices.join(' '));
     } catch (error) {
-      if (this.session === session) await this.fallback(session, position, error);
+      if (this.session !== session) return;
+      if (!allowCapture) throw error;
+      await this.fallback(session, position, error);
     }
   }
 
@@ -133,6 +138,24 @@ export class YouTubePlayback {
       return true;
     }
     if (this.mode !== 'direct') return false;
+    if (session.started && error.code === 'PLAYBACK_MEDIA_STALLED' && session.quality !== '480p30' && session.height > 480) {
+      const position = this.player.position;
+      session.quality = '480p30';
+      session.deadline = Date.now() + DIRECT_START_MS;
+      this.setMode('starting');
+      void this.enqueue(async () => {
+        if (this.session !== session) return;
+        try {
+          await this.openDirectOrCapture(session, position, false);
+        } catch (failure) {
+          if (this.session !== session) return;
+          this.setMode('direct');
+          this.player.discardPreparedAudio?.();
+          this.message('Could not switch to a lighter stream. ' + failure.message);
+        }
+      });
+      return true;
+    }
     const rejected = error.code === 'YOUTUBE_MEDIA_REJECTED';
     if (session.started && !rejected) return false;
     const position = this.player.position;
