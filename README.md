@@ -67,7 +67,18 @@ If an eligible YouTube or Jellyfin stream stops delivering media after playback 
 
 ### Optional playback check
 
-After `npm run build`, run `python tools/build_playback_check.py` with FFmpeg and the `libx264` encoder available. This adds two synthetic one-minute clips to `dist/assets`. The next build clears those generated clips. When both clips are installed, **Run playback check** appears next to the quality selector. The check uses the same player and authenticated gateway as regular playback, without requiring a media account. No encoding runs when a viewer opens the fixture.
+To include the check in a Docker image, build and run the `playback-check` target.
+
+```sh
+docker build --pull --target playback-check --tag tesla-open-play:playback-check .
+docker run --rm --init --read-only --tmpfs /tmp -p 127.0.0.1:8787:8787 tesla-open-play:playback-check
+```
+
+This target adds two synthetic one-minute clips and uses FFmpeg during the build. The default image stays smaller and omits the clips. Both images run without FFmpeg.
+
+For a source installation, run `python tools/build_playback_check.py` after `npm run build` with FFmpeg and the `libx264` encoder available. This adds the clips to `dist/assets`. The next frontend build clears them.
+
+When both clips are installed, **Run playback check** appears next to the quality selector. The check uses the same player and HTTP path as regular playback and needs no media account.
 
 While parked, select **720p preferred** and run the check. Look for a white flash and a short tone together every five seconds, and try Pause, seek, and Replay. Playback diagnostics show first-frame time, canvas size, and late frames. Repeat with **480p bandwidth saver** to compare. The clip checks the browser and network path. Provider negotiation and automatic recovery can be checked separately with a YouTube or Jellyfin stream.
 

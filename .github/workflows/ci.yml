@@ -48,3 +48,28 @@ jobs:
           curl --fail --silent --show-error --head -H 'Accept-Encoding: br' "http://$endpoint$asset" | grep -i '^Content-Encoding: br'
           test "$(docker exec "$container" id -u)" = 1000
           docker exec "$container" /opt/openplay/venv/bin/python -c 'import yt_dlp, yt_dlp_ejs'
+          curl --fail --silent --show-error "http://$endpoint/api/capabilities" | grep -F '"playbackCheck":false'
+      - name: Build and verify playback-check container
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          docker build --target playback-check --tag tesla-open-play:check .
+          container=$(docker run --detach --read-only --tmpfs /tmp --init --publish 127.0.0.1::8787 tesla-open-play:check)
+          trap 'docker logs "$container"; docker rm -f "$container"' EXIT
+          endpoint=$(docker port "$container" 8787/tcp)
+          curl --fail --silent --show-error --max-time 3 --retry 5 --retry-all-errors "http://$endpoint/api/capabilities" | grep -F '"playbackCheck":true'
+          test "$(docker exec "$container" id -u)" = 1000
+          docker exec "$container" sh -c '! command -v ffmpeg'
+          for height in 480 720; do
+            name="openplay-check-$height"
+            manifest=$(curl --fail --silent --show-error "http://$endpoint/assets/$name.m3u8")
+            printf '%s\n' "$manifest" | grep -Fx '#EXT-X-ENDLIST'
+            printf '%s\n' "$manifest" | grep -Fx "#EXT-X-MAP:URI=\"$name-init.mp4\""
+            curl --fail --silent --show-error --head "http://$endpoint/assets/$name-init.mp4" | grep -i '^Content-Type: video/mp4'
+            test "$(printf '%s\n' "$manifest" | grep -Ec "^$name-[0-9]{3}\.m4s$")" = 30
+            printf '%s\n' "$manifest" | grep -E "^$name-[0-9]{3}\.m4s$" | while IFS= read -r segment; do
+              curl --fail --silent --show-error --head --output /dev/null "http://$endpoint/assets/$segment"
+            done
+            curl --fail --silent --show-error --output "$RUNNER_TEMP/$name.m4s" "http://$endpoint/assets/$name-000.m4s"
+            test -s "$RUNNER_TEMP/$name.m4s"
+          done

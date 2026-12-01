@@ -11,3 +11,5 @@
 !extractor-command.mjs
 !jellyfin-hls.mjs
 !LICENSE
+!tools/
+!tools/build_playback_check.py
