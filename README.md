@@ -16,7 +16,7 @@ python -m venv .venv
 npm run dev
 ```
 
-Open [the local development page](http://127.0.0.1:5173). Set `JELLYFIN_URL` in the shell before starting if Jellyfin is on another machine. The default is `http://127.0.0.1:8096`. Jellyfin supports password sign-in and Quick Connect. A supported external JavaScript runtime such as Deno may be needed for yt-dlp's YouTube extraction. See [yt-dlp's runtime and EJS setup](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+Open [the local development page](http://127.0.0.1:5173). Set `JELLYFIN_URL` in the shell before starting if Jellyfin is on another machine. The default is `http://127.0.0.1:8096`. Jellyfin supports password sign-in and Quick Connect. OpenPlay configures yt-dlp to use Node.js for YouTube extraction. The Python requirements include yt-dlp's EJS package. See [yt-dlp's runtime and EJS setup](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
 
 ```sh
 npm test
