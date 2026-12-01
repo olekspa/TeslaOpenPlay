@@ -17,6 +17,11 @@
 !/src/
 !/test/
 !/tools/
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
 /tools/vm_browser_test.py
 /tools/stage_public_gateway.py
 __pycache__/
