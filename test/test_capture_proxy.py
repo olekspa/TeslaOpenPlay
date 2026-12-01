@@ -177,6 +177,7 @@ class CaptureControlTests(unittest.TestCase):
         self.assertIn(b"'-g', '60'", wrapper)
         self.assertNotIn(b'scale=640:360', wrapper)
         self.assertIn(b"'-maxrate', '3200k'", wrapper)
+        self.assertIn(b"'-fps_mode', 'cfr', '-r', '30'", wrapper)
 
     def test_480p30_profile_scales_on_vaapi_and_caps_the_video_rate(self):
         script = Path(__file__).resolve().parents[1] / 'tools' / 'start_vm_capture.py'
