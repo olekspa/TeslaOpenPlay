@@ -178,7 +178,7 @@ def require_video_fullscreen(video_id):
 def start_capture(quality=None, video_id=None):
     global capture_process, capture_baseline, capture_run_id, capture_quality
     quality = os.environ.get('OPENPLAY_CAPTURE_QUALITY', '720p30') if quality is None else quality
-    if quality not in ('360p15', '720p15', '720p30'):
+    if quality not in ('360p15', '480p30', '720p15', '720p30'):
         raise ValueError('Unsupported capture quality')
     if video_id is not None and (not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id)):
         raise ValueError('Invalid YouTube video ID')

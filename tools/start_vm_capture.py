@@ -11,11 +11,18 @@ import secrets
 import pathlib
 import subprocess
 
+profiles = {
+    '360p15': (640, 360, 15, 850, 1400),
+    '480p30': (854, 480, 30, 1550, 2100),
+    '720p15': (1280, 720, 15, 1800, 2500),
+    '720p30': (1280, 720, 30, 2500, 3200),
+}
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--duration', type=int, default=90)
 parser.add_argument('--run-id', default=None)
 parser.add_argument('--lease-seconds', type=int, default=0)
-parser.add_argument('--quality', choices=('360p15', '720p15', '720p30'), default='720p30')
+parser.add_argument('--quality', choices=profiles, default='720p30')
 parser.add_argument('--video-id', default=None)
 args = parser.parse_args()
 if not 10 <= args.duration <= 28800:
@@ -37,13 +44,19 @@ remote = '' if vm_local else os.environ.get('OPENPLAY_CAPTURE_SSH_HOP', '').stri
 if remote:
     remote += ' '
 container = 'docker exec --user 1000:1000 '
+width, height, fps, bitrate, peak_bitrate = profiles[args.quality]
+video_filters = 'format=nv12,hwupload'
+if height < 720:
+    video_filters += f',scale_vaapi=w={width}:h={height}'
+gop = str(fps * 2)
 # The marker in argv lets the adapter verify PID ownership before a signal.
 argv = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
         '-init_hw_device', 'vaapi=va:/dev/dri/renderD128', '-filter_hw_device', 'va',
-        '-f', 'x11grab', '-video_size', '1280x720', '-framerate', ('30' if args.quality == '720p30' else '15'), '-i', ':0.0',
+        '-f', 'x11grab', '-video_size', '1280x720', '-framerate', str(fps), '-i', ':0.0',
         '-f', 'pulse', '-i', 'null.monitor', '-t', str(args.duration),
-        '-vf', ('format=nv12,hwupload' if args.quality.startswith('720p') else 'scale=640:360,format=nv12,hwupload'), '-c:v', 'h264_vaapi',
-        '-qp', '24', '-g', ('60' if args.quality == '720p30' else '30'), '-keyint_min', ('60' if args.quality == '720p30' else '30'), '-sc_threshold', '0',
+        '-vf', video_filters, '-c:v', 'h264_vaapi',
+        '-rc_mode', 'VBR', '-b:v', f'{bitrate}k', '-maxrate', f'{peak_bitrate}k', '-bufsize', f'{peak_bitrate * 2}k',
+        '-g', gop, '-keyint_min', gop, '-sc_threshold', '0',
         '-c:a', 'aac', '-b:a', '96k', '-metadata', 'comment=openplay-'+run_id,
         '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
         '-hls_delete_threshold', '12',

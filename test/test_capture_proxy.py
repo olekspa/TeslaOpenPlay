@@ -176,6 +176,17 @@ class CaptureControlTests(unittest.TestCase):
         self.assertIn(b"'format=nv12,hwupload'", wrapper)
         self.assertIn(b"'-g', '60'", wrapper)
         self.assertNotIn(b'scale=640:360', wrapper)
+        self.assertIn(b"'-maxrate', '3200k'", wrapper)
+
+    def test_480p30_profile_scales_on_vaapi_and_caps_the_video_rate(self):
+        script = Path(__file__).resolve().parents[1] / 'tools' / 'start_vm_capture.py'
+        with patch.object(sys, 'argv', ['start_vm_capture.py', '--quality', '480p30']), patch('subprocess.run') as run:
+            runpy.run_path(str(script), run_name='__main__')
+        wrapper = run.call_args.kwargs['input']
+        self.assertIn(b"'-framerate', '30'", wrapper)
+        self.assertIn(b"scale_vaapi=w=854:h=480", wrapper)
+        self.assertIn(b"'-c:v', 'h264_vaapi'", wrapper)
+        self.assertIn(b"'-maxrate', '2100k'", wrapper)
 
     def test_expired_viewer_lease_retries_only_the_selected_source(self):
         script = Path(__file__).resolve().parents[1] / 'tools' / 'start_vm_capture.py'

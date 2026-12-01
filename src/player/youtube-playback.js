@@ -107,7 +107,12 @@ export class YouTubePlayback {
         browserAudio: Boolean(media.audioUrl),
         startAt: position, startupMs, fetchFn: fetchYouTubeMedia, preserveAudioOnError: true,
       });
-      if (!sponsors) this.message('SponsorBlock is unavailable for this video.');
+      const notices = [];
+      if (Number.isFinite(media.height) && media.height > 0 && media.height < 480) {
+        notices.push(`Playing at ${media.height}p. A compatible 480p or higher source was unavailable.`);
+      }
+      if (!sponsors) notices.push('SponsorBlock is unavailable for this video.');
+      if (notices.length) this.message(notices.join(' '));
     } catch (error) {
       if (this.session === session) await this.fallback(session, position, error);
     }

@@ -17,7 +17,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <details class="yt-settings"><summary>Playback settings</summary><div class="yt-setting-list">
       <label id="yt-account-setting" class="capture-fullscreen-option" hidden><input type="checkbox" id="yt-account-playback"> Play in signed-in Firefox</label>
       <label class="capture-fullscreen-option"><input type="checkbox" id="skip-sponsors"> Skip sponsor segments</label>
-      <label id="capture-quality" class="capture-quality" hidden>Picture quality <select id="capture-quality-select"><option value="360p15">360p · 15 fps</option><option value="720p15">720p · 15 fps</option><option value="720p30" selected>720p · 30 fps</option></select></label>
+      <label id="capture-quality" class="capture-quality" hidden>Picture quality <select id="capture-quality-select"><option value="480p30">480p · 30 fps</option><option value="720p15">720p · 15 fps</option><option value="720p30" selected>720p · 30 fps</option></select></label>
     </div></details>
   </div>
   <section class="yt-feed" aria-labelledby="yt-library-title">
@@ -27,7 +27,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
   </section>
 </section>
 <section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p>Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" placeholder="Search movies and episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
-<section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="time">0:00 / 0:00</span><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
+<section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek" disabled><span id="time">0:00 / 0:00</span><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
   <summary>Playback diagnostics</summary>
   <dl>
     <div><dt>First frame after opening</dt><dd data-metric="firstFrame">—</dd></div>
@@ -87,6 +87,9 @@ const player = new CanvasPlayer($('canvas'), {
     toggle.textContent = state === 'playing' ? '❚❚' : '▶';
     toggle.setAttribute('aria-label', state === 'playing' ? 'Pause' : state === 'ended' ? 'Replay' : 'Play');
     theaterPanel.dataset.state = state;
+    seekControl.disabled = !player.url || !player.duration || Boolean(player.options?.live);
+    if (state === 'loading') updateTimeline(player.position, player.duration);
+    if (state === 'stopped') updateTimeline(0, 0);
     if (diagnosticsPanel.open) renderDiagnostics();
     screenEmpty.hidden = ['playing', 'paused', 'ended'].includes(state);
     screenEmpty.querySelector('strong').textContent = state === 'loading' ? 'Opening video…' :
@@ -96,12 +99,7 @@ const player = new CanvasPlayer($('canvas'), {
   onFirstFrame() {
     youtube.markFrame();
   },
-  onTime(time, duration) {
-    const label = duration ? `${fmt(time)} / ${fmt(duration)}` : `LIVE · ${fmt(time)}`;
-    if (timeLabel.textContent !== label) timeLabel.textContent = label;
-    const progress = duration ? String(Math.min(1000, Math.round(time / duration * 1000))) : '0';
-    if (!scrubbing && seekControl.value !== progress) seekControl.value = progress;
-  },
+  onTime: updateTimeline,
   onError(error) {
     if (player.options?.recoverJellyfin?.(error)) return;
     if (!youtube.handlePlayerError(error)) message(error.message || String(error));
@@ -112,6 +110,15 @@ const player = new CanvasPlayer($('canvas'), {
     message('Sponsor skip did not load. Resuming with sponsor skipping off.');
   },
 });
+
+function updateTimeline(time, duration) {
+  const live = Boolean(player.options?.live);
+  const label = live ? `LIVE · ${fmt(time)}` : `${fmt(time)} / ${fmt(duration)}`;
+  if (timeLabel.textContent !== label) timeLabel.textContent = label;
+  const progress = duration ? String(Math.min(1000, Math.round(time / duration * 1000))) : '0';
+  seekControl.disabled = !duration || live;
+  if (!scrubbing && seekControl.value !== progress) seekControl.value = progress;
+}
 
 function renderDiagnostics() {
   const stats = player.getDiagnostics();
@@ -229,7 +236,6 @@ function begin(title, url, options = {}) {
   if (!options.onPlaybackStage) message('');
   $('#screen-empty').hidden = true;
   $('#title').textContent = title;
-  $('#seek').disabled = Boolean(options.live);
   void player.play(url, $('#skip-sponsors').checked ? options : { ...options, sponsors: [] });
 }
 
@@ -723,6 +729,7 @@ $('#toggle').onclick = async () => {
   }
   if (jellyfinItem && !jellyfinGrant) return playJellyfin(jellyfinItem, player.ended ? 0 : player.position);
   if (player.playing) return player.pause();
+  if (playbackState === 'error') message('');
   if (!player.options?.browserAudio) player.prepareAudio();
   return player.resume();
 };
@@ -754,7 +761,7 @@ seekControl.onchange = event => {
   scrubbing = false;
   if (player.duration <= 0) return;
   const position = player.duration * Number(event.target.value) / 1000;
-  if (jellyfinItem && !jellyfinGrant) void playJellyfin(jellyfinItem, position);
+  if (jellyfinItem && !jellyfinGrant && !player.paused && position < player.duration) void playJellyfin(jellyfinItem, position);
   else void player.seek(position);
 };
 function showTheaterToolbar() {

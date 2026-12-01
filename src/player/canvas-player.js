@@ -1,5 +1,6 @@
 import { normalizeSegments, segmentAt } from './sponsors.js';
 import { audioTimelineOrigin } from './timeline.js';
+import { PlaybackProgress } from './playback-progress.js';
 
 const rangeCacheBytes = 16 * 1024 * 1024;
 
@@ -55,8 +56,10 @@ export class CanvasPlayer {
       framesDrawn: 0, lateFrames: 0, width: 0, height: 0, audioEnd: null, audioOutput: null,
     };
     this.ended = false;
+    this.paused = false;
     this.playing = false;
     this.url = url; this.options = options; this.position = options.startAt || 0;
+    this.duration = Number.isFinite(options.duration) && options.duration > 0 ? options.duration : 0;
     this.skipSponsors = Boolean(options.sponsors?.length);
     const openingSkip = segmentAt(normalizeSegments(options.sponsors, options.duration || Infinity), this.position);
     if (openingSkip && openingSkip.segment[1] + 0.25 < (options.duration || Infinity)) {
@@ -65,6 +68,7 @@ export class CanvasPlayer {
     }
     this.onState('loading');
     const loadingTimer = setTimeout(() => this.fail(new Error('Playback took too long to load. Try the video again.'), generation), options.startupMs ?? 45000);
+    let stopWatch;
     try {
       this.cleanup();
       if (generation !== this.generation) return;
@@ -125,7 +129,7 @@ export class CanvasPlayer {
       const audioBuffers = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
       const firstAudio = audioBuffers ? await audioBuffers.next() : null;
       if (generation !== this.generation) return;
-      if (track && firstAudio.done) throw new Error('No audio could be decoded at this position.');
+      if (track && firstAudio.done && start === 0) throw new Error('No audio could be decoded at this position.');
       const segments = normalizeSegments(options.sponsors, this.duration || Infinity);
       if (options.browserAudio) {
         try {
@@ -148,32 +152,31 @@ export class CanvasPlayer {
         this.options = { ...options, skipFrom: undefined };
         this.onSkip('Skipped sponsor segment.');
       }
-      const audioDone = track
-        ? this.scheduleAudio(audioBuffers, firstAudio.value, audioOrigin, start, base, generation)
-            .catch(error => this.fail(error, generation))
-        : null;
       let tailClock;
       const clock = () => {
         if (!options.browserAudio || !audio.ended) return audio.currentTime;
         tailClock ??= performance.now();
         return audio.currentTime + (performance.now() - tailClock) / 1000;
       };
-      async function* withFirst() {
-        try {
-          yield first.value;
-          while (true) {
-            const before = performance.now();
-            const next = await frames.next();
-            if (next.done) return;
-            metrics.frameWaitMaxMs = Math.max(metrics.frameWaitMaxMs ?? 0, performance.now() - before);
-            yield next.value;
-          }
-        } finally {
-          await frames.return();
-        }
-      }
+      const progress = new PlaybackProgress(performance.now(), clock(), options.stallMs ?? (options.live ? 30_000 : 20_000));
+      const watch = setInterval(() => {
+        if (generation !== this.generation) return;
+        const stalled = progress.check(performance.now(), clock(), !globalThis.document?.hidden);
+        if (!stalled) return;
+        const reason = stalled === 'clock' ? 'The playback clock stopped advancing.'
+          : `The ${stalled} stream stopped delivering data.`;
+        const recovery = options.live ? 'Select the video again.' : 'Select Play to retry.';
+        this.fail(new Error(`${reason} ${recovery}`), generation);
+      }, 1000);
+      stopWatch = this.stopPlaybackWatch = () => clearInterval(watch);
+      const audioDone = track && !firstAudio.done
+        ? this.scheduleAudio(progress.read('audio', firstAudio.value, audioBuffers), audioOrigin, start, base, generation)
+            .catch(error => this.fail(error, generation))
+        : null;
       let frameEnd = start;
-      for await (const frame of withFirst()) {
+      for await (const frame of progress.read('video', first.value, frames, wait => {
+        metrics.frameWaitMaxMs = Math.max(metrics.frameWaitMaxMs ?? 0, wait);
+      })) {
         if (generation !== this.generation) break;
         const time = Math.max(0, frame.timestamp - videoOrigin);
         await this.waitForClock(clock, base + time - start - 0.02, generation);
@@ -217,16 +220,18 @@ export class CanvasPlayer {
       this.position = this.duration || frameEnd;
       this.onTime(this.position, this.duration);
       this.onState('ended');
-    } catch (e) { this.fail(e, generation); } finally { clearTimeout(loadingTimer); }
+    } catch (e) { this.fail(e, generation); } finally {
+      clearTimeout(loadingTimer);
+      stopWatch?.();
+    }
   }
   retryWithWebAudio(generation) {
     if (generation !== this.generation || !this.options?.browserAudio) return;
     return this.play(this.url, { ...this.options, browserAudio: false, startAt: this.position });
   }
-  async scheduleAudio(buffers, first, origin, start, base, generation) {
-    async function* withFirstAudio() { yield first; yield* buffers; }
+  async scheduleAudio(buffers, origin, start, base, generation) {
     let audioEnd = base;
-    for await (const item of withFirstAudio()) {
+    for await (const item of buffers) {
       if (generation !== this.generation) break;
       const relative = item.timestamp - origin;
       while (generation === this.generation && base + relative - start > this.audio.currentTime + 2) await delay(50);
@@ -285,7 +290,14 @@ export class CanvasPlayer {
       : error instanceof Error && /fetching/i.test(error.message)
         ? new Error('The media stream could not be fetched. Try again.') : error);
   }
-  async pause() { if (!this.url) return; ++this.generation; this.playing = false; this.cleanup(); this.onState('paused'); }
+  async pause() {
+    if (!this.url) return;
+    ++this.generation;
+    this.playing = false;
+    this.paused = true;
+    this.cleanup();
+    this.onState('paused');
+  }
   resume() {
     if (!this.url) return;
     if (this.options.browserAudio) this.prepareBrowserAudio();
@@ -299,7 +311,25 @@ export class CanvasPlayer {
     if (fallback !== undefined && !this.playing) void this.seek(fallback, undefined, []);
   }
   seek(time, skipFrom, sponsors = this.options?.sponsors) {
-    if (!this.url) return;
+    if (!this.url || !Number.isFinite(time)) return;
+    const target = Math.max(0, Math.min(this.duration || time, time));
+    if (skipFrom === undefined && this.duration > 0 && target === this.duration) {
+      ++this.generation;
+      this.playing = this.paused = false;
+      this.ended = true;
+      this.discardPreparedAudio();
+      this.cleanup();
+      this.position = target;
+      this.onTime(target, this.duration);
+      this.onState('ended');
+      return;
+    }
+    if (skipFrom === undefined && this.paused) {
+      this.ended = false;
+      this.position = target;
+      this.onTime(target, this.duration);
+      return;
+    }
     this.retainAudio();
     if (this.browserAudio) {
       this.preparedBrowserAudio = this.browserAudio;
@@ -307,7 +337,7 @@ export class CanvasPlayer {
     } else if (this.options.browserAudio && !this.preparedBrowserAudio) {
       this.prepareBrowserAudio();
     }
-    return this.play(this.url, { ...this.options, sponsors, skipFrom, startupMs: skipFrom === undefined ? undefined : 8000, startAt: Math.max(0, Math.min(this.duration || time, time)) });
+    return this.play(this.url, { ...this.options, sponsors, skipFrom, startupMs: skipFrom === undefined ? undefined : 8000, startAt: target });
   }
   retainAudio() {
     if (this.preparedAudio || !this.audio || this.audio.state === 'closed') return;
@@ -317,6 +347,7 @@ export class CanvasPlayer {
   async stop({ keepAudio = false } = {}) {
     ++this.generation;
     this.playing = false;
+    this.paused = this.ended = false;
     this.url = null;
     this.options = null;
     if (keepAudio) this.retainAudio();
@@ -325,6 +356,8 @@ export class CanvasPlayer {
     this.onState('stopped');
   }
   cleanup() {
+    this.stopPlaybackWatch?.();
+    this.stopPlaybackWatch = null;
     const audio = this.audio;
     this.audio = null;
     this.releaseBrowserAudio(this.browserAudio);

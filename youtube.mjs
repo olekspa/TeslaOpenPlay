@@ -45,18 +45,37 @@ export async function searchYouTube(query, signal) {
   const data = await extract(`ytsearch12:${query}`, true, signal);
   return (data.entries || []).filter(x => idPattern.test(x.id || '')).map(x => ({ id:x.id, title:x.title || 'Untitled', uploader:x.channel || x.uploader || '', duration:x.duration || 0, live:x.is_live === true || x.live_status === 'is_live' }));
 }
+
+export function pickVideoCandidates(formats) {
+  const usable = formats.filter(format => format.ext === 'mp4' && /^avc1/.test(format.vcodec || '') &&
+    Number.isFinite(format.height) && format.height > 0 && format.height <= 1080);
+  const recommended = format => format.height >= 480 && format.height <= 720;
+  const tiers = [
+    usable.filter(format => recommended(format) && !(format.fps > 30)),
+    usable.filter(format => recommended(format) && format.fps > 30),
+    usable.filter(format => format.height > 720),
+    usable.filter(format => format.height < 480),
+  ];
+  for (const tier of tiers) {
+    tier.sort((a, b) => b.height - a.height || (a.fps > 30) - (b.fps > 30) ||
+      (b.acodec !== 'none') - (a.acodec !== 'none') || (b.tbr || 0) - (a.tbr || 0));
+  }
+  const firstPass = tiers.flatMap((tier, index) => tier.slice(0, index === 0 ? 3 : 1));
+  const remaining = tiers.flat().filter(format => !firstPass.includes(format));
+  return [...firstPass, ...remaining].slice(0, 6);
+}
+
 export async function getYouTubeStreams(id, signal) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
   const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
   if (data.is_live || data.live_status === 'is_live') throw new Error('Live streams are not supported yet.');
   const formats = (data.formats || []).filter(f => f.protocol === 'https' && validStream(f.url));
-  const videos = formats.filter(f => f.ext === 'mp4' && /^avc1/.test(f.vcodec || '') && f.height && f.height <= 1080)
-    .sort((a,b) => ((b.height <= 720 ? b.height : 0)-(a.height <= 720 ? a.height : 0)) || ((b.acodec !== 'none')-(a.acodec !== 'none')) || ((b.tbr || 0)-(a.tbr || 0)));
+  const videos = pickVideoCandidates(formats);
   const audios = formats.filter(f => f.vcodec === 'none' && f.ext === 'm4a' && /^mp4a\.40\.2/.test(f.acodec || '') && !/-\d+$/.test(f.format_id || '')).sort((a,b) => (b.abr || 0)-(a.abr || 0));
   if (!videos.length) throw new Error('No compatible H.264 MP4 stream was found for this video.');
   let audio;
   let video;
-  for (const candidate of videos.slice(0, 6)) {
+  for (const candidate of videos) {
     if (!(await probeFormat(candidate, signal))) continue;
     if (candidate.acodec !== 'none') { video = candidate; break; }
     if (audio === undefined) {
