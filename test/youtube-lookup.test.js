@@ -12,6 +12,13 @@ test('YouTube keeps the playback slot through probing and cancels abandoned work
     formats: [{ protocol: 'https', url: 'https://media.googlevideo.com/fixture',
       ext: 'mp4', vcodec: 'avc1', acodec: 'mp4a.40.2', height: 480 }],
   };
+  const splitId = 'zyxwvutsrqp';
+  const split = { title: 'Split fixture', formats: [
+    { ...result.formats[0], url: 'https://media.googlevideo.com/video', height: 720, acodec: 'none' },
+    { ...result.formats[0], url: 'https://media.googlevideo.com/audio', ext: 'm4a', vcodec: 'none', abr: 128 },
+    { ...result.formats[0], url: 'https://media.googlevideo.com/backup', ext: 'm4a', vcodec: 'none', abr: 64 },
+    ...result.formats,
+  ] };
   const dir = await mkdtemp(path.join(os.tmpdir(), 'openplay-lookup-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const calls = path.join(dir, 'calls');
@@ -21,6 +28,8 @@ with Path(__file__).with_name('calls').open('a') as log:
     print(sys.argv[-1], file=log)
 if '--flat-playlist' in sys.argv:
     print(${JSON.stringify(JSON.stringify({ entries: [null, { id: 'abcdefghijk', title: 'Fixture' }] }))})
+elif sys.argv[-1].endswith(${JSON.stringify(splitId)}):
+    print(${JSON.stringify(JSON.stringify(split))})
 else:
     print(${JSON.stringify(JSON.stringify(result))})
 `);
@@ -31,11 +40,16 @@ else:
 
   const started = Promise.withResolvers();
   let holdProbe = true;
-  const probes = t.mock.method(https, 'request', (_url, { signal }, callback) => {
+  let respond;
+  const probes = t.mock.method(https, 'request', (url, { signal }, callback) => {
     const request = new EventEmitter();
     request.setTimeout = () => {};
     request.end = () => {
-      if (holdProbe) {
+      if (respond) {
+        respond(new URL(url).pathname, signal, statusCode => {
+          callback({ statusCode, headers: { 'content-range': 'bytes 0-0/5000' }, destroy() {} });
+        }, reason => request.emit('error', reason));
+      } else if (holdProbe) {
         signal.addEventListener('abort', () => request.emit('error', signal.reason), { once: true });
         started.resolve();
       } else {
@@ -64,4 +78,43 @@ else:
   assert.equal(next.height, 480);
   assert.match(next.streamUrl, /^\/api\/youtube\/media\/[\w-]{32}$/);
   assert.equal(probes.mock.callCount(), 2);
+
+  await t.test('probes the preferred AAC and video in parallel, with ranked audio fallback', { timeout: 3000 }, async () => {
+    const requested = [];
+    let sendVideo;
+    respond = (name, _signal, send) => {
+      requested.push(name);
+      if (name === '/video') sendVideo = send;
+      if (name === '/audio') {
+        send(403);
+        sendVideo(206);
+      }
+      if (name === '/backup') send(206);
+    };
+    const media = await getYouTubeStreams(splitId);
+    assert.equal(media.height, 720);
+    assert.match(media.audioUrl, /^\/api\/youtube\/media\/[\w-]{32}$/);
+    assert.deepEqual(requested, ['/video', '/audio', '/backup']);
+  });
+
+  await t.test('cancels speculative audio when a muxed fallback wins', { timeout: 3000 }, async () => {
+    const requested = [];
+    let cancelled = false;
+    respond = (name, signal, send, fail) => {
+      requested.push(name);
+      if (name === '/audio') {
+        signal.addEventListener('abort', () => {
+          cancelled = true;
+          fail(signal.reason);
+        }, { once: true });
+      } else {
+        send(name === '/video' ? 403 : 206);
+      }
+    };
+    const media = await getYouTubeStreams(splitId);
+    assert.equal(media.height, 480);
+    assert.equal(media.audioUrl, null);
+    assert.equal(cancelled, true);
+    assert.deepEqual(requested, ['/video', '/audio', '/fixture']);
+  });
 });

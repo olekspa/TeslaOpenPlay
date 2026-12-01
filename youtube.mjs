@@ -121,16 +121,40 @@ async function resolveYouTubeStreams(id, signal, maxHeight) {
     : 'No compatible H.264 MP4 stream was found for this video.');
   let audio;
   let video;
-  for (const candidate of videos) {
-    if (candidate.acodec === 'none' && (audio === null || !audios.length)) continue;
-    if (!(await probeFormat(candidate, signal))) continue;
-    if (candidate.acodec !== 'none') { video = candidate; break; }
-    if (audio === undefined) {
-      audio = null;
-      for (const track of audios.slice(0, 4)) if (await probeFormat(track, signal)) { audio = track; break; }
+  let firstAudioProbe;
+  const audioController = new AbortController();
+  try {
+    for (const candidate of videos) {
+      const split = candidate.acodec === 'none';
+      if (split && (audio === null || !audios.length)) continue;
+      const videoProbe = probeFormat(candidate, signal);
+      if (split && !firstAudioProbe) {
+        const audioSignal = AbortSignal.any([signal, audioController.signal]);
+        // Start one audio probe alongside video. Try other tracks only after
+        // a video probe succeeds, and release the speculative request on exit.
+        firstAudioProbe = probeFormat(audios[0], audioSignal).catch(() => false);
+      }
+      if (!(await videoProbe)) continue;
+      if (!split) { video = candidate; break; }
+      if (audio === undefined) {
+        const firstAudioUsable = await firstAudioProbe;
+        signal.throwIfAborted();
+        audio = firstAudioUsable ? audios[0] : null;
+        if (!audio) {
+          for (const track of audios.slice(1, 4)) {
+            if (await probeFormat(track, signal)) { audio = track; break; }
+          }
+        }
+      }
+      if (audio) { video = candidate; break; }
     }
-    if (audio) { video = candidate; break; }
+  } finally {
+    if (firstAudioProbe) {
+      audioController.abort();
+      await firstAudioProbe;
+    }
   }
+  signal.throwIfAborted();
   if (!video) throw new Error('YouTube refused the available streams. Try another video or refresh the extractor.');
   return { id, title:data.title || 'YouTube', duration:data.duration || 0, streamUrl:register(video), audioUrl:video.acodec === 'none' ? register(audio) : null, height:video.height };
 }
