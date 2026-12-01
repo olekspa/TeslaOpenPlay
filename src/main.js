@@ -64,6 +64,7 @@ let playbackRequest = 0;
 let jellyfinLookup;
 let jellyfinWaitTimer;
 let jellyfinGrant;
+let jellyfinRelease;
 let jellyfinItem;
 const theaterPanel = $('.player-panel');
 let toolbarTimer;
@@ -378,7 +379,7 @@ $('#playback-check').onclick = async () => {
     player.prepareAudio();
     setTheaterMode(true);
     const height = qualitySelect.value === '480p30' ? 480 : 720;
-    await Promise.all([leaveJellyfin(), youtube.replace(null, true)]);
+    await Promise.all([leaveJellyfin(), youtube.replace(null, true, { requireIdle: true })]);
     if (request !== playbackRequest) return;
     diagnosticsPanel.open = true;
     begin(`Playback check · ${height}p30`, `/assets/openplay-check-${height}.m3u8`, { duration: 60 });
@@ -391,13 +392,13 @@ $('#playback-check').onclick = async () => {
 
 async function playYouTube(item, options) {
   requireBrowserPlayback(window);
-  void leaveJellyfin().catch(() => {});
+  ++playbackRequest;
+  const previousRelease = leaveJellyfin();
   setTheaterMode(true);
   player.prepareAudio();
-  playbackRequest++;
   await youtube.select(item, {
     firefox: signedInYoutube && $('#yt-account-playback').checked,
-    skipSponsors: $('#skip-sponsors').checked, quality: qualitySelect.value, ...options,
+    skipSponsors: $('#skip-sponsors').checked, quality: qualitySelect.value, ...options, previousRelease,
   });
 }
 
@@ -479,7 +480,7 @@ let catalogueOffset = null;
 
 async function playJellyfin(item, startAt = 0) {
   requireBrowserPlayback(window);
-  void leaveJellyfin().catch(() => {});
+  const previousRelease = leaveJellyfin();
   jellyfinItem = item;
   setTheaterMode(true);
   const request = ++playbackRequest;
@@ -495,7 +496,7 @@ async function playJellyfin(item, startAt = 0) {
   wait('Asking Jellyfin for sources');
   player.prepareAudio();
   try {
-    await youtube.replace(null, true);
+    await Promise.all([previousRelease, youtube.replace(null, true, { requireIdle: true })]);
     await open();
   } catch (error) {
     if (request !== playbackRequest) return;
@@ -521,6 +522,8 @@ async function playJellyfin(item, startAt = 0) {
     if (conversion) wait('Requesting ' + conversion.toUpperCase() + ' audio from Jellyfin');
     else if (source) wait('Trying another Jellyfin source');
     try {
+      await jellyfinRelease;
+      if (request !== playbackRequest) return;
       const query = new URLSearchParams({ source });
       if (conversion) query.set('conversion', conversion);
       if (bandwidthSaver) query.set('quality', '480');
@@ -620,8 +623,14 @@ function cancelJellyfinWait() {
   clearJellyfinElapsed();
 }
 
-async function releaseJellyfinGrant(grant) {
-  if (grant) await jellyfinPost('release', { grant }, { keepalive: true });
+function releaseJellyfinGrant(grant) {
+  if (!grant) return jellyfinRelease ?? Promise.resolve();
+  const release = () => jellyfinPost('release', { grant }, { keepalive: true, signal: AbortSignal.timeout(15_000) });
+  const pending = jellyfinRelease ? jellyfinRelease.then(release, release) : release();
+  jellyfinRelease = pending;
+  const clear = () => { if (jellyfinRelease === pending) jellyfinRelease = undefined; };
+  void pending.then(clear, clear);
+  return pending;
 }
 
 function releaseJellyfin() {

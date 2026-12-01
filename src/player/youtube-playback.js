@@ -35,7 +35,7 @@ export class YouTubePlayback {
     return operation;
   }
 
-  replace(session, keepAudio) {
+  replace(session, keepAudio, { requireIdle = false } = {}) {
     this.session?.controller.abort();
     this.session = session;
     this.setMode(session ? 'starting' : 'idle');
@@ -43,6 +43,7 @@ export class YouTubePlayback {
     return this.enqueue(async () => {
       await stopped;
       const warning = await this.releaseSource();
+      if (requireIdle && this.sourceOwned) throw new Error(warning);
       if (warning && this.session === session) this.message(warning);
     });
   }
@@ -82,14 +83,16 @@ export class YouTubePlayback {
     return this.sourceOwned ? 'Capture stopped. Firefox playback could not be confirmed paused.' : '';
   }
 
-  select(item, { firefox = false, position = 0, skipSponsors = true, quality = '720p30' } = {}) {
+  select(item, { firefox = false, position = 0, skipSponsors = true, quality = '720p30', previousRelease } = {}) {
     if (!/^[\w-]{11}$/.test(item.id || '')) throw new Error('Invalid YouTube video identifier.');
     const session = { item, quality, controller: new AbortController(), started: false, refreshed: false };
-    const replaced = this.replace(session, true);
+    const ready = Promise.allSettled([this.replace(session, true, { requireIdle: true }), previousRelease]);
     return this.enqueue(async () => {
       try {
-        await replaced;
+        const results = await ready;
         if (this.session !== session) return;
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason;
         if (firefox || item.live) {
           await this.openCapture(session, position, 'Opening in Firefox…');
           return;

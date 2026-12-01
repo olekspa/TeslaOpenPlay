@@ -7,7 +7,7 @@ const second = { id: 'lmnopqrstuv', title: 'Second video' };
 const rejected = () => Object.assign(new Error('Media refused'), { code: 'YOUTUBE_MEDIA_REJECTED' });
 const stalled = () => Object.assign(new Error('Media stalled'), { code: 'PLAYBACK_MEDIA_STALLED' });
 
-function fixture({ resolve, open, available = true, start, positionConfirmed = true } = {}) {
+function fixture({ resolve, open, available = true, start, captureStop, positionConfirmed = true } = {}) {
   const calls = [];
   const messages = [];
   const player = {
@@ -29,7 +29,7 @@ function fixture({ resolve, open, available = true, start, positionConfirmed = t
       async open(item, at) { calls.push(['capture:open', item.id, at]); await open?.(); },
       async play(id, at) { calls.push(['capture:play', id, at]); return { sourcePlaying: true, positionConfirmed }; },
       async start(id, signal, quality) { calls.push(['capture:start', quality]); await start?.(); },
-      async stop() { calls.push(['capture:stop']); return { sourcePaused: true }; },
+      async stop() { calls.push(['capture:stop']); return captureStop ? captureStop() : { sourcePaused: true }; },
     },
     begin: (title, url, options) => calls.push(['begin', url, options]),
     message: text => messages.push(text),
@@ -46,6 +46,31 @@ test('direct playback is selected even when capture is available', async () => {
   assert.deepEqual(calls.at(-1)[2].sponsors, [{ segment: [1, 2], category: 'sponsor' }]);
   assert.ok(calls.at(-1)[2].startupMs <= 18_000);
   assert.equal(calls.at(-1)[2].browserAudio, false);
+});
+
+test('YouTube cancels a superseded selection and waits for the previous activity to release', async () => {
+  const { playback, calls } = fixture();
+  const cleanup = Promise.withResolvers();
+  const firstSelection = playback.select(first, { previousRelease: cleanup.promise });
+  const secondSelection = playback.select(second, { previousRelease: cleanup.promise });
+  assert.equal(calls.filter(call => call[0] === 'player:stop').length, 2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.some(call => call[0] === 'resolve'), false);
+  cleanup.resolve();
+  await Promise.all([firstSelection, secondSelection]);
+  assert.deepEqual(calls.filter(call => call[0] === 'resolve'), [['resolve', second.id]]);
+});
+
+test('an unconfirmed Firefox stop blocks a new activity until retried', async () => {
+  let paused = false;
+  const { playback } = fixture({ captureStop: () => ({ sourcePaused: paused }) });
+  await playback.select(first, { firefox: true });
+  assert.equal(playback.mode, 'capture');
+  await assert.rejects(playback.replace(null, true, { requireIdle: true }), /could not be confirmed paused/);
+  assert.equal(playback.sourceOwned, true);
+  paused = true;
+  await playback.replace(null, true, { requireIdle: true });
+  assert.equal(playback.sourceOwned, false);
 });
 
 test('bandwidth saver reaches both direct lookup and Firefox fallback', async () => {

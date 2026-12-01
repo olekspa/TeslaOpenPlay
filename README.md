@@ -44,6 +44,8 @@ The container includes direct YouTube and Jellyfin playback support, serves a pr
 
 ## Playback paths
 
+Starting a different source in the same OpenPlay tab stops the current player and waits for Jellyfin or Firefox cleanup before opening the next stream. If the server cannot confirm cleanup, OpenPlay reports it before opening another source.
+
 - **YouTube** uses yt-dlp for search and stream negotiation. Direct playback selects compatible media, proxies byte ranges through short-lived same-origin URLs, and can use SponsorBlock as a source of skip intervals. Upstream restrictions can prevent playback for individual titles.
 
 Public YouTube search and direct playback each allow one active lookup. The playback limit includes media checks, and disconnecting cancels work tied to that request. The optional Docker extractor requires `flock` and GNU `timeout` inside the container to limit work if the Docker client disconnects.
