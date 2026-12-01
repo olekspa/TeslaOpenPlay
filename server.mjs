@@ -26,7 +26,10 @@ const quickConnectTTL = 5 * 60 * 1000;
 const maxQuickConnect = 64;
 let startingQuickConnect = 0;
 const sessionIdleMs = 24 * 60 * 60 * 1000;
+const hlsIdleMs = Math.min(30 * 60_000, Math.max(1000, Number(process.env.OPENPLAY_HLS_IDLE_MS) || 5 * 60_000));
 const maxSessions = 64;
+const encodingStops = [];
+let activeEncodingStops = 0;
 const maxBodyBytes = 32 * 1024;
 const cataloguePageSize = 12;
 const jellyfinId = /^[a-f0-9]{32}$|^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -105,8 +108,11 @@ function sessionFor(req) {
   const id = sessionId(req);
   const session = sessions.get(id);
   if (!session) return;
+  if (session.expires <= Date.now()) {
+    revokeSession(id);
+    return;
+  }
   sessions.delete(id);
-  if (session.expires <= Date.now()) return;
   session.expires = Date.now() + sessionIdleMs;
   sessions.set(id, session);
   return session;
@@ -114,8 +120,8 @@ function sessionFor(req) {
 
 function signIn(req, res, auth, deviceId) {
   if (res.destroyed) return;
-  sessions.delete(sessionId(req));
-  while (sessions.size >= maxSessions) sessions.delete(sessions.keys().next().value);
+  revokeSession(sessionId(req));
+  while (sessions.size >= maxSessions) revokeSession(sessions.keys().next().value);
   const id = randomBytes(32).toString('base64url');
   sessions.set(id, { token: auth.AccessToken, deviceId, userId: auth.User.Id, username: auth.User.Name, media: new Map(), expires: Date.now() + sessionIdleMs });
   return send(res, 200, { user: { id: auth.User.Id, name: auth.User.Name } }, { 'set-cookie': `media_session=${id}; Path=/; HttpOnly; SameSite=Strict${cookieSecure ? '; Secure' : ''}` });
@@ -126,6 +132,33 @@ function expireEntries(entries) {
   for (const [id, value] of entries) if (value.expires <= now) entries.delete(id);
 }
 
+function revokeSession(id) {
+  const session = sessions.get(id);
+  if (!session) return;
+  sessions.delete(id);
+  session.revoked = true;
+  for (const key of session.media.keys()) void releaseMedia(session, key).catch(() => {});
+}
+
+function drainEncodingStops() {
+  while (activeEncodingStops < 4 && encodingStops.length) {
+    const { query, authorization, resolve, reject } = encodingStops.shift();
+    activeEncodingStops++;
+    stopEncoding(query, authorization).then(resolve, reject).finally(() => {
+      activeEncodingStops--;
+      drainEncodingStops();
+    });
+  }
+}
+
+async function stopEncoding(query, authorization) {
+  const response = await fetch(`${jellyfinBase}/Videos/ActiveEncodings?${query}`, {
+    method: 'DELETE', headers: { Authorization: authorization }, redirect: 'error', signal: AbortSignal.timeout(5000),
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw new Error('Jellyfin did not confirm encoding cleanup.');
+}
+
 async function releaseMedia(session, key) {
   const grant = session.media.get(key);
   if (!grant) return;
@@ -133,21 +166,26 @@ async function releaseMedia(session, key) {
   grant.controller.abort();
   if (!grant.started) return;
   if (!grant.playSessionId) throw new Error('Jellyfin did not supply a playback session ID.');
+  if (encodingStops.length >= 128) throw new Error('The encoding cleanup queue is full.');
   const query = new URLSearchParams({ deviceId: session.deviceId, playSessionId: grant.playSessionId });
-  const response = await fetch(`${jellyfinBase}/Videos/ActiveEncodings?${query}`, {
-    method: 'DELETE',
-    headers: { Authorization: authHeader(session) },
-    redirect: 'error',
-    signal: AbortSignal.timeout(5000),
+  return new Promise((resolve, reject) => {
+    encodingStops.push({ query, authorization: authHeader(session), resolve, reject });
+    drainEncodingStops();
   });
-  await response.body?.cancel();
-  if (!response.ok) throw new Error('Jellyfin did not confirm encoding cleanup.');
 }
 
 setInterval(() => {
-  expireEntries(sessions);
+  const now = Date.now();
+  for (const [id, session] of sessions) {
+    if (session.expires <= now) revokeSession(id);
+    else for (const [key, grant] of session.media) {
+      if (grant.idleSince !== undefined && now - grant.idleSince >= hlsIdleMs) {
+        void releaseMedia(session, key).catch(() => {});
+      }
+    }
+  }
   expireEntries(quickConnect);
-}, 60_000).unref();
+}, Math.min(60_000, Math.max(1000, hlsIdleMs / 4))).unref();
 
 function catalogueCards(session, items) {
   session.catalogue ??= new Map();
@@ -295,7 +333,7 @@ async function route(req, res) {
   }
   if (url.pathname === '/api/jellyfin/logout' && req.method === 'POST') {
     const id = sessionId(req);
-    if (id) sessions.delete(id);
+    revokeSession(id);
     return send(res, 200, { ok: true }, { 'set-cookie': `media_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${cookieSecure ? '; Secure' : ''}` });
   }
   if (url.pathname === '/api/jellyfin/release' && req.method === 'POST') {
@@ -376,6 +414,7 @@ async function route(req, res) {
       if (error.status === 404) return send(res, 404, { error: 'Jellyfin could not find this title.' });
       return send(res, 502, { error: 'Jellyfin could not finish looking up sources. Check Gelato or AIOStreams if this is an online title.' });
     }
+    if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     const sources = data.MediaSources || [];
     if (!sources.length) return send(res, 404, { error: 'Jellyfin found no sources for this title. For Gelato titles, check whether AIOStreams can find a stream.' });
     const key = randomBytes(24).toString('base64url');
@@ -407,7 +446,7 @@ async function route(req, res) {
       if (session.media.size >= 32) void releaseMedia(session, session.media.keys().next().value).catch(() => {});
       const grant = { controller: new AbortController() };
       if (hls) {
-        session.media.set(key, { ...hls.play, ...grant });
+        session.media.set(key, { ...hls.play, ...grant, idleSince: Date.now() });
         return send(res, 200, { ...selection, streamUrl: hls.streamUrl, serverTranscoding: true });
       }
       const streamPath = '/Videos/' + encodeURIComponent(itemId) + '/stream';
@@ -487,7 +526,10 @@ async function route(req, res) {
     for (const key of ['range', 'if-range', 'accept', 'content-type']) if (!playlist && req.headers[key]) headers[key] = req.headers[key];
     const controller = new AbortController();
     res.once('close', () => controller.abort());
-    if (hls && req.method === 'GET') stream.started = true;
+    if (hls && req.method === 'GET') {
+      stream.started = true;
+      stream.idleSince = Date.now();
+    }
     const signal = AbortSignal.any([controller.signal, stream.controller.signal, AbortSignal.timeout(hls ? 70_000 : 60_000)]);
     let upstream;
     try {

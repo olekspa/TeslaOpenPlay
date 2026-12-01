@@ -88,7 +88,7 @@ export class CanvasPlayer {
       if (generation !== this.generation) return;
       const { ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource } = await import('mediabunny');
       if (generation !== this.generation) return;
-      const retry = (attempt, error) => error?.code !== 'YOUTUBE_MEDIA_REJECTED' &&
+      const retry = (attempt, error) => !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE'].includes(error?.code) &&
         attempt < (options.live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;
       const sourceOptions = { getRetryDelay: retry, fetchFn: options.fetchFn };
       if (!options.live && !/\.m3u8(?:[?#]|$)/i.test(url)) sourceOptions.maxCacheSize = rangeCacheBytes;

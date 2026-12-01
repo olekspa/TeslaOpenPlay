@@ -2,6 +2,7 @@ import './style.css';
 import { CanvasPlayer } from './player/canvas-player.js';
 import { requireBrowserPlayback } from './player/browser-support.js';
 import { YouTubePlayback } from './player/youtube-playback.js';
+import { fetchJellyfinMedia } from './player/jellyfin-media.js';
 const $ = s => document.querySelector(s);
 $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="brandmark">◈</span><div><strong>OPENPLAY</strong></div></div><nav aria-label="Media source"><button data-tab="youtube" class="active" aria-pressed="true"><span>▶</span> YouTube</button><button data-tab="jellyfin" aria-pressed="false"><span>◉</span> Jellyfin</button></nav><span class="top-status">Enjoy while parked</span></header>
 <main>
@@ -420,6 +421,7 @@ async function playJellyfin(item, startAt = 0) {
   const started = performance.now();
   const bandwidthSaver = qualitySelect.value === '480p30';
   let alternateTried = false;
+  let renewed = false;
   let attempts = 0;
   let phase = '';
   $('#title').textContent = item.name;
@@ -446,7 +448,7 @@ async function playJellyfin(item, startAt = 0) {
     jellyfinWaitTimer = setInterval(tick, 1000);
   }
 
-  async function open(conversion, source = 0, alternateSource = null) {
+  async function open(conversion, source = 0, alternateSource = null, position = startAt) {
     if (request !== playbackRequest) return;
     attempts++;
     if (conversion) wait('Requesting ' + conversion.toUpperCase() + ' audio from Jellyfin');
@@ -465,7 +467,8 @@ async function playJellyfin(item, startAt = 0) {
       jellyfinGrant = media.grant;
       let played = false;
       begin(item.name, media.streamUrl, {
-        duration: media.duration, startAt, startupMs: 75_000, preserveAudioOnError: true,
+        duration: media.duration, startAt: position, startupMs: 75_000, preserveAudioOnError: true,
+        fetchFn: fetchJellyfinMedia,
         onPlaybackStage(stage) {
           if (request !== playbackRequest) return;
           if (stage === 'playing') {
@@ -485,6 +488,12 @@ async function playJellyfin(item, startAt = 0) {
           if (request !== playbackRequest) return false;
           void releaseJellyfin().catch(() => {});
           clearJellyfinElapsed();
+          if (error.code === 'JELLYFIN_MEDIA_GONE' && !renewed && attempts < 4) {
+            renewed = true;
+            wait('Reopening the Jellyfin stream');
+            void open(conversion, media.sourceIndex, media.nextSource ?? alternateSource, player.position);
+            return true;
+          }
           if (!played && attempts < 4) {
             const codec = error.code === 'UNSUPPORTED_MEDIA_CODEC';
             const fallback = !media.serverTranscoding && !conversion ? 'aac' :
