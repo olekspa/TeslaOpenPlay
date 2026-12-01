@@ -117,6 +117,24 @@ function expireEntries(entries) {
   for (const [id, value] of entries) if (value.expires <= now) entries.delete(id);
 }
 
+async function releaseMedia(session, key) {
+  const grant = session.media.get(key);
+  if (!grant) return;
+  session.media.delete(key);
+  grant.controller.abort();
+  if (!grant.started) return;
+  if (!grant.playSessionId) throw new Error('Jellyfin did not supply a playback session ID.');
+  const query = new URLSearchParams({ deviceId: session.deviceId, playSessionId: grant.playSessionId });
+  const response = await fetch(`${jellyfinBase}/Videos/ActiveEncodings?${query}`, {
+    method: 'DELETE',
+    headers: { Authorization: authHeader(session) },
+    redirect: 'error',
+    signal: AbortSignal.timeout(5000),
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw new Error('Jellyfin did not confirm encoding cleanup.');
+}
+
 setInterval(() => expireEntries(sessions), 60_000).unref();
 
 function catalogueCards(session, items) {
@@ -257,6 +275,18 @@ async function route(req, res) {
     if (id) sessions.delete(id);
     return send(res, 200, { ok: true }, { 'set-cookie': `media_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${cookieSecure ? '; Secure' : ''}` });
   }
+  if (url.pathname === '/api/jellyfin/release' && req.method === 'POST') {
+    const session = sessionFor(req);
+    if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
+    let body;
+    try { body = await readJson(req, 256); } catch { return send(res, 400, { error: 'Invalid playback grant.' }); }
+    if (typeof body?.grant !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(body.grant)) {
+      return send(res, 400, { error: 'Invalid playback grant.' });
+    }
+    try { await releaseMedia(session, body.grant); }
+    catch { return send(res, 502, { error: 'Playback stopped locally. Jellyfin encoding cleanup could not be confirmed.' }); }
+    return send(res, 200, { ok: true });
+  }
   if (url.pathname === '/api/jellyfin/me') {
     const session = sessionFor(req);
     if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
@@ -321,7 +351,9 @@ async function route(req, res) {
       let hls;
       if ((!direct || remote) && source.SupportsTranscoding && source.TranscodingUrl) {
         try {
-          hls = createJellyfinHls(jellyfinBase, itemId, key, source.TranscodingUrl);
+          hls = createJellyfinHls(jellyfinBase, itemId, key, source.TranscodingUrl, {
+            deviceId: session.deviceId, playSessionId: data.PlaySessionId,
+          });
         } catch {
           if (!direct) continue;
         }
@@ -329,18 +361,19 @@ async function route(req, res) {
       if (!hls && !direct) continue;
       const nextSource = sources.findIndex((candidate, slot) => slot > index && canUse(candidate));
       const selection = {
-        itemId, sourceIndex: index, nextSource: nextSource < 0 ? null : nextSource,
+        itemId, grant: key, sourceIndex: index, nextSource: nextSource < 0 ? null : nextSource,
         duration: Number(source.RunTimeTicks || 0) / 10_000_000,
       };
-      while (session.media.size >= 32) session.media.delete(session.media.keys().next().value);
+      if (session.media.size >= 32) void releaseMedia(session, session.media.keys().next().value).catch(() => {});
+      const grant = { controller: new AbortController() };
       if (hls) {
-        session.media.set(key, hls.play);
+        session.media.set(key, { ...hls.play, ...grant });
         return send(res, 200, { ...selection, streamUrl: hls.streamUrl, serverTranscoding: true });
       }
       const streamPath = '/Videos/' + encodeURIComponent(itemId) + '/stream';
       const query = new URLSearchParams({ static: 'true', mediaSourceId: source.Id, deviceId: session.deviceId, container: source.Container || 'mp4' });
       if (data.PlaySessionId) query.set('PlaySessionId', data.PlaySessionId);
-      session.media.set(key, { path: streamPath, url: jellyfinBase + streamPath + '?' + query });
+      session.media.set(key, { ...grant, path: streamPath, url: jellyfinBase + streamPath + '?' + query });
       return send(res, 200, { ...selection, streamUrl: '/jf' + streamPath + '?play=' + key, serverTranscoding: false });
     }
     return send(res, 415, { error: 'Jellyfin found sources but could not prepare one for canvas playback.' });
@@ -410,8 +443,15 @@ async function route(req, res) {
     for (const key of ['range', 'if-range', 'accept', 'content-type']) if (!playlist && req.headers[key]) headers[key] = req.headers[key];
     const controller = new AbortController();
     res.once('close', () => controller.abort());
-    const upstream = await fetch(streamUrl, { method: req.method, headers, redirect: 'manual',
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(hls ? 70_000 : 60_000)]) });
+    if (hls && req.method === 'GET') stream.started = true;
+    const signal = AbortSignal.any([controller.signal, stream.controller.signal, AbortSignal.timeout(hls ? 70_000 : 60_000)]);
+    let upstream;
+    try {
+      upstream = await fetch(streamUrl, { method: req.method, headers, redirect: 'manual', signal });
+    } catch (error) {
+      if (stream.controller.signal.aborted && !res.destroyed) return send(res, 410, { error: 'This playback session has ended.' });
+      throw error;
+    }
     if (upstream.status >= 300 && upstream.status < 400) {
       await upstream.body?.cancel();
       return send(res, 502, { error: 'Jellyfin returned a media redirect that OpenPlay cannot proxy.' });

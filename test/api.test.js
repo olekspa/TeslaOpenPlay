@@ -6,11 +6,24 @@ import { once } from 'node:events';
 
 test('authenticated proxy, session and SponsorBlock contracts', async t => {
   let seenRange, seenAuth, seenMediaQuery, approved = false;
+  let playbackCount = 0;
+  let playbackDevice;
+  const stopped = [];
+  const playId = sequence => String(sequence).padStart(32, '0');
+  const slowSegmentStarted = Promise.withResolvers();
+  const slowSegmentClosed = Promise.withResolvers();
   const libraryId = 'a'.repeat(32);
   const movieId = 'b'.repeat(32);
   const transcodeId = 'c'.repeat(32);
   const upstream=http.createServer(async (req,res)=>{
     res.setHeader('content-type','application/json');
+    if (req.url.startsWith('/Videos/ActiveEncodings?')) {
+      assert.equal(req.method, 'DELETE');
+      assert.match(req.headers.authorization, /test-secret/);
+      stopped.push(Object.fromEntries(new URL(req.url, 'http://localhost').searchParams));
+      res.writeHead(204);
+      return res.end();
+    }
     if(req.url.startsWith('/Users/AuthenticateByName')) return res.end(JSON.stringify({AccessToken:'test-secret',User:{Id:'user1',Name:'Test'}}));
     if(req.url === '/QuickConnect/Initiate') return res.end(JSON.stringify({ Code: '123456', Secret: 'upstream-secret' }));
     if(req.url === '/QuickConnect/Connect?secret=upstream-secret') return res.end(JSON.stringify({ Authenticated: approved }));
@@ -47,7 +60,8 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
         assert.equal(profile.EnableDirectPlay,false);
         assert.equal(profile.AllowAudioStreamCopy,false);
       }
-      return res.end(JSON.stringify({MediaSources:[{
+      playbackDevice = req.headers.authorization.match(/DeviceId="([^"]+)"/)[1];
+      return res.end(JSON.stringify({PlaySessionId:playId(++playbackCount),MediaSources:[{
         SupportsDirectPlay:false,SupportsTranscoding:true,RunTimeTicks:120000000,
         TranscodingUrl:'/Videos/'+transcodeId+'/master.m3u8?api_key=test-secret',
       },{
@@ -59,12 +73,19 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
       const target = new URL(req.url,'http://localhost');
       assert.match(req.headers.authorization,/test-secret/);
       assert.equal(target.searchParams.has('api_key'),false);
+      assert.equal(target.searchParams.get('DeviceId'), playbackDevice);
+      assert.equal(target.searchParams.get('PlaySessionId'), playId(1));
       if (target.pathname.endsWith('/master.m3u8')) {
         assert.equal(target.searchParams.get('MaxHeight'),'720');
         return res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2800000\nmain.m3u8\n');
       }
       if (target.pathname.endsWith('/main.m3u8')) {
-        return res.end('#EXTM3U\n#EXT-X-MAP:URI="hls1/main/-1.mp4"\n#EXTINF:4,\nhls1/main/0.mp4\n#EXT-X-ENDLIST\n');
+        return res.end('#EXTM3U\n#EXT-X-MAP:URI="hls1/main/-1.mp4"\n#EXTINF:4,\nhls1/main/0.mp4\n#EXTINF:4,\nhls1/main/1.mp4\n#EXT-X-ENDLIST\n');
+      }
+      if (target.pathname.endsWith('/1.mp4')) {
+        res.once('close', slowSegmentClosed.resolve);
+        slowSegmentStarted.resolve();
+        return;
       }
       return res.end('segment');
     }
@@ -106,6 +127,7 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   assert.equal(seenMediaQuery.get('mediaSourceId'),'source');
   assert.equal((await fetch(base+info.streamUrl)).status,401);
   const other=await fetch(base+'/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'y',password:'z'})});
+  const otherCookie = other.headers.get('set-cookie').split(';')[0];
   assert.equal((await fetch(poster,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
   assert.equal((await fetch(base+info.streamUrl,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
   const converted = await (await fetch(base+'/api/jellyfin/playback/'+transcodeId,{headers:{cookie}})).json();
@@ -123,10 +145,30 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   const variant = master.trim().split('\n').at(-1);
   const playlist = await (await fetch(base+variant,{headers:{cookie}})).text();
   const map = playlist.match(/URI="([^"]+)"/)[1];
-  const segment = playlist.trim().split('\n').at(-2);
+  const [segment, slowSegment] = playlist.trim().split('\n').filter(line => !line.startsWith('#'));
   assert.match(map,/^\/jf\/hls\//);
   assert.match(segment,/^\/jf\/hls\//);
   assert.equal(await (await fetch(base+segment,{headers:{cookie}})).text(),'segment');
+  const release = (grant, headers = {}) => fetch(base+'/api/jellyfin/release', {
+    method:'POST', headers:{'content-type':'application/json', ...headers}, body:JSON.stringify({grant}),
+  });
+  assert.notEqual(converted.grant, playId(1));
+  assert.equal((await release(converted.grant)).status,401);
+  assert.equal((await release(converted.grant,{cookie,origin:'https://example.invalid'})).status,403);
+  assert.equal((await release(converted.grant,{cookie:otherCookie})).status,200);
+  assert.equal((await release(alternate.grant,{cookie})).status,200);
+  assert.deepEqual(stopped,[]);
+  const inFlight = fetch(base+slowSegment,{headers:{cookie},signal:AbortSignal.timeout(5000)});
+  await slowSegmentStarted.promise;
+  assert.equal((await release(converted.grant,{cookie})).status,200);
+  assert.equal((await inFlight).status,410);
+  await slowSegmentClosed.promise;
+  assert.deepEqual(stopped,[{deviceId:playbackDevice,playSessionId:playId(1)}]);
+  assert.equal((await fetch(base+segment,{headers:{cookie} })).status,404);
+  assert.equal((await release(converted.grant,{cookie})).status,200);
+  assert.equal((await release(info.grant,{cookie})).status,200);
+  assert.equal((await fetch(base+info.streamUrl,{headers:{cookie} })).status,404);
+  assert.equal(stopped.length,1);
   const opus = await (await fetch(base+'/api/jellyfin/playback/'+transcodeId+'?conversion=opus',{headers:{cookie}})).json();
   assert.equal(opus.serverTranscoding,true);
   assert.equal((await fetch(base+'/jf/Users',{headers:{cookie}})).status,403);

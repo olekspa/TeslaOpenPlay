@@ -38,6 +38,8 @@ let playbackState = 'ready';
 let playbackRequest = 0;
 let jellyfinLookup;
 let jellyfinWaitTimer;
+let jellyfinGrant;
+let jellyfinItem;
 const theaterPanel = $('.player-panel');
 let toolbarTimer;
 let theaterReturnFocus;
@@ -73,6 +75,7 @@ const player = new CanvasPlayer($('canvas'), {
     screenEmpty.hidden = ['playing', 'paused', 'ended'].includes(state);
     screenEmpty.querySelector('strong').textContent = state === 'loading' ? 'Opening video…' :
       state === 'error' ? 'Playback stopped' : 'Select a video to play';
+    if (state === 'ended') void releaseJellyfin().catch(() => {});
   },
   onTime(time, duration) {
     youtube.markFrame();
@@ -257,7 +260,7 @@ captureCapability = checkCaptureCapability();
 
 async function playYouTube(item, options) {
   requireBrowserPlayback(window);
-  cancelJellyfinWait();
+  void leaveJellyfin().catch(() => {});
   setTheaterMode(true);
   player.prepareAudio();
   playbackRequest++;
@@ -288,9 +291,9 @@ document.querySelectorAll('nav button').forEach(button => button.addEventListene
 }));
 $('#login').addEventListener('submit', async e => { e.preventDefault(); const form=e.currentTarget; const data=new FormData(form); try { await api('/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:data.get('username'),password:data.get('password')})}); form.reset(); quickConnectRequest++; $('#quick-connect-status').hidden=true; message(''); showAuth(true); } catch(err) { form.elements.password.value=''; message(err.message); } });
 let quickConnectRequest = 0;
-function jellyfinPost(path, body) {
+function jellyfinPost(path, body, options = {}) {
   return api('/api/jellyfin/' + path, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    ...options, method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
 }
 
@@ -327,11 +330,13 @@ $('#quick-connect').onclick = async () => {
 
 $('#logout').onclick = async () => {
   ++playbackRequest;
-  cancelJellyfinWait();
+  const cleanup = leaveJellyfin().catch(error => error);
   try {
     await youtube.stop();
+    const cleanupError = await cleanup;
     await jellyfinPost('logout', {});
     showAuth(false);
+    if (cleanupError) message(cleanupError.message);
   } catch (error) {
     message(error.message);
   }
@@ -341,9 +346,10 @@ let catalogueLoaded = false;
 let cataloguePath = [];
 let catalogueOffset = null;
 
-async function playJellyfin(item) {
+async function playJellyfin(item, startAt = 0) {
   requireBrowserPlayback(window);
-  cancelJellyfinWait();
+  void leaveJellyfin().catch(() => {});
+  jellyfinItem = item;
   setTheaterMode(true);
   const request = ++playbackRequest;
   const controller = jellyfinLookup = new AbortController();
@@ -386,10 +392,14 @@ async function playJellyfin(item) {
       const media = await api('/api/jellyfin/playback/' + encodeURIComponent(item.id) + '?' + query, {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(75_000)]),
       });
-      if (request !== playbackRequest) return;
+      if (request !== playbackRequest) {
+        void releaseJellyfinGrant(media.grant).catch(() => {});
+        return;
+      }
+      jellyfinGrant = media.grant;
       let played = false;
       begin(item.name, media.streamUrl, {
-        duration: media.duration, startupMs: 75_000, preserveAudioOnError: true,
+        duration: media.duration, startAt, startupMs: 75_000, preserveAudioOnError: true,
         onPlaybackStage(stage) {
           if (request !== playbackRequest) return;
           if (stage === 'playing') {
@@ -407,6 +417,7 @@ async function playJellyfin(item) {
         },
         recoverJellyfin(error) {
           if (request !== playbackRequest) return false;
+          void releaseJellyfin().catch(() => {});
           clearJellyfinElapsed();
           if (!played && attempts < 4) {
             const codec = error.code === 'UNSUPPORTED_MEDIA_CODEC';
@@ -450,6 +461,30 @@ function cancelJellyfinWait() {
   jellyfinLookup = null;
   clearJellyfinElapsed();
 }
+
+async function releaseJellyfinGrant(grant) {
+  if (grant) await jellyfinPost('release', { grant }, { keepalive: true });
+}
+
+function releaseJellyfin() {
+  const grant = jellyfinGrant;
+  jellyfinGrant = undefined;
+  return releaseJellyfinGrant(grant);
+}
+
+function leaveJellyfin() {
+  cancelJellyfinWait();
+  jellyfinItem = undefined;
+  return releaseJellyfin();
+}
+
+window.addEventListener('pagehide', () => {
+  if (!jellyfinItem) return;
+  ++playbackRequest;
+  cancelJellyfinWait();
+  void player.pause();
+  void releaseJellyfin().catch(() => {});
+});
 
 function addJellyfinCards(grid, items, path) {
   for (const item of items) {
@@ -643,17 +678,20 @@ $('#toggle').onclick = async () => {
     message('Select a video to begin.');
     return;
   }
+  if (jellyfinItem && !jellyfinGrant) return playJellyfin(jellyfinItem, player.ended ? 0 : player.position);
   if (player.playing) return player.pause();
   if (!player.options?.browserAudio) player.prepareAudio();
   return player.resume();
 };
 $('#stop').onclick = async () => {
   ++playbackRequest;
-  cancelJellyfinWait();
+  const cleanup = leaveJellyfin().catch(error => error);
   setTheaterMode(false);
   message('');
   try {
     await youtube.stop();
+    const cleanupError = await cleanup;
+    if (cleanupError) message(cleanupError.message);
   } catch (error) {
     message(error.message);
   }
@@ -671,7 +709,10 @@ for (const event of ['pointerup', 'pointercancel', 'blur']) {
 }
 seekControl.onchange = event => {
   scrubbing = false;
-  if (player.duration > 0) void player.seek(player.duration * Number(event.target.value) / 1000);
+  if (player.duration <= 0) return;
+  const position = player.duration * Number(event.target.value) / 1000;
+  if (jellyfinItem && !jellyfinGrant) void playJellyfin(jellyfinItem, position);
+  else void player.seek(position);
 };
 function showTheaterToolbar() {
   clearTimeout(toolbarTimer);

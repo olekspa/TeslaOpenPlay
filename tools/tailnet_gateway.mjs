@@ -12,7 +12,7 @@ if (!/^[a-z0-9.-]+\.ts\.net:8443$/.test(host) || !/^[0-9a-f]{64}$/.test(allowedH
   throw new Error('A valid tailnet hostname, identity hash and loopback ports are required.');
 }
 const expected = Buffer.from(allowedHash, 'hex');
-const jellyfinSession = /^\/api\/jellyfin\/(?:login|logout|quick-connect\/(?:start|poll))$/;
+const jellyfinSession = /^\/api\/jellyfin\/(?:login|logout|release|quick-connect\/(?:start|poll))$/;
 const jellyfinRead = /^\/api\/jellyfin\/(?:me|search|catalogue|(?:playback|poster)\/[\da-f-]{8,})$/i;
 const jellyfinMedia = /^\/jf\/(?:Videos\/[\da-f-]{8,}\/stream|hls\/[\w-]{32}\/[\w-]{24}\.(?:m3u8|mp4|m4s|ts))$/i;
 const allowed = path => path === '/' || /^\/assets\/[a-zA-Z0-9_.-]+$/.test(path) ||

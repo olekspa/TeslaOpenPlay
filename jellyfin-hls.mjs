@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 export const jellyfinHlsRoute = /^\/jf\/hls\/([\w-]{32})\/([\w-]{24}\.(?:m3u8|mp4|m4s|ts))$/;
 const mediaResource = /^[\w/-]+\.(?:m3u8|mp4|m4s|ts)$/;
 const playlistLimit = 1024 * 1024;
+const sessionIdPattern = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
 
 function hlsUrl(value, base, prefix) {
   const target = new URL(value, base);
@@ -18,7 +19,15 @@ function hlsUrl(value, base, prefix) {
   return target;
 }
 
+function setQuery(target, values) {
+  for (const name of [...target.searchParams.keys()]) {
+    if (Object.keys(values).some(key => key.toLowerCase() === name.toLowerCase())) target.searchParams.delete(name);
+  }
+  for (const [name, value] of Object.entries(values)) target.searchParams.set(name, value);
+}
+
 function register(play, target) {
+  setQuery(target, play.identity);
   const extension = target.pathname.split('.').at(-1);
   const resource = createHash('sha256').update(target.href).digest('base64url').slice(0, 24) + '.' + extension;
   if (!play.resources.has(resource) && play.resources.size >= 14500) throw new Error('Jellyfin playlist has too many segments.');
@@ -26,17 +35,19 @@ function register(play, target) {
   return '/jf/hls/' + play.key + '/' + resource;
 }
 
-export function createJellyfinHls(base, itemId, key, value) {
+export function createJellyfinHls(base, itemId, key, value, { deviceId, playSessionId } = {}) {
   const server = new URL(base + '/');
   const prefix = new URL('Videos/' + itemId + '/', server).pathname;
   const master = hlsUrl(value, server, prefix);
   if (!master.pathname.endsWith('.m3u8')) throw new Error('Jellyfin did not return an HLS playlist.');
-  const limits = { MaxWidth: '1280', MaxHeight: '720', EnableSubtitlesInManifest: 'false' };
-  for (const name of [...master.searchParams.keys()]) {
-    if (Object.keys(limits).some(limit => limit.toLowerCase() === name.toLowerCase())) master.searchParams.delete(name);
+  setQuery(master, { MaxWidth: '1280', MaxHeight: '720', EnableSubtitlesInManifest: 'false' });
+  const identity = {};
+  if (deviceId) identity.DeviceId = deviceId;
+  if (!sessionIdPattern.test(playSessionId ?? '')) {
+    playSessionId = [...master.searchParams].find(([key]) => key.toLowerCase() === 'playsessionid')?.[1];
   }
-  for (const [name, value] of Object.entries(limits)) master.searchParams.set(name, value);
-  const play = { key, prefix, resources: new Map() };
+  if (sessionIdPattern.test(playSessionId ?? '')) identity.PlaySessionId = playSessionId;
+  const play = { key, prefix, identity, playSessionId: identity.PlaySessionId, resources: new Map() };
   return { play, streamUrl: register(play, master) };
 }
 

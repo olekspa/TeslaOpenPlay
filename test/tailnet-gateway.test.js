@@ -20,6 +20,8 @@ test('tailnet gateway requires the expected identity and same-origin controls',a
  assert.equal(await send('/api/jellyfin/me',{identity:null}),403);
  assert.equal(await send('/api/jellyfin/me'),200);
  assert.equal(await send('/api/jellyfin/Users'),404);
+ assert.equal(await send('/api/jellyfin/release',{method:'POST',origin:'https://attacker.invalid',body:'{}'}),403);
+ assert.equal(await send('/api/jellyfin/release',{method:'POST',origin:`https://${host}`,body:'{}'}),200);
  assert.equal(await send('/api/jellyfin/login'),404);
  assert.equal(await send('/api/jellyfin/login',{method:'POST',origin:'https://attacker.invalid',body:'{}'}),403);
  assert.equal(await send('/api/jellyfin/login',{method:'POST',origin:`https://${host}`,body:'{}'}),200);

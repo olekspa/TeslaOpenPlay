@@ -16,6 +16,8 @@ test('public route guard restricts hosts, routes and cross-origin controls',asyn
  assert.equal(await send('/',{targetHost:'attacker.invalid'}),403);
  assert.equal(await send('/api/jellyfin/me'),200);
  assert.equal(await send('/api/jellyfin/Users'),404);
+ assert.equal(await send('/api/jellyfin/release',{method:'POST',origin:'https://attacker.invalid',body:'{}'}),403);
+ assert.equal(await send('/api/jellyfin/release',{method:'POST',origin:`https://${host}`,body:'{}'}),200);
  assert.equal(await send('/api/jellyfin/login',{method:'POST',origin:'https://attacker.invalid',body:'{}'}),403);
  assert.equal(await send('/api/jellyfin/login',{method:'POST',origin:`https://${host}`,body:'{}'}),200);
  assert.deepEqual(setCookie,['media_session=fixture; Secure; HttpOnly']);

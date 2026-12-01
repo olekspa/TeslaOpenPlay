@@ -14,7 +14,7 @@ if (!pairingDir && !upstreamAuth) throw new Error('OpenPlay public authenticatio
 const pairing = pairingDir
   ? (await import('./public_pairing.mjs')).createPairing(pairingDir, `https://${host}`)
   : null;
-const jellyfinSession = /^\/api\/jellyfin\/(?:login|logout|quick-connect\/(?:start|poll))$/;
+const jellyfinSession = /^\/api\/jellyfin\/(?:login|logout|release|quick-connect\/(?:start|poll))$/;
 const jellyfinRead = /^\/api\/jellyfin\/(?:me|search|catalogue|(?:playback|poster)\/[\da-f-]{8,})$/i;
 const jellyfinMedia = /^\/jf\/(?:Videos\/[\da-f-]{8,}\/stream|hls\/[\w-]{32}\/[\w-]{24}\.(?:m3u8|mp4|m4s|ts))$/i;
 const allowed = path => path === '/' || /^\/assets\/[a-zA-Z0-9_.-]+$/.test(path) ||
