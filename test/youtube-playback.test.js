@@ -27,7 +27,7 @@ function fixture({ resolve, open, available = true, start, positionConfirmed = t
       available: async () => available,
       async open(item, at) { calls.push(['capture:open', item.id, at]); await open?.(); },
       async play(id, at) { calls.push(['capture:play', id, at]); return { sourcePlaying: true, positionConfirmed }; },
-      async start() { calls.push(['capture:start']); await start?.(); },
+      async start(id, signal, quality) { calls.push(['capture:start', quality]); await start?.(); },
       async stop() { calls.push(['capture:stop']); return { sourcePaused: true }; },
     },
     begin: (title, url, options) => calls.push(['begin', url, options]),
@@ -45,6 +45,13 @@ test('direct playback is selected even when capture is available', async () => {
   assert.deepEqual(calls.at(-1)[2].sponsors, [{ segment: [1, 2], category: 'sponsor' }]);
   assert.ok(calls.at(-1)[2].startupMs <= 18_000);
   assert.equal(calls.at(-1)[2].browserAudio, false);
+});
+
+test('bandwidth saver reaches both direct lookup and Firefox fallback', async () => {
+  const { playback, calls } = fixture({ resolve: () => { throw new Error('Direct source unavailable'); } });
+  await playback.select(first, { quality: '480p30' });
+  assert.ok(calls.some(call => call[0] === 'resolve' && call[1] === first.id + '?quality=480'));
+  assert.ok(calls.some(call => call[0] === 'capture:start' && call[1] === '480p30'));
 });
 
 test('separate YouTube audio starts with native browser output', async () => {

@@ -30,6 +30,8 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   const libraryId = 'a'.repeat(32);
   const movieId = 'b'.repeat(32);
   const transcodeId = 'c'.repeat(32);
+  const saverId = 'd'.repeat(32);
+  const smallId = 'e'.repeat(32);
   const upstream=http.createServer(async (req,res)=>{
     res.setHeader('content-type','application/json');
     if (req.url.startsWith('/Videos/ActiveEncodings?')) {
@@ -72,6 +74,29 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
       assert.match(req.headers.authorization,/test-secret/);
       res.setHeader('content-type','image/jpeg');
       return res.end('fixture');
+    }
+    if ([saverId, smallId].some(id => req.url.startsWith('/Items/'+id+'/PlaybackInfo?'))) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const request = JSON.parse(Buffer.concat(chunks));
+      assert.equal(request.MaxStreamingBitrate, 2_100_000);
+      assert.equal(request.AllowVideoStreamCopy, false);
+      assert.ok(request.DeviceProfile.CodecProfiles[0].Conditions.some(condition => condition.Property === 'Height' && condition.Value === '480'));
+      const id = req.url.split('/')[2];
+      const small = id === smallId;
+      return res.end(JSON.stringify({PlaySessionId:playId(20),MediaSources:[{
+        Id: id, SupportsDirectPlay: true, SupportsTranscoding: true,
+        MediaStreams: [{ Type:'Video', Width:small ? 854 : 1280, Height:small ? 480 : 720 }],
+        Bitrate: small ? 1_700_000 : 3_000_000,
+        TranscodingUrl:'/videos/'+id+'/master.m3u8',
+      }]}));
+    }
+    if (req.url.startsWith('/videos/'+saverId+'/master.m3u8?')) {
+      const query = new URL(req.url,'http://localhost').searchParams;
+      assert.equal(query.get('MaxHeight'),'480');
+      assert.equal(query.get('MaxWidth'),'854');
+      assert.equal(query.get('MaxStreamingBitrate'),'2100000');
+      return res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nmain.m3u8\n');
     }
     if(req.url.startsWith('/Items/'+transcodeId+'/PlaybackInfo?')) {
       const chunks = [];
@@ -149,6 +174,12 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   assert.equal((await fetch(base+info.streamUrl)).status,401);
   const other=await fetch(base+'/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'y',password:'z'})});
   const otherCookie = other.headers.get('set-cookie').split(';')[0];
+  const saver = await (await fetch(base+'/api/jellyfin/playback/'+saverId+'?quality=480',{headers:{cookie}})).json();
+  assert.equal(saver.serverTranscoding,true);
+  assert.match(await (await fetch(base+saver.streamUrl,{headers:{cookie}})).text(), /#EXTM3U/);
+  const small = await (await fetch(base+'/api/jellyfin/playback/'+smallId+'?quality=480',{headers:{cookie}})).json();
+  assert.equal(small.serverTranscoding,false);
+  assert.equal((await fetch(base+'/api/jellyfin/playback/'+smallId+'?quality=999',{headers:{cookie}})).status,400);
   assert.equal((await fetch(poster,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
   assert.equal((await fetch(base+info.streamUrl,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
   const converted = await (await fetch(base+'/api/jellyfin/playback/'+transcodeId,{headers:{cookie}})).json();

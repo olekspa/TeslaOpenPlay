@@ -19,5 +19,11 @@ test('bounded probing keeps a low-resolution fallback even with many HD formats'
   const ranked = pickVideoCandidates(candidates);
   assert.equal(ranked.length, 6);
   assert.equal(ranked[0].id, 'HD-0');
-  assert.ok(ranked.some(entry => entry.id === 'fallback'));
+  assert.equal(ranked.at(-1).id, 'fallback');
+});
+
+test('bandwidth saver never offers a source above 480p', () => {
+  const candidates = [format('1080', 1080), format('720', 720), format('360', 360), format('480', 480)];
+  assert.deepEqual(pickVideoCandidates(candidates, 480).map(entry => entry.id), ['480', '360']);
+  assert.deepEqual(pickVideoCandidates(candidates.slice(0, 2), 480), []);
 });

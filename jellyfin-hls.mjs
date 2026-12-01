@@ -45,12 +45,17 @@ function register(play, target) {
   return '/jf/hls/' + play.key + '/' + resource;
 }
 
-export function createJellyfinHls(base, itemId, key, value, { deviceId, playSessionId } = {}) {
+export function createJellyfinHls(base, itemId, key, value, { deviceId, playSessionId, bandwidthSaver = false } = {}) {
   const server = new URL(base.endsWith('/') ? base : base + '/');
   const scope = { root: server.pathname, itemId: canonicalId(itemId) };
   const master = hlsUrl(value, server, scope);
   if (!master.pathname.endsWith('.m3u8')) throw new Error('Jellyfin did not return an HLS playlist.');
-  setQuery(master, { MaxWidth: '1280', MaxHeight: '720', EnableSubtitlesInManifest: 'false' });
+  setQuery(master, {
+    MaxWidth: bandwidthSaver ? '854' : '1280',
+    MaxHeight: bandwidthSaver ? '480' : '720',
+    ...(bandwidthSaver ? { MaxStreamingBitrate: '2100000' } : {}),
+    EnableSubtitlesInManifest: 'false',
+  });
   const identity = {};
   if (deviceId) identity.DeviceId = deviceId;
   if (!sessionIdPattern.test(playSessionId ?? '')) {

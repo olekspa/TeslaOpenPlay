@@ -46,6 +46,13 @@ const jellyfinDeviceProfile = {
   CodecProfiles: [],
   SubtitleProfiles: [],
 };
+const saverBitrate = 2_100_000;
+
+function fitsJellyfinSaver(source) {
+  const video = source.MediaStreams?.find(stream => stream.Type === 'Video');
+  return video?.Height > 0 && video.Height <= 480 && video.Width > 0 && video.Width <= 854 &&
+    source.Bitrate > 0 && source.Bitrate <= saverBitrate;
+}
 
 function send(res, status, data, extraHeaders = {}) {
   res.writeHead(status, {
@@ -331,20 +338,35 @@ async function route(req, res) {
     if (conversion && !['aac', 'opus'].includes(conversion)) return send(res, 400, { error: 'Invalid Jellyfin conversion.' });
     const firstSource = url.searchParams.get('source') ?? '0';
     if (!/^\d{1,3}$/.test(firstSource)) return send(res, 400, { error: 'Invalid Jellyfin source.' });
-    const profile = conversion === 'opus' ? {
+    const quality = url.searchParams.get('quality');
+    if (quality !== null && quality !== '480') return send(res, 400, { error: 'Invalid playback quality.' });
+    const bandwidthSaver = quality === '480';
+    const bitrate = bandwidthSaver ? saverBitrate : jellyfinDeviceProfile.MaxStreamingBitrate;
+    const profile = {
       ...jellyfinDeviceProfile,
-      TranscodingProfiles: jellyfinDeviceProfile.TranscodingProfiles.map(entry => ({ ...entry, AudioCodec: 'opus' })),
-    } : jellyfinDeviceProfile;
+      MaxStreamingBitrate: bitrate,
+      MaxStaticBitrate: bitrate,
+      TranscodingProfiles: conversion === 'opus'
+        ? jellyfinDeviceProfile.TranscodingProfiles.map(entry => ({ ...entry, AudioCodec: 'opus' }))
+        : jellyfinDeviceProfile.TranscodingProfiles,
+      CodecProfiles: bandwidthSaver ? [{
+        Type: 'Video', Codec: 'h264',
+        Conditions: [
+          { Condition: 'LessThanEqual', Property: 'Width', Value: '854', IsRequired: true },
+          { Condition: 'LessThanEqual', Property: 'Height', Value: '480', IsRequired: true },
+        ],
+      }] : jellyfinDeviceProfile.CodecProfiles,
+    };
     const force = conversion ? {
       EnableDirectPlay: false, EnableDirectStream: false, AllowVideoStreamCopy: false, AllowAudioStreamCopy: false,
-    } : {};
+    } : bandwidthSaver ? { EnableDirectStream: false, AllowVideoStreamCopy: false } : {};
     const controller = new AbortController();
     res.once('close', () => controller.abort());
     let data;
     try {
       data = await requestJson(`${jellyfinBase}/Items/${encodeURIComponent(itemId)}/PlaybackInfo?UserId=${encodeURIComponent(session.userId)}`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'Authorization': authHeader(session) },
-        body: JSON.stringify({ DeviceProfile: profile, MaxStreamingBitrate: 4_000_000, MaxAudioChannels: 2, ...force }),
+        body: JSON.stringify({ DeviceProfile: profile, MaxStreamingBitrate: bitrate, MaxAudioChannels: 2, ...force }),
         timeout: 65_000, signal: controller.signal,
       });
     } catch (error) {
@@ -357,18 +379,20 @@ async function route(req, res) {
     const sources = data.MediaSources || [];
     if (!sources.length) return send(res, 404, { error: 'Jellyfin found no sources for this title. For Gelato titles, check whether AIOStreams can find a stream.' });
     const key = randomBytes(24).toString('base64url');
-    const canUse = candidate => Boolean((!conversion && candidate.SupportsDirectPlay && candidate.Id) ||
+    const canDirect = candidate => !conversion && candidate.SupportsDirectPlay && candidate.Id &&
+      (!bandwidthSaver || fitsJellyfinSaver(candidate));
+    const canUse = candidate => Boolean(canDirect(candidate) ||
       (candidate.SupportsTranscoding && candidate.TranscodingUrl));
     for (let index = Number(firstSource); index < sources.length; index++) {
       const source = sources[index];
       if (!canUse(source)) continue;
-      const direct = !conversion && source.SupportsDirectPlay && source.Id;
+      const direct = canDirect(source);
       const remote = source.IsRemote || source.Protocol === 'Http';
       let hls;
       if ((!direct || remote) && source.SupportsTranscoding && source.TranscodingUrl) {
         try {
           hls = createJellyfinHls(jellyfinBase, itemId, key, source.TranscodingUrl, {
-            deviceId: session.deviceId, playSessionId: data.PlaySessionId,
+            deviceId: session.deviceId, playSessionId: data.PlaySessionId, bandwidthSaver,
           });
         } catch {
           if (!direct) continue;
@@ -392,7 +416,9 @@ async function route(req, res) {
       session.media.set(key, { ...grant, path: streamPath, url: jellyfinBase + streamPath + '?' + query });
       return send(res, 200, { ...selection, streamUrl: '/jf' + streamPath + '?play=' + key, serverTranscoding: false });
     }
-    return send(res, 415, { error: 'Jellyfin found sources but could not prepare one for canvas playback.' });
+    return send(res, 415, { error: bandwidthSaver
+      ? 'Jellyfin could not prepare a stream within the 480p limit. Try 720p preferred.'
+      : 'Jellyfin found sources but could not prepare one for canvas playback.' });
   }
   if (url.pathname === '/api/youtube/search') {
     const q = (url.searchParams.get('q') || '').trim();
@@ -426,7 +452,9 @@ async function route(req, res) {
     const cancel = () => controller.abort();
     res.once('close', cancel);
     try {
-      const streams = await getYouTubeStreams(id, controller.signal);
+      const quality = url.searchParams.get('quality');
+      if (quality !== null && quality !== '480') return send(res, 400, { error: 'Invalid playback quality.' });
+      const streams = await getYouTubeStreams(id, controller.signal, quality === '480' ? 480 : undefined);
       if (!controller.signal.aborted) return send(res, 200, streams);
     } catch (error) {
       if (!controller.signal.aborted) throw error;

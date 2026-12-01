@@ -59,9 +59,9 @@ export class YouTubePlayback {
     return this.sourceOwned ? 'Capture stopped. Firefox playback could not be confirmed paused.' : '';
   }
 
-  select(item, { firefox = false, position = 0, skipSponsors = true } = {}) {
+  select(item, { firefox = false, position = 0, skipSponsors = true, quality = '720p30' } = {}) {
     if (!/^[\w-]{11}$/.test(item.id || '')) throw new Error('Invalid YouTube video identifier.');
-    const session = { item, controller: new AbortController(), started: false, refreshed: false };
+    const session = { item, quality, controller: new AbortController(), started: false, refreshed: false };
     const replaced = this.replace(session, true);
     return this.enqueue(async () => {
       try {
@@ -96,7 +96,8 @@ export class YouTubePlayback {
       if (remaining <= 0) throw new Error('Direct playback took too long to start.');
       const signal = AbortSignal.any([session.controller.signal, AbortSignal.timeout(remaining)]);
       this.message(session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
-      const media = await this.api('/api/youtube/streams/' + session.item.id, { signal });
+      const qualityQuery = session.quality === '480p30' ? '?quality=480' : '';
+      const media = await this.api('/api/youtube/streams/' + session.item.id + qualityQuery, { signal });
       const sponsors = await session.sponsors;
       if (this.session !== session) return;
       const startupMs = session.deadline - Date.now();
@@ -109,7 +110,8 @@ export class YouTubePlayback {
       });
       const notices = [];
       if (Number.isFinite(media.height) && media.height > 0 && media.height < 480) {
-        notices.push(`Playing at ${media.height}p. A compatible 480p or higher source was unavailable.`);
+        const limit = session.quality === '480p30' ? '480p source' : '480p or higher source';
+        notices.push(`Playing at ${media.height}p. A compatible ${limit} was unavailable.`);
       }
       if (!sponsors) notices.push('SponsorBlock is unavailable for this video.');
       if (notices.length) this.message(notices.join(' '));
@@ -171,7 +173,7 @@ export class YouTubePlayback {
     const source = await this.capture.play(session.item.id, position);
     if (this.session !== session) return;
     this.message('Waiting for Firefox to present the video…');
-    await this.capture.start(session.item.id, session.controller.signal);
+    await this.capture.start(session.item.id, session.controller.signal, session.quality);
     if (this.session !== session) return;
     this.setMode('capture');
     this.begin(session.item.title, '/capture/index.m3u8', { live: true });
@@ -208,7 +210,7 @@ export class YouTubePlayback {
         this.sourceOwned = true;
         await this.capture.play(session.item.id, 0);
         if (this.session !== session) return;
-        await this.capture.start(session.item.id, session.controller.signal);
+        await this.capture.start(session.item.id, session.controller.signal, session.quality);
         if (this.session !== session) return;
         this.setMode('capture');
         this.begin(session.item.title, '/capture/index.m3u8', { live: true });

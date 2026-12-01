@@ -5,6 +5,15 @@ import { YouTubePlayback } from './player/youtube-playback.js';
 const $ = s => document.querySelector(s);
 $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="brandmark">◈</span><div><strong>OPENPLAY</strong></div></div><nav aria-label="Media source"><button data-tab="youtube" class="active" aria-pressed="true"><span>▶</span> YouTube</button><button data-tab="jellyfin" aria-pressed="false"><span>◉</span> Jellyfin</button></nav><span class="top-status">Enjoy while parked</span></header>
 <main>
+<div class="playback-preference">
+  <label for="playback-quality">Playback quality</label>
+  <select id="playback-quality" aria-describedby="playback-quality-caption">
+    <option value="720p30" selected>720p preferred</option>
+    <option value="480p30">480p bandwidth saver</option>
+    <option value="720p15">720p · Firefox capture at 15 fps</option>
+  </select>
+  <small id="playback-quality-caption">Applies when a stream opens</small>
+</div>
 <div class="workspace"><div class="library-panel"><section id="youtube">
   <div class="yt-header">
     <div class="yt-identity"><h1>YouTube</h1><p id="yt-account-name" hidden>Signed-in YouTube library</p></div>
@@ -17,7 +26,6 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <details class="yt-settings"><summary>Playback settings</summary><div class="yt-setting-list">
       <label id="yt-account-setting" class="capture-fullscreen-option" hidden><input type="checkbox" id="yt-account-playback"> Play in signed-in Firefox</label>
       <label class="capture-fullscreen-option"><input type="checkbox" id="skip-sponsors"> Skip sponsor segments</label>
-      <label id="capture-quality" class="capture-quality" hidden>Picture quality <select id="capture-quality-select"><option value="480p30">480p · 30 fps</option><option value="720p15">720p · 15 fps</option><option value="720p30" selected>720p · 30 fps</option></select></label>
     </div></details>
   </div>
   <section class="yt-feed" aria-labelledby="yt-library-title">
@@ -62,6 +70,15 @@ const diagnosticFields = Object.fromEntries([...diagnosticsPanel.querySelectorAl
   .map(field => [field.dataset.metric, field]));
 let diagnosticsTimer;
 let scrubbing = false;
+const qualitySelect = $('#playback-quality');
+const qualityKey = 'openplay-playback-quality';
+try {
+  const preference = localStorage.getItem(qualityKey);
+  if (['480p30', '720p15', '720p30'].includes(preference)) qualitySelect.value = preference;
+} catch {}
+qualitySelect.addEventListener('change', () => {
+  try { localStorage.setItem(qualityKey, qualitySelect.value); } catch {}
+});
 const message = text => {
   $('#message').textContent = text || '';
   if (text) showTheaterToolbar();
@@ -242,8 +259,6 @@ function begin(title, url, options = {}) {
 function updateCaptureControls(mode) {
   const active = mode === 'capture' || mode === 'capture-starting';
   $('#player-source-controls').hidden = mode !== 'capture';
-  $('#capture-quality').hidden = !captureAvailable;
-  $('#capture-quality-select').disabled = active;
   $('#play-firefox').hidden = !captureAvailable || !['direct', 'failed'].includes(mode);
   if (active || mode === 'starting' || mode === 'capture-paused') $('#seek').disabled = true;
 }
@@ -292,8 +307,8 @@ const youtube = new YouTubePlayback({
     }),
     stop: () => capturePost('stop'),
     control: action => capturePost('control', { action }),
-    async start(videoId, signal) {
-      await capturePost('start', { quality: $('#capture-quality-select').value, videoId });
+    async start(videoId, signal, quality) {
+      await capturePost('start', { quality, videoId });
       for (let attempt = 0; attempt < 30; attempt++) {
         if (signal.aborted) return;
         const { state } = await api('/capture/status', { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) });
@@ -315,7 +330,7 @@ async function playYouTube(item, options) {
   playbackRequest++;
   await youtube.select(item, {
     firefox: signedInYoutube && $('#yt-account-playback').checked,
-    skipSponsors: $('#skip-sponsors').checked, ...options,
+    skipSponsors: $('#skip-sponsors').checked, quality: qualitySelect.value, ...options,
   });
 }
 
@@ -403,6 +418,7 @@ async function playJellyfin(item, startAt = 0) {
   const request = ++playbackRequest;
   const controller = jellyfinLookup = new AbortController();
   const started = performance.now();
+  const bandwidthSaver = qualitySelect.value === '480p30';
   let alternateTried = false;
   let attempts = 0;
   let phase = '';
@@ -438,6 +454,7 @@ async function playJellyfin(item, startAt = 0) {
     try {
       const query = new URLSearchParams({ source });
       if (conversion) query.set('conversion', conversion);
+      if (bandwidthSaver) query.set('quality', '480');
       const media = await api('/api/jellyfin/playback/' + encodeURIComponent(item.id) + '?' + query, {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(75_000)]),
       });
