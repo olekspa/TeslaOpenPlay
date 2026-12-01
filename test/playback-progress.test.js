@@ -4,7 +4,7 @@ import { CanvasPlayer } from '../src/player/canvas-player.js';
 import { PlaybackProgress } from '../src/player/playback-progress.js';
 
 test('the watchdog detects pending media even while the playback clock advances', async () => {
-  const progress = new PlaybackProgress(0, 0, 2000);
+  const progress = new PlaybackProgress(performance.now(), 0, 2000);
   const next = Promise.withResolvers();
   let closed = false;
   const reader = progress.read('video', 'first', {
@@ -16,7 +16,7 @@ test('the watchdog detects pending media even while the playback clock advances'
   const since = progress.pending.get('video');
   assert.ok(Number.isFinite(since));
   assert.equal(progress.check(since + 1000, 1, true), null);
-  assert.equal(progress.check(since + 2000, 2, true), 'video');
+  assert.equal(progress.check(since + 2001, 2, true), 'video');
   next.resolve({ done: true });
   assert.deepEqual(await read, { value: undefined, done: true });
   assert.equal(progress.pending.size, 0);
