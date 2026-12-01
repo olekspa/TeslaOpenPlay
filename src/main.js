@@ -14,6 +14,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <option value="720p15">720p · Firefox capture at 15 fps</option>
   </select>
   <small id="playback-quality-caption">Applies when a stream opens</small>
+  <button id="playback-check" type="button" hidden>Run playback check</button>
 </div>
 <div class="workspace"><div class="library-panel"><section id="youtube">
   <div class="yt-header">
@@ -288,6 +289,7 @@ async function checkCaptureCapability() {
   try {
     const signal = AbortSignal.timeout(3000);
     const data = await api('/api/capabilities', { signal });
+    $('#playback-check').hidden = data.playbackCheck !== true;
     captureAvailable = data.localCapture === true;
     if (data.signedInYoutube && !signedInYoutube) {
       signedInYoutube = true;
@@ -336,6 +338,24 @@ const youtube = new YouTubePlayback({
   },
 });
 captureCapability = checkCaptureCapability();
+
+$('#playback-check').onclick = async () => {
+  const request = ++playbackRequest;
+  try {
+    requireBrowserPlayback(window);
+    player.prepareAudio();
+    setTheaterMode(true);
+    const height = qualitySelect.value === '480p30' ? 480 : 720;
+    await Promise.all([leaveJellyfin(), youtube.replace(null, true)]);
+    if (request !== playbackRequest) return;
+    diagnosticsPanel.open = true;
+    begin(`Playback check · ${height}p30`, `/assets/openplay-check-${height}.m3u8`, { duration: 60 });
+  } catch (error) {
+    if (request !== playbackRequest) return;
+    player.discardPreparedAudio();
+    message(error.message);
+  }
+};
 
 async function playYouTube(item, options) {
   requireBrowserPlayback(window);

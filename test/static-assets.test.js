@@ -75,6 +75,22 @@ test('static asset encoding is negotiated end to end through both authenticated 
       }));
       const endpoints = [[app, {}], [publicGateway, { host: publicHost }], [tailnet, { host: tailnetHost, 'tailscale-user-login': user }]];
       for (const [port, headers] of endpoints) {
+        const capabilities = await request(port, '/api/capabilities', headers);
+        assert.equal(JSON.parse(capabilities.body).playbackCheck, false);
+      }
+      for (const height of [480, 720]) {
+        await writeFile(path.join(assets, `openplay-check-${height}.m3u8`), '#EXTM3U\n');
+      }
+      await writeFile(path.join(assets, 'openplay-check-720-000.m4s'), Buffer.from('fixture segment'));
+      for (const [port, headers] of endpoints) {
+        const capabilities = await request(port, '/api/capabilities', headers);
+        assert.equal(JSON.parse(capabilities.body).playbackCheck, true);
+        const playlist = await request(port, '/assets/openplay-check-720.m3u8', headers);
+        assert.equal(playlist.headers['content-type'], 'application/vnd.apple.mpegurl');
+        assert.equal(playlist.body.toString(), '#EXTM3U\n');
+        const segment = await request(port, '/assets/openplay-check-720-000.m4s', headers);
+        assert.equal(segment.headers['content-type'], 'video/mp4');
+        assert.equal(segment.body.toString(), 'fixture segment');
         const cases = [
           ['gzip, br', 'br', br],
           ['br;q=0.2, GZIP;q=0.8', 'gzip', gzip],

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const dist = path.join(here, 'dist');
 const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 8787);
 const jellyfinBase = (process.env.JELLYFIN_URL || 'http://127.0.0.1:8096').replace(/\/$/, '');
@@ -253,7 +254,8 @@ async function route(req, res) {
   }
   if (url.pathname === '/api/health') return send(res, 200, { ok: true, renderer: 'mediabunny-canvas', youtubeBackend: 'yt-dlp', jellyfinConfigured: Boolean(jellyfinBase) });
   if (url.pathname === '/api/capabilities') {
-    return send(res, 200, { secureContext: Boolean(req.socket.encrypted) || host === '127.0.0.1' || host === 'localhost', webCodecs: 'browser-detected', canvasRenderer: true, localCapture, signedInYoutube, notes: ['WebCodecs decode mode depends on the browser and codec.', 'No <video> element is used by the custom renderer.'] });
+    const playbackCheck = !apiOnly && (await Promise.all([480, 720].map(height => staticFile(path.join(dist, 'assets', `openplay-check-${height}.m3u8`))))).every(Boolean);
+    return send(res, 200, { secureContext: Boolean(req.socket.encrypted) || host === '127.0.0.1' || host === 'localhost', webCodecs: 'browser-detected', canvasRenderer: true, localCapture, signedInYoutube, playbackCheck, notes: ['WebCodecs decode mode depends on the browser and codec.', 'No <video> element is used by the custom renderer.'] });
   }
   if (url.pathname === '/api/jellyfin/quick-connect/start' && req.method === 'POST') {
     expireEntries(quickConnect);
@@ -635,7 +637,6 @@ const server = http.createServer(async (req, res) => {
     if (req.url.startsWith('/api/') || req.url.startsWith('/jf/')) return await route(req, res);
     if (apiOnly) return send(res, 404, { error: 'Not found' });
     if (!['GET', 'HEAD'].includes(req.method)) return send(res, 405, { error: 'Method not allowed' }, { allow: 'GET, HEAD' });
-    const dist = path.join(here, 'dist');
     let requestPath;
     try { requestPath = decodeURIComponent(new URL(req.url, 'http://localhost').pathname); }
     catch { return send(res, 400, { error: 'Invalid path' }); }
@@ -645,7 +646,8 @@ const server = http.createServer(async (req, res) => {
     const details = await staticFile(file);
     if (!details) return send(res, 404, { error: 'Not found' });
     const extension = path.extname(file);
-    const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+    const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
+      '.m3u8': 'application/vnd.apple.mpegurl', '.mp4': 'video/mp4', '.m4s': 'video/mp4' };
     const hashedAsset = hashedAssetPath.test(requestPath);
     let representation = { suffix: '', details };
     if (hashedAsset) {
