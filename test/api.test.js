@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createJellyfinHls } from '../jellyfin-hls.mjs';
+
+test('Jellyfin HLS accepts either UUID spelling and retains item and origin containment', () => {
+  const base = 'https://jellyfin.example.test';
+  const id = '1234567890abcdef1234567890abcdef';
+  const prefix = '/videos/12345678-90ab-cdef-1234-567890abcdef/';
+  const key = 'a'.repeat(32);
+  const grant = createJellyfinHls(base, id, key, prefix + 'master.m3u8?api_key=fixture');
+  assert.equal([...grant.play.resources.values()][0], base + prefix + 'master.m3u8?MaxWidth=1280&MaxHeight=720&EnableSubtitlesInManifest=false');
+  assert.throws(() => createJellyfinHls(base, id, key, '/videos/' + 'a'.repeat(32) + '/master.m3u8'), /unsupported/);
+  assert.throws(() => createJellyfinHls(base, id, key, 'https://other.example.test' + prefix + 'master.m3u8'), /unsupported/);
+});
 
 test('authenticated proxy, session and SponsorBlock contracts', async t => {
   let seenRange, seenAuth, seenMediaQuery, approved = false;

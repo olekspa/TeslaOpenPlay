@@ -5,11 +5,21 @@ const mediaResource = /^[\w/-]+\.(?:m3u8|mp4|m4s|ts)$/;
 const playlistLimit = 1024 * 1024;
 const sessionIdPattern = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
 
-function hlsUrl(value, base, prefix) {
+function canonicalId(value) {
+  const lower = value.toLowerCase();
+  return sessionIdPattern.test(lower) ? lower.replaceAll('-', '') : lower;
+}
+
+function hlsUrl(value, base, { root, itemId }) {
   const target = new URL(value, base);
-  const resource = target.pathname.slice(prefix.length);
+  const route = target.pathname.slice(root.length);
+  const itemOffset = 'videos/'.length;
+  const separator = route.indexOf('/', itemOffset);
+  const pathItem = route.slice(itemOffset, separator);
+  const resource = route.slice(separator + 1);
   if (target.origin !== base.origin || target.username || target.password ||
-      !target.pathname.startsWith(prefix) || !mediaResource.test(resource)) {
+      !target.pathname.startsWith(root) || route.slice(0, itemOffset).toLowerCase() !== 'videos/' || separator < 0 ||
+      canonicalId(pathItem) !== itemId || !mediaResource.test(resource)) {
     throw new Error('Jellyfin supplied an unsupported playlist URL.');
   }
   for (const name of [...target.searchParams.keys()]) {
@@ -36,9 +46,9 @@ function register(play, target) {
 }
 
 export function createJellyfinHls(base, itemId, key, value, { deviceId, playSessionId } = {}) {
-  const server = new URL(base + '/');
-  const prefix = new URL('Videos/' + itemId + '/', server).pathname;
-  const master = hlsUrl(value, server, prefix);
+  const server = new URL(base.endsWith('/') ? base : base + '/');
+  const scope = { root: server.pathname, itemId: canonicalId(itemId) };
+  const master = hlsUrl(value, server, scope);
   if (!master.pathname.endsWith('.m3u8')) throw new Error('Jellyfin did not return an HLS playlist.');
   setQuery(master, { MaxWidth: '1280', MaxHeight: '720', EnableSubtitlesInManifest: 'false' });
   const identity = {};
@@ -47,7 +57,7 @@ export function createJellyfinHls(base, itemId, key, value, { deviceId, playSess
     playSessionId = [...master.searchParams].find(([key]) => key.toLowerCase() === 'playsessionid')?.[1];
   }
   if (sessionIdPattern.test(playSessionId ?? '')) identity.PlaySessionId = playSessionId;
-  const play = { key, prefix, identity, playSessionId: identity.PlaySessionId, resources: new Map() };
+  const play = { key, ...scope, identity, playSessionId: identity.PlaySessionId, resources: new Map() };
   return { play, streamUrl: register(play, master) };
 }
 
@@ -62,7 +72,7 @@ export async function rewriteJellyfinPlaylist(upstream, playlistUrl, play) {
   const playlist = Buffer.concat(chunks).toString('utf8').trim();
   if (!/^#EXTM3U(?:\r?\n|$)/.test(playlist)) throw new Error('Jellyfin returned an invalid playlist.');
   const base = new URL(playlistUrl);
-  const proxy = value => register(play, hlsUrl(value, base, play.prefix));
+  const proxy = value => register(play, hlsUrl(value, base, play));
   return playlist.split(/\r?\n/).map(line => {
     const text = line.trim();
     if (!text) return '';
