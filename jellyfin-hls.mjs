@@ -5,6 +5,11 @@ const mediaResource = /^[\w/-]+\.(?:m3u8|mp4|m4s|ts)$/;
 const playlistLimit = 1024 * 1024;
 const sessionIdPattern = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
 
+export const jellyfinQuality = Object.freeze({
+  preferred: Object.freeze({ width: 1280, height: 720, bitrate: 4_000_000 }),
+  saver: Object.freeze({ width: 854, height: 480, bitrate: 2_100_000 }),
+});
+
 function canonicalId(value) {
   const lower = value.toLowerCase();
   return sessionIdPattern.test(lower) ? lower.replaceAll('-', '') : lower;
@@ -36,6 +41,12 @@ function setQuery(target, values) {
   for (const [name, value] of Object.entries(values)) target.searchParams.set(name, value);
 }
 
+function cappedBitrate(url, key, limit) {
+  const requested = [...url.searchParams].find(([name]) => name.toLowerCase() === key.toLowerCase())?.[1];
+  const rate = Number(requested);
+  return Number.isSafeInteger(rate) && rate > 0 ? Math.min(rate, limit) : limit;
+}
+
 function register(play, target) {
   setQuery(target, play.identity);
   const extension = target.pathname.split('.').at(-1);
@@ -45,15 +56,20 @@ function register(play, target) {
   return '/jf/hls/' + play.key + '/' + resource;
 }
 
-export function createJellyfinHls(base, itemId, key, value, { deviceId, playSessionId, bandwidthSaver = false } = {}) {
+export function createJellyfinHls(base, itemId, key, value, {
+  deviceId, playSessionId, quality = jellyfinQuality.preferred, encodeVideo = false,
+} = {}) {
   const server = new URL(base.endsWith('/') ? base : base + '/');
   const scope = { root: server.pathname, itemId: canonicalId(itemId) };
   const master = hlsUrl(value, server, scope);
   if (!master.pathname.endsWith('.m3u8')) throw new Error('Jellyfin did not return an HLS playlist.');
+  const audioBitrate = cappedBitrate(master, 'AudioBitRate', 192_000);
   setQuery(master, {
-    MaxWidth: bandwidthSaver ? '854' : '1280',
-    MaxHeight: bandwidthSaver ? '480' : '720',
-    ...(bandwidthSaver ? { MaxStreamingBitrate: '2100000' } : {}),
+    MaxWidth: quality.width,
+    MaxHeight: quality.height,
+    VideoBitRate: cappedBitrate(master, 'VideoBitRate', quality.bitrate - audioBitrate),
+    AudioBitRate: audioBitrate,
+    ...(encodeVideo ? { AllowVideoStreamCopy: 'false' } : {}),
     EnableSubtitlesInManifest: 'false',
   });
   const identity = {};

@@ -10,8 +10,12 @@ test('Jellyfin HLS accepts either UUID spelling and retains item and origin cont
   const id = '1234567890abcdef1234567890abcdef';
   const prefix = '/videos/12345678-90ab-cdef-1234-567890abcdef/';
   const key = 'a'.repeat(32);
-  const grant = createJellyfinHls(base, id, key, prefix + 'master.m3u8?api_key=fixture');
-  assert.equal([...grant.play.resources.values()][0], base + prefix + 'master.m3u8?MaxWidth=1280&MaxHeight=720&EnableSubtitlesInManifest=false');
+  const grant = createJellyfinHls(base, id, key, prefix + 'master.m3u8?api_key=fixture&videoBitrate=3000000&AudioBitrate=128000');
+  const manifest = new URL([...grant.play.resources.values()][0]);
+  assert.equal(manifest.origin + manifest.pathname, base + prefix + 'master.m3u8');
+  assert.deepEqual(Object.fromEntries(manifest.searchParams), {
+    MaxWidth: '1280', MaxHeight: '720', VideoBitRate: '3000000', AudioBitRate: '128000', EnableSubtitlesInManifest: 'false',
+  });
   assert.throws(() => createJellyfinHls(base, id, key, '/videos/' + 'a'.repeat(32) + '/master.m3u8'), /unsupported/);
   assert.throws(() => createJellyfinHls(base, id, key, 'https://other.example.test' + prefix + 'master.m3u8'), /unsupported/);
 });
@@ -32,6 +36,14 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   const transcodeId = 'c'.repeat(32);
   const saverId = 'd'.repeat(32);
   const smallId = 'e'.repeat(32);
+  const largeId = 'f'.repeat(32);
+  const highBitrateId = '1'.repeat(32);
+  const limitedSources = new Map([
+    [saverId, { width: 1280, height: 720, bitrate: 3_000_000, saver: true }],
+    [smallId, { width: 854, height: 480, bitrate: 950_000, saver: true }],
+    [largeId, { width: 3840, height: 2160, bitrate: 3_000_000, saver: false }],
+    [highBitrateId, { width: 1280, height: 720, bitrate: 7_000_000, saver: false }],
+  ]);
   const upstream=http.createServer(async (req,res)=>{
     res.setHeader('content-type','application/json');
     if (req.url.startsWith('/Videos/ActiveEncodings?')) {
@@ -75,27 +87,29 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
       res.setHeader('content-type','image/jpeg');
       return res.end('fixture');
     }
-    if ([saverId, smallId].some(id => req.url.startsWith('/Items/'+id+'/PlaybackInfo?'))) {
+    const sourceId = req.url.split('/')[2];
+    const sourceFixture = limitedSources.get(sourceId);
+    if (sourceFixture && req.url.endsWith('/PlaybackInfo?UserId=user1')) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const request = JSON.parse(Buffer.concat(chunks));
-      assert.equal(request.MaxStreamingBitrate, 2_100_000);
-      assert.equal(request.AllowVideoStreamCopy, false);
-      assert.ok(request.DeviceProfile.CodecProfiles[0].Conditions.some(condition => condition.Property === 'Height' && condition.Value === '480'));
-      const id = req.url.split('/')[2];
-      const small = id === smallId;
+      const { width, height, bitrate, saver } = sourceFixture;
+      assert.equal(request.MaxStreamingBitrate, saver ? 2_100_000 : 4_000_000);
+      assert.equal(request.AllowVideoStreamCopy, saver ? false : undefined);
+      assert.ok(request.DeviceProfile.CodecProfiles[0].Conditions.some(condition => condition.Property === 'Height' && condition.Value === (saver ? '480' : '720')));
       return res.end(JSON.stringify({PlaySessionId:playId(20),MediaSources:[{
-        Id: id, SupportsDirectPlay: true, SupportsTranscoding: true,
-        MediaStreams: [{ Type:'Video', Width:small ? 854 : 1280, Height:small ? 480 : 720 }],
-        Bitrate: small ? 1_700_000 : 3_000_000,
-        TranscodingUrl:'/videos/'+id+'/master.m3u8',
+        Id: sourceId, SupportsDirectPlay: true, SupportsTranscoding: true,
+        MediaStreams: [{ Type:'Video', Width:width, Height:height }], Bitrate: bitrate,
+        TranscodingUrl:'/videos/'+sourceId+'/master.m3u8?videoBitrate=8000000&audioBitrate=256000&allowVideoStreamCopy=true',
       }]}));
     }
-    if (req.url.startsWith('/videos/'+saverId+'/master.m3u8?')) {
+    if (sourceFixture && req.url.startsWith('/videos/') && req.url.includes('/master.m3u8?')) {
       const query = new URL(req.url,'http://localhost').searchParams;
-      assert.equal(query.get('MaxHeight'),'480');
-      assert.equal(query.get('MaxWidth'),'854');
-      assert.equal(query.get('MaxStreamingBitrate'),'2100000');
+      assert.equal(query.get('MaxHeight'), sourceFixture.saver ? '480' : '720');
+      assert.equal(query.get('MaxWidth'), sourceFixture.saver ? '854' : '1280');
+      assert.equal(query.get('VideoBitRate'), sourceFixture.saver ? '1908000' : '3808000');
+      assert.equal(query.get('AudioBitRate'), '192000');
+      assert.equal(query.get('AllowVideoStreamCopy'), 'false');
       return res.end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nmain.m3u8\n');
     }
     if(req.url.startsWith('/Items/'+transcodeId+'/PlaybackInfo?')) {
@@ -179,6 +193,11 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   assert.match(await (await fetch(base+saver.streamUrl,{headers:{cookie}})).text(), /#EXTM3U/);
   const small = await (await fetch(base+'/api/jellyfin/playback/'+smallId+'?quality=480',{headers:{cookie}})).json();
   assert.equal(small.serverTranscoding,false);
+  for (const id of [largeId, highBitrateId]) {
+    const oversized = await (await fetch(base+'/api/jellyfin/playback/'+id,{headers:{cookie}})).json();
+    assert.equal(oversized.serverTranscoding, true);
+    assert.match(await (await fetch(base+oversized.streamUrl,{headers:{cookie}})).text(), /#EXTM3U/);
+  }
   assert.equal((await fetch(base+'/api/jellyfin/playback/'+smallId+'?quality=999',{headers:{cookie}})).status,400);
   assert.equal((await fetch(poster,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
   assert.equal((await fetch(base+info.streamUrl,{headers:{cookie:other.headers.get('set-cookie').split(';')[0]}})).status,404);
