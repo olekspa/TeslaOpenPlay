@@ -51,6 +51,29 @@ export class YouTubePlayback {
     return this.replace(null, false);
   }
 
+  suspendForPageHide() {
+    // An established capture is shared. Relinquish local ownership and let its
+    // viewer lease expire rather than sending an unscoped Stop from history.
+    if (this.mode === 'capture' || this.mode === 'capture-paused') {
+      this.session?.controller.abort();
+      this.session = null;
+      this.sourceOwned = false;
+      this.setMode('idle');
+      void this.player.stop();
+      return;
+    }
+    // An in-flight Firefox control may still need its regular serialized cleanup.
+    if (this.sourceOwned) return;
+    if (this.mode === 'direct' && this.session?.started && this.player.playing) {
+      void this.player.pause();
+    } else if (this.mode === 'starting' || (this.mode === 'direct' && !this.session?.started)) {
+      this.session?.controller.abort();
+      this.session = null;
+      this.setMode('idle');
+      void this.player.stop();
+    }
+  }
+
   async releaseSource() {
     if (!this.sourceOwned) return '';
     const result = await this.capture.stop();

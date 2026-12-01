@@ -193,3 +193,43 @@ test('media fetch labels expired opaque URLs and preserves normal range response
   await assert.rejects(fetchYouTubeMedia('/media/expired'), { code: 'YOUTUBE_MEDIA_REJECTED' });
   assert.equal((await fetchYouTubeMedia('/media/video')).status, 206);
 });
+
+
+test('page exit pauses direct playback and leaves the started session resumable', async () => {
+  const { playback, player, calls } = fixture();
+  await playback.select(first);
+  playback.markFrame();
+  player.playing = true;
+  const session = playback.session;
+  playback.suspendForPageHide();
+  assert.equal(playback.session, session);
+  assert.equal(session.controller.signal.aborted, false);
+  assert.equal(calls.at(-1)[0], 'player:pause');
+});
+
+test('page exit cancels a pending direct lookup', async () => {
+  const started = Promise.withResolvers();
+  const { playback, calls } = fixture({ resolve(options) {
+    return new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+      started.resolve();
+    });
+  } });
+  const opening = playback.select(first);
+  await started.promise;
+  playback.suspendForPageHide();
+  await opening;
+  assert.equal(playback.mode, 'idle');
+  assert.ok(!calls.some(call => call[0] === 'capture:open'));
+});
+
+test('page exit leaves Firefox cleanup to the viewer lease', async () => {
+  const { playback, calls } = fixture();
+  await playback.select(first, { firefox: true });
+  assert.equal(playback.mode, 'capture');
+  playback.suspendForPageHide();
+  assert.equal(playback.mode, 'idle');
+  assert.equal(playback.sourceOwned, false);
+  await playback.stop();
+  assert.ok(!calls.some(call => call[0] === 'capture:stop'));
+});

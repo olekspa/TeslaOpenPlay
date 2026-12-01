@@ -605,11 +605,18 @@ function leaveJellyfin() {
 }
 
 window.addEventListener('pagehide', () => {
-  if (!jellyfinItem) return;
   ++playbackRequest;
-  cancelJellyfinWait();
-  void player.pause();
-  void releaseJellyfin().catch(() => {});
+  if (jellyfinItem) {
+    cancelJellyfinWait();
+    void player.pause();
+    void releaseJellyfin().catch(() => {});
+  } else if (youtube.session) {
+    youtube.suspendForPageHide();
+  } else if (player.playing || playbackState === 'loading') {
+    void player.pause();
+  } else {
+    player.discardPreparedAudio();
+  }
 });
 
 function addJellyfinCards(grid, items, path) {
