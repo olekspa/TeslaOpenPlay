@@ -88,7 +88,7 @@ const message = text => {
 async function api(url, options) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(data?.error || `Request failed (HTTP ${res.status}).`);
+  if (!res.ok) throw Object.assign(new Error(data?.error || `Request failed (HTTP ${res.status}).`), { status: res.status });
   if (!data) throw new Error('The server returned an invalid response.');
   return data;
 }

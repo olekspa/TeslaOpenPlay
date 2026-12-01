@@ -63,6 +63,16 @@ test('separate YouTube audio starts with native browser output', async () => {
   assert.equal(calls.at(-1)[2].browserAudio, true);
 });
 
+test('a busy YouTube resolver preserves the retry message without starting Firefox', async () => {
+  const { playback, calls, messages } = fixture({
+    resolve() { throw Object.assign(new Error('YouTube is busy. Try again shortly.'), { status: 503 }); },
+  });
+  await playback.select(first);
+  assert.equal(playback.mode, 'failed');
+  assert.equal(messages.at(-1), 'YouTube is busy. Try again shortly.');
+  assert.ok(!calls.some(call => call[0] === 'capture:open'));
+});
+
 test('resolver failure falls back once, and capture playback failure cleans it up', async () => {
   const { playback, calls } = fixture({ resolve() { throw new Error('No usable source'); } });
   await playback.select(first);

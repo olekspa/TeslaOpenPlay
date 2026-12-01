@@ -505,7 +505,15 @@ async function route(req, res) {
   if (url.pathname.startsWith('/api/youtube/sponsors/')) {
     const id = url.pathname.split('/').at(-1);
     if (!/^[\w-]{11}$/.test(id)) return send(res, 400, { error: 'Invalid YouTube video id.' });
-    return send(res, 200, { segments: await getSponsors(id) });
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    try {
+      const segments = await getSponsors(id, controller.signal);
+      if (!controller.signal.aborted) return send(res, 200, { segments });
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    }
+    return;
   }
   if (url.pathname.startsWith('/api/youtube/media/')) {
     return proxyYouTube(req, res, url.pathname.split('/').at(-1));

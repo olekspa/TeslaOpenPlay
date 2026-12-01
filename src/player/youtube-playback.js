@@ -120,7 +120,7 @@ export class YouTubePlayback {
       if (notices.length) this.message(notices.join(' '));
     } catch (error) {
       if (this.session !== session) return;
-      if (!allowCapture) throw error;
+      if (!allowCapture || error.status === 503) throw error;
       await this.fallback(session, position, error);
     }
   }

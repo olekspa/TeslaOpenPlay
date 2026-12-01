@@ -11,23 +11,41 @@ const ttl = 45 * 60 * 1000;
 const sponsorBase = process.env.SPONSORBLOCK_BASE || 'https://sponsor.ajay.app';
 const idPattern = /^[\w-]{11}$/;
 const categories = ['sponsor','selfpromo','interaction','intro','outro','preview','filler','music_offtopic'];
-const maxExtractors = 2;
-let activeExtractors = 0;
+const lookupBudgets = { search: 20_000, playback: 16_000 };
+const activeLookups = new Set();
 
-async function extract(target, flat = false, signal) {
-  const { command, args } = extractorCommand(target, { flat, python, container: process.env.YOUTUBE_BROWSER_CONTAINER || '', profile: process.env.YOUTUBE_FIREFOX_PROFILE === '1' });
+function busyLookup() {
+  return Object.assign(new Error('YouTube is busy. Try again shortly.'), { statusCode: 503 });
+}
+
+async function withLookupSlot(kind, signal, operation) {
   signal?.throwIfAborted();
-  if (activeExtractors >= maxExtractors) throw Object.assign(new Error('YouTube is busy. Try again shortly.'), { statusCode: 503 });
-  activeExtractors++;
+  if (activeLookups.has(kind)) throw busyLookup();
+  activeLookups.add(kind);
+  const deadline = AbortSignal.timeout(lookupBudgets[kind]);
   try {
-    const { stdout } = await exec(command, args, { timeout: 60000, maxBuffer: 24 * 1024 * 1024, windowsHide: true, signal });
+    return await operation(signal ? AbortSignal.any([signal, deadline]) : deadline);
+  } finally {
+    activeLookups.delete(kind);
+  }
+}
+
+async function extract(target, flat, signal) {
+  const { command, args } = extractorCommand(target, { flat, python, container: process.env.YOUTUBE_BROWSER_CONTAINER || '', profile: process.env.YOUTUBE_FIREFOX_PROFILE === '1' });
+  signal.throwIfAborted();
+  const pending = exec(command, args, { maxBuffer: 24 * 1024 * 1024, windowsHide: true, signal, killSignal: 'SIGKILL' });
+  // execFile can reject on abort before its child has closed.
+  const closed = new Promise(resolve => pending.child.once('close', resolve));
+  try {
+    const { stdout } = await pending;
     return JSON.parse(stdout);
   } catch (error) {
-    if (signal?.aborted) throw signal.reason;
+    signal.throwIfAborted();
+    if (command === 'docker' && error.code === 75) throw busyLookup();
     if (error.code === 'ENOENT') throw new Error('YouTube extractor is not installed. See the setup instructions.');
     throw new Error('YouTube extraction failed or timed out. Try another video.');
   } finally {
-    activeExtractors--;
+    await closed;
   }
 }
 function validStream(url) {
@@ -42,8 +60,10 @@ function register(format) {
   return `/api/youtube/media/${key}`;
 }
 export async function searchYouTube(query, signal) {
-  const data = await extract(`ytsearch12:${query}`, true, signal);
-  return (data.entries || []).filter(x => idPattern.test(x.id || '')).map(x => ({ id:x.id, title:x.title || 'Untitled', uploader:x.channel || x.uploader || '', duration:x.duration || 0, live:x.is_live === true || x.live_status === 'is_live' }));
+  return withLookupSlot('search', signal, async lookupSignal => {
+    const data = await extract(`ytsearch12:${query}`, true, lookupSignal);
+    return (data.entries || []).filter(x => x && idPattern.test(x.id || '')).map(x => ({ id:x.id, title:x.title || 'Untitled', uploader:x.channel || x.uploader || '', duration:x.duration || 0, live:x.is_live === true || x.live_status === 'is_live' }));
+  });
 }
 
 export function pickVideoCandidates(formats, maxHeight = 1080) {
@@ -68,6 +88,10 @@ export function pickVideoCandidates(formats, maxHeight = 1080) {
 
 export async function getYouTubeStreams(id, signal, maxHeight) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
+  return withLookupSlot('playback', signal, lookupSignal => resolveYouTubeStreams(id, lookupSignal, maxHeight));
+}
+
+async function resolveYouTubeStreams(id, signal, maxHeight) {
   const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
   if (data.is_live || data.live_status === 'is_live') throw new Error('Live streams are not supported yet.');
   const formats = (data.formats || []).filter(f => f.protocol === 'https' && validStream(f.url));
@@ -90,10 +114,13 @@ export async function getYouTubeStreams(id, signal, maxHeight) {
   if (!video) throw new Error('YouTube refused the available streams. Try another video or refresh the extractor.');
   return { id, title:data.title || 'YouTube', duration:data.duration || 0, streamUrl:register(video), audioUrl:video.acodec === 'none' ? register(audio) : null, height:video.height };
 }
-export async function getSponsors(id) {
+export async function getSponsors(id, signal) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
   const q = new URLSearchParams({ videoID:id, categories:JSON.stringify(categories), actionTypes:JSON.stringify(['skip']) });
-  const response = await fetch(`${sponsorBase}/api/skipSegments?${q}`, { signal:AbortSignal.timeout(15000) });
+  const deadline = AbortSignal.timeout(15_000);
+  const response = await fetch(`${sponsorBase}/api/skipSegments?${q}`, {
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  });
   if (response.status === 404) return [];
   if (!response.ok) throw new Error('SponsorBlock is unavailable.');
   const data = await response.json();
