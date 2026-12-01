@@ -34,7 +34,6 @@ ORIGINS = {'http://127.0.0.1:5173'}
 CONTROL_LOCK = threading.Lock()
 CAPTURE_LOCK = threading.Lock()
 capture_process = None
-capture_baseline = 0
 capture_run_id = None
 capture_quality = None
 YOUTUBE_PAGES = {'home', 'subscriptions', 'history', 'watch-later', 'liked', 'search'}
@@ -128,12 +127,14 @@ class MediaReader:
 media_reader = MediaReader()
 
 
-def playlist_version():
-    remote = PREFIX + CONTAINER + ' stat -c %Y /dev/shm/openplay-live/index.m3u8'
-    result = subprocess.run(SSH + [remote], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
-    if result.returncode:
-        return 0
-    return int(result.stdout.strip())
+def playlist_ready(run_id):
+    if not re.fullmatch(r'[0-9a-f]{32}', run_id or ''):
+        return False
+    remote = PREFIX + CONTAINER + ' test -s /dev/shm/openplay-live/' + run_id + '/index.m3u8'
+    result = subprocess.run(SSH + [remote], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode not in (0, 1):
+        raise OSError('Cannot check capture playlist')
+    return result.returncode == 0
 
 
 def update_capture_source(run_id, video_id):
@@ -142,11 +143,11 @@ def update_capture_source(run_id, video_id):
         raise ValueError('Invalid capture identity')
     code = '''import os, sys
 token, video = sys.argv[1:]
-root = '/dev/shm/openplay-live/'
-with open(root + 'run-' + token + '.pid') as f: pid = int(f.read())
+root = '/dev/shm/openplay-live/' + token + '/'
+with open(root + 'encoder.pid') as f: pid = int(f.read())
 with open('/proc/%d/cmdline' % pid, 'rb') as f: cmd = f.read().split(b'\\0')
 if ('comment=openplay-' + token).encode() not in cmd: raise RuntimeError('Capture identity does not match')
-path = root + 'source-' + token
+path = root + 'source'
 with open(path + '.tmp', 'w') as f: f.write(video)
 os.replace(path + '.tmp', path)
 '''
@@ -176,7 +177,7 @@ def require_video_fullscreen(video_id):
 
 
 def start_capture(quality=None, video_id=None):
-    global capture_process, capture_baseline, capture_run_id, capture_quality
+    global capture_process, capture_run_id, capture_quality
     quality = os.environ.get('OPENPLAY_CAPTURE_QUALITY', '720p30') if quality is None else quality
     if quality not in ('360p15', '480p30', '720p15', '720p30'):
         raise ValueError('Unsupported capture quality')
@@ -195,7 +196,6 @@ def start_capture(quality=None, video_id=None):
             raise OSError('Another capture is running')
         if result.returncode != 1:
             raise OSError('Cannot check capture status')
-        capture_baseline = playlist_version()
         capture_run_id = secrets.token_hex(16)
         script = pathlib.Path(__file__).with_name('start_vm_capture.py')
         capture_quality = quality
@@ -216,7 +216,7 @@ def stop_capture():
             raise OSError('Capture identity unavailable')
         code = '''import os, signal, sys, time
 token = sys.argv[1]
-path = '/dev/shm/openplay-live/run-' + token + '.pid'
+path = '/dev/shm/openplay-live/' + token + '/encoder.pid'
 for attempt in range(30):
     try:
         with open(path) as f: pid = int(f.read())
@@ -248,7 +248,7 @@ def capture_status():
             return 'idle'
         if capture_process.poll() is not None:
             return 'stopped'
-        return 'ready' if playlist_version() > capture_baseline else 'starting'
+        return 'ready' if playlist_ready(capture_run_id) else 'starting'
 
 
 def pause_source():
@@ -513,8 +513,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(404); return
         with CAPTURE_LOCK:
             token = capture_run_id if capture_process is not None and capture_process.poll() is None else None
+        if token is None:
+            self.send_error(404); return
         try:
-            data = media_reader.read(name, token if name == 'index.m3u8' else None)
+            data = media_reader.read(name, token)
         except TimeoutError:
             self.send_error(504); return
         except OSError:

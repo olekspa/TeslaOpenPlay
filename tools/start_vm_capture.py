@@ -49,6 +49,7 @@ video_filters = 'format=nv12,hwupload'
 if height < 720:
     video_filters += f',scale_vaapi=w={width}:h={height}'
 gop = str(fps * 2)
+directory = '/dev/shm/openplay-live/' + run_id
 # The marker in argv lets the adapter verify PID ownership before a signal.
 argv = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
         '-init_hw_device', 'vaapi=va:/dev/dri/renderD128', '-filter_hw_device', 'va',
@@ -63,24 +64,18 @@ argv = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
         '-hls_delete_threshold', '12',
         '-hls_flags', 'delete_segments+independent_segments+temp_file',
         '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4',
-        '-hls_segment_filename', '/dev/shm/openplay-live/seg%05d.m4s',
-        '/dev/shm/openplay-live/index.m3u8']
+        '-hls_segment_filename', directory + '/seg%05d.m4s',
+        directory + '/index.m3u8']
 pause_script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
-wrapper = f'''import ctypes, os, re, signal, subprocess, sys, time
-directory = '/dev/shm/openplay-live'
-os.makedirs(directory, exist_ok=True)
-pidfile = directory + '/run-{run_id}.pid'
-lease = directory + '/lease-{run_id}'
-source_file = directory + '/source-{run_id}'
+wrapper = f'''import ctypes, os, re, shutil, signal, subprocess, sys, time
+directory = {directory!r}
+os.makedirs(os.path.dirname(directory), exist_ok=True)
+os.mkdir(directory, 0o700)
+pidfile = directory + '/encoder.pid'
+lease = directory + '/lease'
+source_file = directory + '/source'
 ttl = {args.lease_seconds}
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
-if ttl:
-    open(lease, 'a').close()
-    os.utime(lease, None)
-video_id = {args.video_id!r}
-if video_id is not None:
-    with open(source_file, 'w') as f:
-        f.write(video_id)
 expected_parent = os.getpid()
 def stop_if_parent_dies():
     # The container supervisor is single-threaded. Fail closed if Linux cannot
@@ -91,11 +86,18 @@ def stop_if_parent_dies():
     if os.getppid() != expected_parent:
         os._exit(126)
 
-proc = subprocess.Popen({argv!r}, preexec_fn=stop_if_parent_dies)
-with open(pidfile, 'w') as f:
-    f.write(str(proc.pid))
+proc = None
 lease_expired = False
 try:
+    if ttl:
+        open(lease, 'a').close()
+    video_id = {args.video_id!r}
+    if video_id is not None:
+        with open(source_file, 'w') as f:
+            f.write(video_id)
+    proc = subprocess.Popen({argv!r}, preexec_fn=stop_if_parent_dies)
+    with open(pidfile, 'w') as f:
+        f.write(str(proc.pid))
     while proc.poll() is None:
         if ttl:
             try:
@@ -113,9 +115,16 @@ try:
                 break
         time.sleep(1)
 finally:
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
     try:
         with open(source_file) as f:
-            video_id = f.read(12)
+            video_id = f.read(12) if proc is not None else ''
         if re.fullmatch(r'[A-Za-z0-9_-]{{11}}', video_id):
             # On abandoned-viewer cleanup, Firefox may register its media
             # session slightly late. Retry only the same selected video.
@@ -128,9 +137,7 @@ finally:
                     time.sleep(1)
     except (OSError, subprocess.SubprocessError):
         pass
-    for path in (pidfile, lease, source_file):
-        try: os.unlink(path)
-        except FileNotFoundError: pass
+    shutil.rmtree(directory)
 sys.exit(proc.returncode or 0)
 '''
 command = (remote + 'docker exec -i --user 1000:1000 -e DISPLAY=:0 '

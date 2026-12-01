@@ -120,11 +120,11 @@ class CaptureControlTests(unittest.TestCase):
     def test_capture_is_reused_and_waits_for_new_playlist(self):
         process = Mock()
         process.poll.return_value = None
-        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_quality', '360p15'), patch.object(module, 'capture_baseline', 10), patch.object(module, 'playlist_version', return_value=10), patch.object(module.subprocess, 'Popen') as spawn:
+        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_quality', '360p15'), patch.object(module, 'playlist_ready', return_value=False), patch.object(module.subprocess, 'Popen') as spawn:
             module.start_capture('360p15')
             spawn.assert_not_called()
             self.assertEqual(module.capture_status(), 'starting')
-        with patch.object(module, 'capture_process', process), patch.object(module, 'capture_baseline', 10), patch.object(module, 'playlist_version', return_value=11):
+        with patch.object(module, 'capture_process', process), patch.object(module, 'playlist_ready', return_value=True):
             self.assertEqual(module.capture_status(), 'ready')
 
     def test_refuses_to_overlap_existing_ffmpeg(self):
@@ -148,10 +148,10 @@ class CaptureControlTests(unittest.TestCase):
         with self.assertRaises(ValueError): module.start_capture('360p15', '../invalid')
 
     def test_quality_is_an_explicit_allowlisted_profile(self):
-        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module, 'playlist_version', return_value=0), patch.object(module.subprocess, 'Popen') as spawn, patch.dict(module.os.environ, {'OPENPLAY_CAPTURE_QUALITY': '720p15'}):
+        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module.subprocess, 'Popen') as spawn, patch.dict(module.os.environ, {'OPENPLAY_CAPTURE_QUALITY': '720p15'}):
             module.start_capture()
             self.assertEqual(spawn.call_args.args[0][-2:], ['--quality', '720p15'])
-        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module, 'playlist_version', return_value=0), patch.object(module.subprocess, 'Popen') as spawn, patch.dict(module.os.environ, {'OPENPLAY_CAPTURE_QUALITY': 'invalid'}):
+        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module.subprocess, 'Popen') as spawn, patch.dict(module.os.environ, {'OPENPLAY_CAPTURE_QUALITY': 'invalid'}):
             with self.assertRaises(ValueError): module.start_capture()
             spawn.assert_not_called()
 
@@ -198,12 +198,13 @@ class CaptureControlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wrapper = wrapper.replace('/dev/shm/openplay-live', tmp.replace('\\', '/'))
             proc = Mock(pid=123, returncode=0)
-            proc.poll.return_value = None
+            proc.poll.side_effect = [None, 0]
             attempts = [Mock(returncode=0, stdout=b'unavailable\n'), Mock(returncode=0, stdout=b'ok\n')]
             with patch('subprocess.Popen', return_value=proc), patch('subprocess.run', side_effect=attempts) as pause, patch('os.path.getmtime', return_value=0), patch('time.time', return_value=100), patch('time.sleep'), patch('signal.SIGHUP', 1, create=True), patch('signal.signal'):
                 with self.assertRaises(SystemExit) as exited:
                     exec(compile(wrapper, '<capture-supervisor>', 'exec'), {})
             self.assertEqual(exited.exception.code, 0)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
             self.assertEqual(pause.call_count, 2)
             self.assertTrue(all(call.args[0][-2:] == ['pause-matching', 'abcdefghijk'] for call in pause.call_args_list))
 
@@ -245,6 +246,41 @@ class CaptureControlTests(unittest.TestCase):
                 headers={'Origin':'http://127.0.0.1:5173', 'Content-Type':'application/json'})
             with urllib.request.urlopen(req, timeout=3) as response:
                 self.assertEqual(json.load(response), {'ok': True, 'sourcePaused': False})
+
+    def test_inactive_media_requests_do_not_open_a_worker(self):
+        server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}/capture/'
+        with patch.object(module, 'capture_process', None), patch.object(module.media_reader, 'read') as read:
+            for name in ('index.m3u8', 'init.mp4', 'seg00000.m4s'):
+                with self.assertRaises(urllib.error.HTTPError) as rejected:
+                    urllib.request.urlopen(url + name, timeout=3)
+                self.assertEqual(rejected.exception.code, 404)
+            read.assert_not_called()
+
+    def test_stdio_worker_reads_only_the_selected_run(self):
+        worker = Path(__file__).resolve().parents[1] / 'tools' / 'vm_capture_reader.py'
+        first, second = 'a' * 32, 'b' * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            for token in (first, second):
+                directory = Path(tmp) / token
+                directory.mkdir()
+                (directory / 'init.mp4').write_bytes(token[:1].encode())
+                (directory / 'index.m3u8').write_bytes(b'#EXTM3U\n')
+                (directory / 'lease').touch()
+            payload = ''.join(json.dumps(item) + '\n' for item in [
+                {'name': 'init.mp4', 'token': first},
+                {'name': 'init.mp4', 'token': second},
+                {'name': 'init.mp4'},
+                {'name': 'index.m3u8', 'token': second},
+            ])
+            source = worker.read_text().replace(repr('/dev/shm/openplay-live/'), repr(tmp + '/'))
+            result = subprocess.run([sys.executable, '-c', source], input=payload,
+                                    capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual([json.loads(line) for line in result.stdout.splitlines()],
+                [{'data': 'YQ=='}, {'data': 'Yg=='}, {'error': 'unavailable'}, {'data': 'I0VYVE0zVQo='}])
 
     def test_stdio_reader_rejects_paths_and_invalid_lease_ids(self):
         requests = [{'name': '../secret'}, {'name': '/etc/passwd'},
