@@ -49,6 +49,7 @@ const server = http.createServer((req, res) => {
   if (req.method !== 'POST' && isWrite) return deny(res,404);
   const headers = { host:`127.0.0.1:${appPort}` };
   for (const key of ['accept','range','if-range','content-type']) if (req.headers[key]) headers[key]=req.headers[key];
+  if (url.pathname.startsWith('/assets/') && req.headers['accept-encoding']) headers['accept-encoding'] = req.headers['accept-encoding'];
   if (isJellyfin) {
     const session = req.headers.cookie?.match(/(?:^|;\s*)(media_session=[A-Za-z0-9_-]{43})(?=;|$)/)?.[1];
     if (session) headers.cookie = session;
@@ -57,7 +58,7 @@ const server = http.createServer((req, res) => {
   const jellyfinPlayback = jellyfinMedia.test(url.pathname) || url.pathname.startsWith('/api/jellyfin/playback/');
   const upstream = http.request({host:'127.0.0.1',port:appPort,path:url.pathname+url.search,method:req.method,headers,timeout:jellyfinPlayback ? 80000 : 55000}, response => {
     const resultHeaders = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
-    for (const key of ['content-type','content-length','content-range','accept-ranges','etag','last-modified','content-security-policy','cache-control','retry-after']) if(response.headers[key]) resultHeaders[key]=response.headers[key];
+    for (const key of ['content-type','content-length','content-range','accept-ranges','etag','last-modified','content-security-policy','cache-control','retry-after','content-encoding','vary']) if(response.headers[key]) resultHeaders[key]=response.headers[key];
     if (jellyfinSession.test(url.pathname) && response.headers['set-cookie']) resultHeaders['set-cookie'] = response.headers['set-cookie'];
     res.writeHead(response.statusCode || 502, resultHeaders); response.pipe(res);
   });

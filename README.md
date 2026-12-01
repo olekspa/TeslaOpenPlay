@@ -38,6 +38,8 @@ The built app listens at `http://127.0.0.1:8787` by default. The configuration t
 
 The development server and capture adapter are designed for loopback. For remote use, put the app behind an authenticated HTTPS proxy, set `COOKIE_SECURE=true`, and keep the app and adapter behind the proxy. HTTPS and browser-supported WebCodecs are required outside loopback. The gateway examples include private tailnet and experimental public-edge configurations. The tailnet identity gateway requires a trusted Tailscale Serve proxy.
 
+Production builds include precompressed Brotli and gzip variants of the JavaScript and CSS bundles. Keep the variant files with `dist/` when deploying. The app and included gateways negotiate them through `Accept-Encoding`, with an uncompressed option for older clients.
+
 Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
 
 Open **Playback diagnostics** in the player to see first-frame time, canvas size, drawn frames, late frames, frame read and decode waits, and audio queued ahead. Measurements describe the current stream opening and reset after a seek or replay. The panel keeps its measurements in the browser until the page closes.

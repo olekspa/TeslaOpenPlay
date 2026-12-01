@@ -597,6 +597,32 @@ async function proxyCapture(req, res) {
   if (!upstream.body) return res.end();
   await pipeline(Readable.fromWeb(upstream.body), res);
 }
+const hashedAssetPath = /^\/assets\/[\w-]+-[\w-]{8}\.(?:js|css)$/;
+
+function assetEncodings(header) {
+  const weights = new Map();
+  for (const item of (header || '').split(',')) {
+    const match = /^([\w-]+|\*)(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i.exec(item.trim());
+    if (match) weights.set(match[1].toLowerCase(), match[2] === undefined ? 1 : Number(match[2]));
+  }
+  const wildcard = weights.get('*');
+  // Without an explicit weight, identity is the fallback to accepted compressed variants.
+  const identity = weights.get('identity') ?? (wildcard === 0 ? 0 : Number.EPSILON);
+  return [
+    { coding: 'br', suffix: '.br', weight: weights.get('br') ?? wildcard ?? 0 },
+    { coding: 'gzip', suffix: '.gz', weight: weights.get('gzip') ?? wildcard ?? 0 },
+    { suffix: '', weight: identity },
+  ].filter(item => item.weight > 0).sort((a, b) => b.weight - a.weight);
+}
+
+async function staticFile(file) {
+  const details = await stat(file).catch(error => {
+    if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+    return null;
+  });
+  return details?.isFile() ? details : null;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.url.startsWith('/capture/')) return await proxyCapture(req, res);
@@ -609,18 +635,30 @@ const server = http.createServer(async (req, res) => {
     catch { return send(res, 400, { error: 'Invalid path' }); }
     const file = path.join(dist, requestPath === '/' ? 'index.html' : requestPath);
     if (file !== dist && !file.startsWith(dist + path.sep)) return send(res, 403, { error: 'Forbidden' });
-    const details = await stat(file).catch(error => {
-      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
-      return null;
-    });
-    if (!details?.isFile()) return send(res, 404, { error: 'Not found' });
+    if (/\.(?:br|gz)$/.test(requestPath)) return send(res, 404, { error: 'Not found' });
+    const details = await staticFile(file);
+    if (!details) return send(res, 404, { error: 'Not found' });
     const extension = path.extname(file);
     const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
-    const hashedAsset = /^\/assets\/[\w-]+-[\w-]{8}\.(?:js|css)$/.test(requestPath);
-    const body = req.method === 'HEAD' ? undefined : await readFile(file);
+    const hashedAsset = hashedAssetPath.test(requestPath);
+    let representation = { suffix: '', details };
+    if (hashedAsset) {
+      representation = null;
+      for (const encoding of assetEncodings(req.headers['accept-encoding'])) {
+        const variant = encoding.suffix ? await staticFile(file + encoding.suffix) : details;
+        if (variant) {
+          representation = { ...encoding, details: variant };
+          break;
+        }
+      }
+      if (!representation) return send(res, 406, { error: 'No acceptable asset encoding' }, { vary: 'Accept-Encoding' });
+    }
+    const body = req.method === 'HEAD' ? undefined : await readFile(file + representation.suffix);
     res.writeHead(200, {
       'content-type': types[extension] || 'application/octet-stream',
-      'content-length': body?.length ?? details.size,
+      'content-length': body?.length ?? representation.details.size,
+      ...(hashedAsset ? { vary: 'Accept-Encoding' } : {}),
+      ...(representation.coding ? { 'content-encoding': representation.coding } : {}),
       'cache-control': hashedAsset ? 'private, max-age=31536000, immutable' : 'no-cache',
       'content-security-policy': documentPolicy,
       'x-content-type-options': 'nosniff',
