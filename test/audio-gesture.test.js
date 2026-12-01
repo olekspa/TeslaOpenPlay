@@ -7,14 +7,14 @@ test('playback diagnostics expose timing and scheduled audio, without retaining 
   assert.equal(player.getDiagnostics(), null);
   player.metrics = {
     firstFrameMs: 425, frameWaitMaxMs: 18, framesDrawn: 8, lateFrames: 2,
-    width: 640, height: 360, audioEnd: 12, audioOutput: 'Web Audio',
+    width: 640, height: 360, audioEnd: 12, audioOutput: 'Web Audio', hardwareAcceleration: 'prefer-hardware',
   };
   player.url = '/media/private';
   player.audio = { currentTime: 11.5 };
   const stats = player.getDiagnostics();
   assert.deepEqual(stats, {
     firstFrameMs: 425, frameWaitMaxMs: 18, framesDrawn: 8, lateFrames: 2,
-    width: 640, height: 360, audioAheadMs: 500, audioOutput: 'Web Audio',
+    width: 640, height: 360, audioAheadMs: 500, audioOutput: 'Web Audio', hardwareAcceleration: 'prefer-hardware',
   });
   stats.framesDrawn = 0;
   player.audio = null;

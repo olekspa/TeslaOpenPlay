@@ -3,6 +3,7 @@ import { audioTimelineOrigin } from './timeline.js';
 import { PlaybackProgress } from './playback-progress.js';
 
 const rangeCacheBytes = 16 * 1024 * 1024;
+const videoDecoderErrors = new Set(['NotSupportedError', 'OperationError', 'EncodingError']);
 
 // Video always renders to canvas. The audio output supplies the playback clock.
 export class CanvasPlayer {
@@ -51,9 +52,11 @@ export class CanvasPlayer {
   }
   async play(url, options = {}) {
     const generation = ++this.generation;
+    const hardwareAcceleration = options.useBrowserDecoderDefault ? 'no-preference' : 'prefer-hardware';
     const metrics = this.metrics = {
       openedAt: performance.now(), firstFrameMs: null, frameWaitMaxMs: null,
       framesDrawn: 0, lateFrames: 0, width: 0, height: 0, audioEnd: null, audioOutput: null,
+      hardwareAcceleration,
     };
     this.ended = false;
     this.paused = false;
@@ -69,7 +72,8 @@ export class CanvasPlayer {
     this.cleanup();
     this.onState('loading');
     if (generation !== this.generation) return;
-    const loadingTimer = setTimeout(() => this.fail(new Error('Playback took too long to load. Try the video again.'), generation), options.startupMs ?? 45000);
+    const startupMs = options.startupMs ?? 45000;
+    const loadingTimer = setTimeout(() => this.fail(new Error('Playback took too long to load. Try the video again.'), generation), startupMs);
     const stopLoading = this.stopLoadingWatch = () => {
       clearTimeout(loadingTimer);
       if (this.stopLoadingWatch === stopLoading) this.stopLoadingWatch = null;
@@ -124,10 +128,26 @@ export class CanvasPlayer {
       metrics.audioOutput = options.browserAudio ? 'Browser audio' : track ? 'Web Audio' : null;
       options.onPlaybackStage?.('buffering');
       const start = this.position;
-      const sink = new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration: 'prefer-hardware' } });
+      const sink = new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration } });
       const frames = sink.canvases(videoOrigin + start);
       const audioBuffers = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
-      const [first, firstAudio] = await Promise.all([frames.next(), audioBuffers?.next()]);
+      let videoStartupError;
+      const firstFrame = frames.next().catch(error => { videoStartupError = error; throw error; });
+      let first, firstAudio;
+      try {
+        [first, firstAudio] = await Promise.all([firstFrame, audioBuffers?.next()]);
+      } catch (error) {
+        if (generation !== this.generation || hardwareAcceleration !== 'prefer-hardware' ||
+            error !== videoStartupError || !videoDecoderErrors.has(error?.name)) throw error;
+        const remaining = startupMs - (performance.now() - metrics.openedAt);
+        if (remaining <= 0) throw error;
+        this.retainAudio();
+        if (this.browserAudio) {
+          this.preparedBrowserAudio = this.browserAudio;
+          this.browserAudio = null;
+        }
+        return this.play(url, { ...options, startAt: start, startupMs: remaining, useBrowserDecoderDefault: true });
+      }
       if (generation !== this.generation) return;
       if (first.done) throw new Error('No video frames could be decoded.');
       if (track && firstAudio.done && start === 0) throw new Error('No audio could be decoded at this position.');
@@ -253,7 +273,7 @@ export class CanvasPlayer {
   }
   getDiagnostics() {
     if (!this.metrics) return null;
-    const { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioEnd, audioOutput } = this.metrics;
+    const { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioEnd, audioOutput, hardwareAcceleration } = this.metrics;
     let audioAheadMs = null;
     if (this.audio && audioEnd !== null) {
       audioAheadMs = Math.max(0, (audioEnd - this.audio.currentTime) * 1000);
@@ -267,7 +287,7 @@ export class CanvasPlayer {
         }
       }
     }
-    return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioAheadMs, audioOutput };
+    return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioAheadMs, audioOutput, hardwareAcceleration };
   }
   async waitForClock(clock, target, generation) {
     while (generation === this.generation) {

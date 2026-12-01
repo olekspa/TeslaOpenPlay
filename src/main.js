@@ -41,12 +41,13 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
   <dl>
     <div><dt>First frame after opening</dt><dd data-metric="firstFrame">—</dd></div>
     <div><dt>Canvas resolution</dt><dd data-metric="resolution">—</dd></div>
+    <div><dt>Decoder preference</dt><dd data-metric="decoder">—</dd></div>
     <div><dt>Frames drawn</dt><dd data-metric="framesDrawn">—</dd></div>
     <div><dt>Late frames skipped</dt><dd data-metric="lateFrames">—</dd></div>
     <div><dt>Longest subsequent frame wait</dt><dd data-metric="frameWait">—</dd></div>
     <div><dt>Audio ahead</dt><dd data-metric="audioAhead">—</dd></div>
   </dl>
-  <p>Measurements reset when a stream opens, including after a seek. Frame wait includes media reads and decoding.</p>
+  <p>Measurements reset when a stream opens. Frame wait includes media reads and decoding. The browser chooses the actual decoder.</p>
 </details><div id="playback-status"><div id="message" role="status"></div><span id="playback-elapsed" aria-hidden="true" hidden></span></div></div></section></div><footer><span class="footer-parked">Enjoy while parked</span><span id="capabilities"></span></footer></main>`;
 let captureAvailable = false;
 let signedInYoutube = false;
@@ -155,6 +156,8 @@ function renderDiagnostics() {
   const values = {
     firstFrame: ms(stats?.firstFrameMs),
     resolution: stats?.width ? `${stats.width} × ${stats.height}` : '—',
+    decoder: stats?.hardwareAcceleration === 'prefer-hardware' ? 'Hardware requested' :
+      stats?.hardwareAcceleration === 'no-preference' ? 'Browser default' : '—',
     framesDrawn: stats?.framesDrawn ?? '—',
     lateFrames: stats?.lateFrames ?? '—',
     frameWait: ms(stats?.frameWaitMaxMs),
