@@ -10,6 +10,7 @@ export class CanvasPlayer {
     this.onTime = callbacks.onTime || (() => {}); this.onState = callbacks.onState || (() => {});
     this.onError = callbacks.onError || (() => {}); this.onSkip = callbacks.onSkip || (() => {}); this.generation = 0;
     this.onSkipFailure = callbacks.onSkipFailure || (() => {});
+    this.onFirstFrame = callbacks.onFirstFrame || (() => {});
     this.inputs = []; this.nodes = new Set(); this.position = 0; this.duration = 0; this.preparedAudio = null;
   }
   prepareAudio() {
@@ -49,6 +50,10 @@ export class CanvasPlayer {
   }
   async play(url, options = {}) {
     const generation = ++this.generation;
+    const metrics = this.metrics = {
+      openedAt: performance.now(), firstFrameMs: null, frameWaitMaxMs: null,
+      framesDrawn: 0, lateFrames: 0, width: 0, height: 0, audioEnd: null, audioOutput: null,
+    };
     this.ended = false;
     this.playing = false;
     this.url = url; this.options = options; this.position = options.startAt || 0;
@@ -109,6 +114,7 @@ export class CanvasPlayer {
         this.position = Math.max(0, known - videoOrigin - 2 * refresh);
       } else this.duration = options.duration || await input.getDurationFromMetadata() || await input.computeDuration();
       if (generation !== this.generation) return;
+      metrics.audioOutput = options.browserAudio ? 'Browser audio' : track ? 'Web Audio' : null;
       options.onPlaybackStage?.('buffering');
       const start = this.position;
       const sink = new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration: 'prefer-hardware' } });
@@ -152,7 +158,20 @@ export class CanvasPlayer {
         tailClock ??= performance.now();
         return audio.currentTime + (performance.now() - tailClock) / 1000;
       };
-      async function* withFirst() { yield first.value; yield* frames; }
+      async function* withFirst() {
+        try {
+          yield first.value;
+          while (true) {
+            const before = performance.now();
+            const next = await frames.next();
+            if (next.done) return;
+            metrics.frameWaitMaxMs = Math.max(metrics.frameWaitMaxMs ?? 0, performance.now() - before);
+            yield next.value;
+          }
+        } finally {
+          await frames.return();
+        }
+      }
       let frameEnd = start;
       for await (const frame of withFirst()) {
         if (generation !== this.generation) break;
@@ -173,6 +192,15 @@ export class CanvasPlayer {
         if (clock() - (base + time - start) < 0.25) {
           if (this.canvas.width !== frame.canvas.width || this.canvas.height !== frame.canvas.height) { this.canvas.width = frame.canvas.width; this.canvas.height = frame.canvas.height; }
           this.ctx.drawImage(frame.canvas, 0, 0);
+          metrics.framesDrawn++;
+          metrics.width = frame.canvas.width;
+          metrics.height = frame.canvas.height;
+          if (metrics.firstFrameMs === null) {
+            metrics.firstFrameMs = performance.now() - metrics.openedAt;
+            this.onFirstFrame();
+          }
+        } else {
+          metrics.lateFrames++;
         }
         this.position = time; this.onTime(time, this.duration);
         frameEnd = time + (frame.duration || 0);
@@ -211,8 +239,27 @@ export class CanvasPlayer {
       const begin = Math.max(when, this.audio.currentTime);
       node.start(begin, offset);
       audioEnd = Math.max(audioEnd, begin + item.buffer.duration - offset);
+      this.metrics.audioEnd = audioEnd;
     }
     return audioEnd;
+  }
+  getDiagnostics() {
+    if (!this.metrics) return null;
+    const { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioEnd, audioOutput } = this.metrics;
+    let audioAheadMs = null;
+    if (this.audio && audioEnd !== null) {
+      audioAheadMs = Math.max(0, (audioEnd - this.audio.currentTime) * 1000);
+    } else if (this.browserAudio && audioOutput === 'Browser audio') {
+      const { buffered, currentTime } = this.browserAudio.audio;
+      audioAheadMs = 0;
+      for (let index = 0; index < buffered.length; index++) {
+        if (buffered.start(index) <= currentTime && currentTime <= buffered.end(index)) {
+          audioAheadMs = (buffered.end(index) - currentTime) * 1000;
+          break;
+        }
+      }
+    }
+    return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioAheadMs, audioOutput };
   }
   async waitForClock(clock, target, generation) {
     while (generation === this.generation) {

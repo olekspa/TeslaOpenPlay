@@ -27,7 +27,18 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
   </section>
 </section>
 <section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p>Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" placeholder="Search movies and episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
-<section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="time">0:00 / 0:00</span><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><div class="player-foot"><span><i></i> CANVAS PLAYER</span></div><div id="playback-status"><div id="message" role="status"></div><span id="playback-elapsed" aria-hidden="true" hidden></span></div></div></section></div><footer><span class="footer-parked">Enjoy while parked</span><span id="capabilities"></span></footer></main>`;
+<section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><span id="time">0:00 / 0:00</span><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
+  <summary>Playback diagnostics</summary>
+  <dl>
+    <div><dt>First frame after opening</dt><dd data-metric="firstFrame">—</dd></div>
+    <div><dt>Canvas resolution</dt><dd data-metric="resolution">—</dd></div>
+    <div><dt>Frames drawn</dt><dd data-metric="framesDrawn">—</dd></div>
+    <div><dt>Late frames skipped</dt><dd data-metric="lateFrames">—</dd></div>
+    <div><dt>Longest subsequent frame wait</dt><dd data-metric="frameWait">—</dd></div>
+    <div><dt>Audio ahead</dt><dd data-metric="audioAhead">—</dd></div>
+  </dl>
+  <p>Measurements reset when a stream opens, including after a seek. Frame wait includes media reads and decoding.</p>
+</details><div id="playback-status"><div id="message" role="status"></div><span id="playback-elapsed" aria-hidden="true" hidden></span></div></div></section></div><footer><span class="footer-parked">Enjoy while parked</span><span id="capabilities"></span></footer></main>`;
 let captureAvailable = false;
 let signedInYoutube = false;
 let libraryRequest;
@@ -46,6 +57,10 @@ let theaterReturnFocus;
 const seekControl = $('#seek');
 const timeLabel = $('#time');
 const screenEmpty = $('#screen-empty');
+const diagnosticsPanel = $('#playback-diagnostics');
+const diagnosticFields = Object.fromEntries([...diagnosticsPanel.querySelectorAll('[data-metric]')]
+  .map(field => [field.dataset.metric, field]));
+let diagnosticsTimer;
 let scrubbing = false;
 const message = text => {
   $('#message').textContent = text || '';
@@ -72,13 +87,16 @@ const player = new CanvasPlayer($('canvas'), {
     toggle.textContent = state === 'playing' ? '❚❚' : '▶';
     toggle.setAttribute('aria-label', state === 'playing' ? 'Pause' : state === 'ended' ? 'Replay' : 'Play');
     theaterPanel.dataset.state = state;
+    if (diagnosticsPanel.open) renderDiagnostics();
     screenEmpty.hidden = ['playing', 'paused', 'ended'].includes(state);
     screenEmpty.querySelector('strong').textContent = state === 'loading' ? 'Opening video…' :
       state === 'error' ? 'Playback stopped' : 'Select a video to play';
     if (state === 'ended') void releaseJellyfin().catch(() => {});
   },
-  onTime(time, duration) {
+  onFirstFrame() {
     youtube.markFrame();
+  },
+  onTime(time, duration) {
     const label = duration ? `${fmt(time)} / ${fmt(duration)}` : `LIVE · ${fmt(time)}`;
     if (timeLabel.textContent !== label) timeLabel.textContent = label;
     const progress = duration ? String(Math.min(1000, Math.round(time / duration * 1000))) : '0';
@@ -93,6 +111,31 @@ const player = new CanvasPlayer($('canvas'), {
     $('#skip-sponsors').checked = false;
     message('Sponsor skip did not load. Resuming with sponsor skipping off.');
   },
+});
+
+function renderDiagnostics() {
+  const stats = player.getDiagnostics();
+  const ms = value => value == null ? '—' : `${Math.round(value)} ms`;
+  const values = {
+    firstFrame: ms(stats?.firstFrameMs),
+    resolution: stats?.width ? `${stats.width} × ${stats.height}` : '—',
+    framesDrawn: stats?.framesDrawn ?? '—',
+    lateFrames: stats?.lateFrames ?? '—',
+    frameWait: ms(stats?.frameWaitMaxMs),
+    audioAhead: stats?.audioAheadMs == null ? '—' : `${ms(stats.audioAheadMs)} · ${stats.audioOutput}`,
+  };
+  for (const [name, value] of Object.entries(values)) {
+    if (diagnosticFields[name].textContent !== String(value)) diagnosticFields[name].textContent = value;
+  }
+}
+
+diagnosticsPanel.addEventListener('toggle', () => {
+  clearInterval(diagnosticsTimer);
+  if (diagnosticsPanel.open) {
+    renderDiagnostics();
+    diagnosticsTimer = setInterval(renderDiagnostics, 1000);
+  }
+  showTheaterToolbar();
 });
 
 function fmt(time) {
@@ -717,7 +760,7 @@ seekControl.onchange = event => {
 function showTheaterToolbar() {
   clearTimeout(toolbarTimer);
   theaterPanel.classList.remove('toolbar-hidden');
-  if (theaterPanel.classList.contains('theater') && playbackState === 'playing') {
+  if (theaterPanel.classList.contains('theater') && playbackState === 'playing' && !diagnosticsPanel.open) {
     toolbarTimer = setTimeout(() => theaterPanel.classList.add('toolbar-hidden'), 4500);
   }
 }

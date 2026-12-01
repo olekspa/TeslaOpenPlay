@@ -2,6 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CanvasPlayer } from '../src/player/canvas-player.js';
 
+test('playback diagnostics expose timing and scheduled audio, without retaining mutable output', () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  assert.equal(player.getDiagnostics(), null);
+  player.metrics = {
+    firstFrameMs: 425, frameWaitMaxMs: 18, framesDrawn: 8, lateFrames: 2,
+    width: 640, height: 360, audioEnd: 12, audioOutput: 'Web Audio',
+  };
+  player.url = '/media/private';
+  player.audio = { currentTime: 11.5 };
+  const stats = player.getDiagnostics();
+  assert.deepEqual(stats, {
+    firstFrameMs: 425, frameWaitMaxMs: 18, framesDrawn: 8, lateFrames: 2,
+    width: 640, height: 360, audioAheadMs: 500, audioOutput: 'Web Audio',
+  });
+  stats.framesDrawn = 0;
+  player.audio = null;
+  assert.equal(player.getDiagnostics().framesDrawn, 8);
+  assert.equal(player.getDiagnostics().audioAheadMs, null);
+});
+
 test('audio is prepared synchronously on selection and released on stop', async t => {
   const previous = globalThis.AudioContext;
   const instances = [];

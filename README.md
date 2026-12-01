@@ -39,4 +39,6 @@ The development server and capture adapter are designed for loopback. For remote
 
 Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
 
+Open **Playback diagnostics** in the player to see first-frame time, canvas size, drawn frames, late frames, frame read and decode waits, and audio queued ahead. Measurements describe the current stream opening and reset after a seek or replay. The panel keeps its measurements in the browser until the page closes.
+
 Project code is available under the [MIT License](LICENSE). Third-party packages retain their own licenses. TeslaOpenPlay is an independent project.
