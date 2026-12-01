@@ -49,6 +49,9 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <div><dt>Audio ahead</dt><dd data-metric="audioAhead">—</dd></div>
   </dl>
   <p>Measurements reset when a stream opens. Frame wait includes media reads and decoding. The browser chooses the actual decoder.</p>
+  <button id="copy-playback-report" type="button" disabled>Copy playback report</button>
+  <p id="playback-report-status" role="status"></p>
+  <textarea id="playback-report" aria-label="Playback report" readonly hidden rows="7"></textarea>
 </details><div id="playback-status"><div id="message" role="status"></div><span id="playback-elapsed" aria-hidden="true" hidden></span></div></div></section></div><footer><span class="footer-parked">Enjoy while parked</span><span id="capabilities"></span></footer></main>`;
 let captureAvailable = false;
 let signedInYoutube = false;
@@ -108,7 +111,11 @@ const player = new CanvasPlayer($('canvas'), {
     toggle.setAttribute('aria-label', state === 'playing' ? 'Pause' : state === 'ended' ? 'Replay' : 'Play');
     theaterPanel.dataset.state = state;
     seekControl.disabled = !player.url || !player.duration || Boolean(player.options?.live);
-    if (state === 'loading') updateTimeline(player.position, player.duration);
+    if (state === 'loading') {
+      reportText.hidden = true;
+      reportStatus.textContent = '';
+      updateTimeline(player.position, player.duration);
+    }
     if (state === 'stopped') updateTimeline(0, 0);
     if (diagnosticsPanel.open) renderDiagnostics();
     screenEmpty.hidden = ['playing', 'paused', 'ended'].includes(state);
@@ -153,6 +160,7 @@ function showTimelinePosition(time, duration, progress, live = false) {
 
 function renderDiagnostics() {
   const stats = player.getDiagnostics();
+  reportButton.disabled = !stats;
   const ms = value => value == null ? '—' : `${Math.round(value)} ms`;
   const values = {
     firstFrame: ms(stats?.firstFrameMs),
@@ -168,6 +176,30 @@ function renderDiagnostics() {
     if (diagnosticFields[name].textContent !== String(value)) diagnosticFields[name].textContent = value;
   }
 }
+
+const reportButton = $('#copy-playback-report');
+const reportText = $('#playback-report');
+const reportStatus = $('#playback-report-status');
+
+reportButton.addEventListener('click', async () => {
+  if (!player.getDiagnostics()) return;
+  renderDiagnostics();
+  const lines = Array.from(diagnosticsPanel.querySelectorAll('dl > div'), entry =>
+    entry.querySelector('dt').textContent + ': ' + entry.querySelector('dd').textContent);
+  const report = ['TeslaOpenPlay playback report', 'Playback state: ' + playbackState,
+    'Position: ' + fmt(player.position) + ' / ' + fmt(player.duration), ...lines].join('\n');
+  try {
+    await navigator.clipboard.writeText(report);
+    reportText.hidden = true;
+    reportStatus.textContent = 'Playback report copied.';
+  } catch {
+    reportText.value = report;
+    reportText.hidden = false;
+    reportText.focus();
+    reportText.select();
+    reportStatus.textContent = 'Select and copy the report below.';
+  }
+});
 
 diagnosticsPanel.addEventListener('toggle', () => {
   clearInterval(diagnosticsTimer);

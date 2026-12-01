@@ -61,7 +61,7 @@ Production builds include precompressed Brotli and gzip variants of the JavaScri
 
 Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
 
-Open **Playback diagnostics** in the player to see first-frame time, canvas size, the requested decoder preference, drawn frames, late frames, frame read and decode waits, and audio queued ahead. OpenPlay requests hardware decoding and can retry once with the browser's default when the video decoder rejects startup. The browser does not report which decoder it actually uses to OpenPlay. Measurements describe the current stream opening and reset after a seek or replay. The panel keeps its measurements in the browser until the page closes.
+Open **Playback diagnostics** in the player to see first-frame time, canvas size, the requested decoder preference, drawn frames, late frames, frame read and decode waits, and audio queued ahead. OpenPlay requests hardware decoding and can retry once with the browser's default when the video decoder rejects startup. The browser does not report which decoder it actually uses to OpenPlay. Measurements describe the current stream opening and reset after a seek or replay. The panel keeps its measurements in the browser until the page closes. Use **Copy playback report** to share the current measurements. The report omits media titles, URLs, and account details.
 
 If an eligible YouTube or Jellyfin stream stops delivering media after playback begins, OpenPlay can try 480p bandwidth saver once from the current position. Your saved preference still applies to the next video you choose.
 

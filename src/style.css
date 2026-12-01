@@ -147,7 +147,7 @@ main:has(#youtube:not([hidden])) {
 .workspace:has(#youtube:not([hidden])) .player-panel {
   grid-row: auto;
 }
-.workspace:has(#youtube:not([hidden])) .player-panel:not(.has-playback, .theater):not(:has(#message:not(:empty))) {
+.workspace:has(#youtube:not([hidden])) .player-panel:not(.has-playback, .theater):not(:has(#message:not(:empty), #playback-diagnostics[open])) {
   display: none;
 }
 .yt-header, .yt-navigation, .yt-feed-heading {
@@ -359,6 +359,20 @@ body.theater-open .playback-preference { visibility: hidden; }
   font-variant-numeric: tabular-nums;
 }
 #playback-diagnostics p { margin: 8px 0 0; }
+#copy-playback-report { margin-top: 10px; }
+#copy-playback-report:disabled { opacity: .55; cursor: default; }
+#playback-report-status:empty { display: none; }
+#playback-report {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px;
+  border: 1px solid #47433f;
+  border-radius: 8px;
+  background: #19191c;
+  color: #f1d3ab;
+  font: inherit;
+}
+
 .player-panel[data-state="loading"] .play-orb {
   color: transparent;
   border: 3px solid #554635;
