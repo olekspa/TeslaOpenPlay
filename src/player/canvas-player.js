@@ -179,7 +179,8 @@ export class CanvasPlayer {
       }
       if (generation !== this.generation) return;
       const audioEnd = await audioDone;
-      await this.waitForClock(clock, Math.max(base + frameEnd - start, audioEnd ?? 0), generation);
+      const nativeAudioEnd = options.browserAudio && Number.isFinite(audio.duration) ? audio.duration : 0;
+      await this.waitForClock(clock, Math.max(base + frameEnd - start, audioEnd ?? 0, nativeAudioEnd), generation);
       if (generation !== this.generation) return;
       ++this.generation;
       this.playing = false;

@@ -21,7 +21,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     </div></details>
   </div>
   <section class="yt-feed" aria-labelledby="yt-library-title">
-    <div class="yt-feed-heading"><h2 id="yt-library-title">For you</h2><button id="yt-refresh" hidden>Refresh</button></div>
+    <div class="yt-feed-heading"><h2 id="yt-library-title">Videos</h2><button id="yt-refresh" hidden>Refresh</button></div>
     <p id="yt-library-status" role="status" hidden></p>
     <div id="yt-results" class="yt-grid" aria-busy="false"><p class="yt-empty">Search YouTube to find a video.</p></div>
   </section>
@@ -698,6 +698,9 @@ function setTheaterMode(enabled) {
 
 $('.screen').addEventListener('click', () => {
   if (theaterPanel.classList.contains('theater')) showTheaterToolbar();
+});
+theaterPanel.addEventListener('pointermove', event => {
+  if (event.pointerType !== 'touch' && theaterPanel.classList.contains('toolbar-hidden')) showTheaterToolbar();
 });
 $('.player-toolbar').addEventListener('pointerdown', showTheaterToolbar);
 $('#theater').onclick = () => setTheaterMode(!theaterPanel.classList.contains('theater'));
