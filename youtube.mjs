@@ -69,6 +69,10 @@ export async function searchYouTube(query, signal) {
 export function pickVideoCandidates(formats, maxHeight = 1080) {
   const usable = formats.filter(format => format.ext === 'mp4' && /^avc1/.test(format.vcodec || '') &&
     Number.isFinite(format.height) && format.height > 0 && format.height <= maxHeight);
+  const budget = maxHeight === 480 ? 2100 : 4000;
+  const bitrate = format => Number.isFinite(format.tbr) && format.tbr > 0
+    ? format.tbr + (format.acodec === 'none' ? 192 : 0) : 0;
+  const bitrateClass = rate => rate === 0 ? 1 : rate <= budget ? 0 : 2;
   const recommended = format => format.height >= 480 && format.height <= 720;
   const tiers = [
     usable.filter(format => recommended(format) && !(format.fps > 30)),
@@ -77,12 +81,27 @@ export function pickVideoCandidates(formats, maxHeight = 1080) {
     usable.filter(format => format.height < 480),
   ];
   for (const tier of tiers) {
-    tier.sort((a, b) => b.height - a.height || (a.fps > 30) - (b.fps > 30) ||
-      (b.acodec !== 'none') - (a.acodec !== 'none') || (b.tbr || 0) - (a.tbr || 0));
+    tier.sort((a, b) => {
+      const aRate = bitrate(a), bRate = bitrate(b);
+      return b.height - a.height || (a.fps > 30) - (b.fps > 30) ||
+        bitrateClass(aRate) - bitrateClass(bRate) ||
+        (aRate > budget ? aRate - bRate :
+          (b.acodec !== 'none') - (a.acodec !== 'none') || bRate - aRate);
+    });
   }
-  const firstPass = tiers.flatMap((tier, index) => tier.slice(0, index === 0 ? 3 : 1));
-  const ranked = tiers.flat();
-  const selected = new Set([...firstPass, ...ranked.filter(format => !firstPass.includes(format))].slice(0, 6));
+  const seenUrls = new Set();
+  const distinctTiers = tiers.map(tier => tier.filter(format => {
+    if (!format.url) return true;
+    if (seenUrls.has(format.url)) return false;
+    seenUrls.add(format.url);
+    return true;
+  }));
+  const ranked = distinctTiers.flat();
+  // Keep a standard 480p alternative even if there are many 720p representations.
+  const firstPass = distinctTiers.flatMap(tier => tier.slice(0, 1));
+  const fallback480 = ranked.find(format => format.height === 480);
+  if (fallback480) firstPass.push(fallback480);
+  const selected = new Set([...new Set([...firstPass, ...ranked])].slice(0, 6));
   return ranked.filter(format => selected.has(format));
 }
 
@@ -103,6 +122,7 @@ async function resolveYouTubeStreams(id, signal, maxHeight) {
   let audio;
   let video;
   for (const candidate of videos) {
+    if (candidate.acodec === 'none' && (audio === null || !audios.length)) continue;
     if (!(await probeFormat(candidate, signal))) continue;
     if (candidate.acodec !== 'none') { video = candidate; break; }
     if (audio === undefined) {
