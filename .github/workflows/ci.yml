@@ -40,7 +40,7 @@ jobs:
           container=$(docker run --detach --read-only --tmpfs /tmp --init --publish 127.0.0.1::8787 tesla-open-play:ci)
           trap 'docker logs "$container"; docker rm -f "$container"' EXIT
           endpoint=$(docker port "$container" 8787/tcp)
-          curl --fail --silent --show-error --retry 5 --retry-connrefused "http://$endpoint/api/health"
+          curl --fail --silent --show-error --max-time 3 --retry 5 --retry-all-errors "http://$endpoint/api/health"
           html=$(curl --fail --silent --show-error "http://$endpoint/")
           printf '%s\n' "$html" | grep -F '<title>OpenPlay</title>'
           asset=$(printf '%s\n' "$html" | sed -n 's|.*src="\(/assets/[^" ]*\.js\)".*|\1|p')
