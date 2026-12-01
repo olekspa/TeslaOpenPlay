@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,6 +37,21 @@ function request(port, url, headers = {}, method = 'GET') {
     req.on('timeout', () => req.destroy(new Error('Request timed out')));
     req.on('error', reject);
     req.end();
+  });
+}
+
+function readFirstChunk(port, url, headers) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: url, headers, timeout: 3000 }, res => {
+      res.on('error', reject);
+      res.once('end', () => reject(new Error('Response ended without data')));
+      res.once('data', chunk => {
+        resolve({ status: res.statusCode, headers: res.headers, chunk });
+        req.destroy();
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('First chunk timed out')));
   });
 }
 
@@ -82,6 +97,11 @@ test('static asset encoding is negotiated end to end through both authenticated 
         await writeFile(path.join(assets, `openplay-check-${height}.m3u8`), '#EXTM3U\n');
       }
       await writeFile(path.join(assets, 'openplay-check-720-000.m4s'), Buffer.from('fixture segment'));
+      const marker = Buffer.from('large segment fixture');
+      const largeSegment = path.join(assets, 'openplay-check-720-001.m4s');
+      const largeSize = 8 * 1024 * 1024;
+      await writeFile(largeSegment, marker);
+      await truncate(largeSegment, largeSize);
       for (const [port, headers] of endpoints) {
         const capabilities = await request(port, '/api/capabilities', headers);
         assert.equal(JSON.parse(capabilities.body).playbackCheck, true);
@@ -91,6 +111,12 @@ test('static asset encoding is negotiated end to end through both authenticated 
         const segment = await request(port, '/assets/openplay-check-720-000.m4s', headers);
         assert.equal(segment.headers['content-type'], 'video/mp4');
         assert.equal(segment.body.toString(), 'fixture segment');
+        const interrupted = await readFirstChunk(port, '/assets/openplay-check-720-001.m4s', headers);
+        assert.equal(interrupted.status, 200);
+        assert.equal(interrupted.headers['content-length'], String(largeSize));
+        assert.deepEqual(interrupted.chunk.subarray(0, marker.length), marker);
+        const stillServing = await request(port, '/assets/openplay-check-720-000.m4s', headers);
+        assert.deepEqual(stillServing.body, segment.body);
         const cases = [
           ['gzip, br', 'br', br],
           ['br;q=0.2, GZIP;q=0.8', 'gzip', gzip],

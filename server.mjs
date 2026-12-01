@@ -2,7 +2,7 @@ import { searchYouTube, getYouTubeStreams, getSponsors, proxyYouTube } from './y
 import { createJellyfinHls, jellyfinHlsRoute, jellyfinQuality, rewriteJellyfinPlaylist } from './jellyfin-hls.mjs';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
@@ -684,17 +684,26 @@ const server = http.createServer(async (req, res) => {
       }
       if (!representation) return send(res, 406, { error: 'No acceptable asset encoding' }, { vary: 'Accept-Encoding' });
     }
-    const body = req.method === 'HEAD' ? undefined : await readFile(file + representation.suffix);
-    res.writeHead(200, {
-      'content-type': types[extension] || 'application/octet-stream',
-      'content-length': body?.length ?? representation.details.size,
-      ...(hashedAsset ? { vary: 'Accept-Encoding' } : {}),
-      ...(representation.coding ? { 'content-encoding': representation.coding } : {}),
-      'cache-control': hashedAsset ? 'private, max-age=31536000, immutable' : 'no-cache',
-      'content-security-policy': documentPolicy,
-      'x-content-type-options': 'nosniff',
-    });
-    res.end(body);
+    if (res.destroyed) return;
+    const handle = req.method === 'HEAD' ? null : await open(file + representation.suffix, 'r');
+    try {
+      const served = handle ? await handle.stat() : representation.details;
+      if (res.destroyed) return;
+      if (!served.isFile()) return send(res, 404, { error: 'Not found' });
+      res.writeHead(200, {
+        'content-type': types[extension] || 'application/octet-stream',
+        'content-length': served.size,
+        ...(hashedAsset ? { vary: 'Accept-Encoding' } : {}),
+        ...(representation.coding ? { 'content-encoding': representation.coding } : {}),
+        'cache-control': hashedAsset ? 'private, max-age=31536000, immutable' : 'no-cache',
+        'content-security-policy': documentPolicy,
+        'x-content-type-options': 'nosniff',
+      });
+      if (!handle) return res.end();
+      await pipeline(handle.createReadStream(), res);
+    } finally {
+      await handle?.close();
+    }
   } catch (error) {
     if (res.destroyed) return;
     if (error?.statusCode === 503) return send(res, 503, { error: error.message }, { 'retry-after': '3' });
