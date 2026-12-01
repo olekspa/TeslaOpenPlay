@@ -27,7 +27,7 @@ const quickConnectTTL = 5 * 60 * 1000;
 const maxQuickConnect = 64;
 let startingQuickConnect = 0;
 const sessionIdleMs = 24 * 60 * 60 * 1000;
-const hlsIdleMs = Math.min(30 * 60_000, Math.max(1000, Number(process.env.OPENPLAY_HLS_IDLE_MS) || 5 * 60_000));
+const mediaIdleMs = Math.min(30 * 60_000, Math.max(1000, Number(process.env.OPENPLAY_MEDIA_IDLE_MS ?? process.env.OPENPLAY_HLS_IDLE_MS) || 5 * 60_000));
 const maxSessions = 64;
 const encodingStops = [];
 let activeEncodingStops = 0;
@@ -176,13 +176,13 @@ setInterval(() => {
   for (const [id, session] of sessions) {
     if (session.expires <= now) revokeSession(id);
     else for (const [key, grant] of session.media) {
-      if (grant.idleSince !== undefined && now - grant.idleSince >= hlsIdleMs) {
+      if (grant.activeReads === 0 && now - grant.idleSince >= mediaIdleMs) {
         void releaseMedia(session, key).catch(() => {});
       }
     }
   }
   expireEntries(quickConnect);
-}, Math.min(60_000, Math.max(1000, hlsIdleMs / 4))).unref();
+}, Math.min(60_000, Math.max(1000, mediaIdleMs / 4))).unref();
 
 function catalogueCards(session, items) {
   session.catalogue ??= new Map();
@@ -446,9 +446,9 @@ async function route(req, res) {
         sourceBitrate: source.Bitrate,
       };
       if (session.media.size >= 32) void releaseMedia(session, session.media.keys().next().value).catch(() => {});
-      const grant = { controller: new AbortController() };
+      const grant = { controller: new AbortController(), activeReads: 0, idleSince: Date.now() };
       if (hls) {
-        session.media.set(key, { ...hls.play, ...grant, idleSince: Date.now() });
+        session.media.set(key, { ...hls.play, ...grant });
         return send(res, 200, { ...selection, streamUrl: hls.streamUrl, serverTranscoding: true });
       }
       const streamPath = '/Videos/' + encodeURIComponent(itemId) + '/stream';
@@ -535,11 +535,15 @@ async function route(req, res) {
     const headers = { 'Authorization': authHeader(session) };
     for (const key of ['range', 'if-range', 'accept', 'content-type']) if (!playlist && req.headers[key]) headers[key] = req.headers[key];
     const controller = new AbortController();
-    res.once('close', () => controller.abort());
-    if (hls && req.method === 'GET') {
-      stream.started = true;
-      stream.idleSince = Date.now();
+    const readsMedia = req.method === 'GET';
+    if (readsMedia) {
+      stream.activeReads++;
+      if (hls) stream.started = true;
     }
+    res.once('close', () => {
+      if (readsMedia && --stream.activeReads === 0) stream.idleSince = Date.now();
+      controller.abort();
+    });
     const signal = AbortSignal.any([controller.signal, stream.controller.signal, AbortSignal.timeout(hls ? 70_000 : 60_000)]);
     let upstream;
     try {
