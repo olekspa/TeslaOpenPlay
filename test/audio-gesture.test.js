@@ -73,6 +73,23 @@ test('Stop returns even when the browser has not finished closing audio', async 
   assert.equal(player.audio, null);
 });
 
+test('Stop releases the startup watchdog while audio resume is still pending', async t => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  const cleared = t.mock.method(globalThis, 'clearTimeout');
+  let resume;
+  player.preparedAudio = {
+    state: 'suspended', resume: () => new Promise(resolve => { resume = resolve; }),
+    close: async () => {},
+  };
+  const opening = player.play('/video');
+  assert.equal(typeof player.stopLoadingWatch, 'function');
+  await player.stop();
+  assert.equal(player.stopLoadingWatch, null);
+  assert.equal(cleared.mock.callCount(), 1);
+  resume();
+  await opening;
+});
+
 test('native audio errors retry Web Audio at the last canvas position', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
   player.url = '/video';

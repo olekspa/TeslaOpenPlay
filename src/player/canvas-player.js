@@ -66,12 +66,16 @@ export class CanvasPlayer {
       this.options = options = { ...options, skipFrom: this.position };
       this.position = openingSkip.segment[1] + 0.05;
     }
+    this.cleanup();
     this.onState('loading');
+    if (generation !== this.generation) return;
     const loadingTimer = setTimeout(() => this.fail(new Error('Playback took too long to load. Try the video again.'), generation), options.startupMs ?? 45000);
+    const stopLoading = this.stopLoadingWatch = () => {
+      clearTimeout(loadingTimer);
+      if (this.stopLoadingWatch === stopLoading) this.stopLoadingWatch = null;
+    };
     let stopWatch;
     try {
-      this.cleanup();
-      if (generation !== this.generation) return;
       options.onPlaybackStage?.('opening');
       // Construct/resume synchronously from the caller's gesture as far as possible.
       let audio;
@@ -90,8 +94,7 @@ export class CanvasPlayer {
       if (generation !== this.generation) return;
       const retry = (attempt, error) => !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE'].includes(error?.code) &&
         attempt < (options.live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;
-      const sourceOptions = { getRetryDelay: retry, fetchFn: options.fetchFn };
-      if (!options.live && !/\.m3u8(?:[?#]|$)/i.test(url)) sourceOptions.maxCacheSize = rangeCacheBytes;
+      const sourceOptions = { getRetryDelay: retry, fetchFn: options.fetchFn, maxCacheSize: rangeCacheBytes };
       const input = new Input({ formats: options.live ? HLS_FORMATS : ALL_FORMATS, source: new UrlSource(url, sourceOptions) });
       this.inputs.push(input);
       const video = await input.getPrimaryVideoTrack();
@@ -123,12 +126,10 @@ export class CanvasPlayer {
       const start = this.position;
       const sink = new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration: 'prefer-hardware' } });
       const frames = sink.canvases(videoOrigin + start);
-      const first = await frames.next();
+      const audioBuffers = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
+      const [first, firstAudio] = await Promise.all([frames.next(), audioBuffers?.next()]);
       if (generation !== this.generation) return;
       if (first.done) throw new Error('No video frames could be decoded.');
-      const audioBuffers = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
-      const firstAudio = audioBuffers ? await audioBuffers.next() : null;
-      if (generation !== this.generation) return;
       if (track && firstAudio.done && start === 0) throw new Error('No audio could be decoded at this position.');
       const segments = normalizeSegments(options.sponsors, this.duration || Infinity);
       if (options.browserAudio) {
@@ -143,7 +144,7 @@ export class CanvasPlayer {
         audio.muted = false;
         audio.onerror = () => this.retryWithWebAudio(generation);
       }
-      clearTimeout(loadingTimer);
+      stopLoading();
       const base = options.browserAudio ? start : audio.currentTime + 0.4;
       this.base = base; this.start = start; this.playing = true;
       this.onState('playing');
@@ -223,7 +224,7 @@ export class CanvasPlayer {
       this.onTime(this.position, this.duration);
       this.onState('ended');
     } catch (e) { this.fail(e, generation); } finally {
-      clearTimeout(loadingTimer);
+      stopLoading();
       stopWatch?.();
     }
   }
@@ -358,6 +359,7 @@ export class CanvasPlayer {
     this.onState('stopped');
   }
   cleanup() {
+    this.stopLoadingWatch?.();
     this.stopPlaybackWatch?.();
     this.stopPlaybackWatch = null;
     const audio = this.audio;
