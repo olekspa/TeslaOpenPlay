@@ -119,6 +119,27 @@ body.theater-open {
   color: #b8b4b0;
 }
 
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: #101114;
+}
+
+:root {
+  scroll-padding-top: 92px;
+}
+
+@media (max-width: 500px) {
+  :root {
+    scroll-padding-top: 76px;
+  }
+}
+
+:root:has(#youtube:not([hidden])) {
+  scroll-padding-top: 60px;
+}
+
 body:has(#youtube:not([hidden])) .topbar {
   height: 60px;
   padding-inline: clamp(16px, 3vw, 58px);

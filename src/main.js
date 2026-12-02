@@ -89,6 +89,7 @@ let signedInYoutube = false;
 let libraryRequest;
 let libraryView;
 let resumeLibrary;
+const sourceScroll = { youtube: 0, jellyfin: 0 };
 let signedInFeedQueue = Promise.resolve();
 const youtubeFeeds = new Map();
 let playbackState = 'ready';
@@ -253,6 +254,7 @@ function showAuth(user) {
   $('#signin').hidden = !!user;
   $('#library').hidden = !user;
   if (!user) {
+    sourceScroll.jellyfin = 0;
     catalogueRequest?.abort();
     catalogueRequest = undefined;
     resumeCatalogue = undefined;
@@ -450,12 +452,16 @@ for (const [id, action] of [['player-source-back', 'back'], ['player-source-togg
 }
 
 document.querySelectorAll('nav button').forEach(button => button.addEventListener('click', () => {
+  const source = button.dataset.tab;
+  const previous = $('#youtube').hidden ? 'jellyfin' : 'youtube';
+  if (source === previous) return;
+  sourceScroll[previous] = Math.max(0, window.scrollY);
   document.querySelectorAll('nav button').forEach(b => {
     b.classList.toggle('active', b === button);
     b.setAttribute('aria-pressed', String(b === button));
   });
-  for (const id of ['jellyfin', 'youtube']) $('#' + id).hidden = id !== button.dataset.tab;
-  if (button.dataset.tab === 'youtube') {
+  for (const id of ['jellyfin', 'youtube']) $('#' + id).hidden = id !== source;
+  if (source === 'youtube') {
     catalogueRequest?.abort();
     catalogueRequest = undefined;
     if (resumeLibrary && !libraryRequest) void loadYouTubeLibrary(...resumeLibrary);
@@ -467,7 +473,7 @@ document.querySelectorAll('nav button').forEach(button => button.addEventListene
       else if (!catalogueLoaded) void browseJellyfin([]);
     }
   }
-  window.scrollTo(0, 0);
+  window.scrollTo(0, sourceScroll[source]);
 }));
 $('#login').addEventListener('submit', async e => { e.preventDefault(); const form=e.currentTarget; const data=new FormData(form); try { await api('/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:data.get('username'),password:data.get('password')})}); form.reset(); quickConnectRequest++; $('#quick-connect-status').hidden=true; message(''); showAuth(true); } catch(err) { form.elements.password.value=''; message(err.message); } });
 let quickConnectRequest = 0;
