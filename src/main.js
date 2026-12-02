@@ -57,6 +57,7 @@ let captureAvailable = false;
 let signedInYoutube = false;
 let libraryRequest;
 let libraryView;
+let resumeLibrary;
 let signedInFeedQueue = Promise.resolve();
 const youtubeFeeds = new Map();
 let playbackState = 'ready';
@@ -332,7 +333,10 @@ async function checkCaptureCapability() {
       $('#yt-account').hidden = false;
       $('#yt-account-name').hidden = false;
       $('#yt-account-setting').hidden = false;
-      if (!libraryRequest) void loadYouTubeLibrary('home');
+      if (!libraryView) {
+        if ($('#youtube').hidden) resumeLibrary = ['home'];
+        else void loadYouTubeLibrary('home');
+      }
     }
   } catch {
     captureAvailable = false;
@@ -424,9 +428,14 @@ document.querySelectorAll('nav button').forEach(button => button.addEventListene
   if (button.dataset.tab === 'youtube') {
     catalogueRequest?.abort();
     catalogueRequest = undefined;
-  } else if (!$('#library').hidden && !catalogueRequest) {
-    if (resumeCatalogue) void browseJellyfin(...resumeCatalogue);
-    else if (!catalogueLoaded) void browseJellyfin([]);
+    if (resumeLibrary && !libraryRequest) void loadYouTubeLibrary(...resumeLibrary);
+  } else {
+    libraryRequest?.abort();
+    libraryRequest = undefined;
+    if (!$('#library').hidden && !catalogueRequest) {
+      if (resumeCatalogue) void browseJellyfin(...resumeCatalogue);
+      else if (!catalogueLoaded) void browseJellyfin([]);
+    }
   }
   window.scrollTo(0, 0);
 }));
@@ -791,8 +800,6 @@ const libraryTitles = {
 
 async function loadYouTubeLibrary(view, query = '', refresh = false) {
   libraryRequest?.abort();
-  const controller = new AbortController();
-  libraryRequest = controller;
   libraryView = { view, query };
   const status = $('#yt-library-status');
   const root = $('#yt-results');
@@ -805,10 +812,14 @@ async function loadYouTubeLibrary(view, query = '', refresh = false) {
   const book = view !== 'search';
   const cached = book && youtubeFeeds.get(view);
   if (cached && !refresh && Date.now() - cached.at < 120_000) {
+    libraryRequest = undefined;
+    resumeLibrary = undefined;
     root.setAttribute('aria-busy', 'false');
     renderYouTubeCards(cached.items, view);
     return;
   }
+  const controller = libraryRequest = new AbortController();
+  resumeLibrary = [view, query, refresh];
   root.setAttribute('aria-busy', 'true');
   status.hidden = false;
   status.textContent = query ? 'Searching YouTube…' : 'Loading ' + libraryTitles[view].toLowerCase() + '…';
@@ -826,6 +837,8 @@ async function loadYouTubeLibrary(view, query = '', refresh = false) {
       try {
         const operation = signedInFeedQueue.then(() => {
           controller.signal.throwIfAborted();
+          // Firefox shares a control lock with capture. Let an issued request
+          // finish before starting the next operation on that browser.
           return api('/api/youtube/library?' + params, { signal: AbortSignal.timeout(36_000) });
         });
         signedInFeedQueue = operation.catch(() => {});
@@ -853,7 +866,11 @@ async function loadYouTubeLibrary(view, query = '', refresh = false) {
     else root.replaceChildren();
     status.textContent = error.message;
   } finally {
-    if (!controller.signal.aborted) root.setAttribute('aria-busy', 'false');
+    if (libraryRequest === controller) {
+      libraryRequest = undefined;
+      resumeLibrary = undefined;
+      root.setAttribute('aria-busy', 'false');
+    }
   }
 }
 for (const button of document.querySelectorAll('[data-yt-view]')) {
