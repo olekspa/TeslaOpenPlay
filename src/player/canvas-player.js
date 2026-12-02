@@ -15,6 +15,7 @@ export class CanvasPlayer {
     this.onError = callbacks.onError || (() => {}); this.onSkip = callbacks.onSkip || (() => {}); this.generation = 0;
     this.onSkipFailure = callbacks.onSkipFailure || (() => {});
     this.onFirstFrame = callbacks.onFirstFrame || (() => {});
+    this.onVideoSize = callbacks.onVideoSize || (() => {});
     this.inputs = []; this.nodes = new Set(); this.position = 0; this.duration = 0; this.preparedAudio = null;
   }
   prepareAudio() {
@@ -221,11 +222,18 @@ export class CanvasPlayer {
         }
         const late = clock() - (base + time - start) >= 0.25;
         if (!late) {
-          if (this.canvas.width !== frame.canvas.width || this.canvas.height !== frame.canvas.height) { this.canvas.width = frame.canvas.width; this.canvas.height = frame.canvas.height; }
+          const { width, height } = frame.canvas;
+          if (this.canvas.width !== width || this.canvas.height !== height) {
+            this.canvas.width = width;
+            this.canvas.height = height;
+          }
           this.ctx.drawImage(frame.canvas, 0, 0);
           metrics.framesDrawn++;
-          metrics.width = frame.canvas.width;
-          metrics.height = frame.canvas.height;
+          if (metrics.width !== width || metrics.height !== height) {
+            metrics.width = width;
+            metrics.height = height;
+            this.onVideoSize(width, height);
+          }
         } else {
           metrics.lateFrames++;
         }

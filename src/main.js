@@ -68,7 +68,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
   </section>
 </section>
 <section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p id="jf-signin-hint" role="status">Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" placeholder="Search movies and episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
-<section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="playback-timeline"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek video" disabled><span id="time">0:00 / 0:00</span></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
+<section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="playback-timeline"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek video" disabled><span id="time">0:00 / 0:00</span><span id="playback-resolution" role="status" title="Video resolution" hidden></span></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
   <summary>Playback diagnostics</summary>
   <dl>
     <div><dt>First frame after opening</dt><dd data-metric="firstFrame">—</dd></div>
@@ -109,6 +109,7 @@ let toolbarTimer;
 let theaterReturnFocus;
 const seekControl = $('#seek');
 const timeLabel = $('#time');
+const resolutionLabel = $('#playback-resolution');
 const screenEmpty = $('#screen-empty');
 const diagnosticsPanel = $('#playback-diagnostics');
 const diagnosticFields = Object.fromEntries([...diagnosticsPanel.querySelectorAll('[data-metric]')]
@@ -154,6 +155,10 @@ const player = new CanvasPlayer($('canvas'), {
     toggle.textContent = state === 'playing' ? '❚❚' : '▶';
     toggle.setAttribute('aria-label', state === 'playing' ? 'Pause' : state === 'ended' ? 'Replay' : 'Play');
     theaterPanel.dataset.state = state;
+    if (state === 'loading' || state === 'stopped' || state === 'error') {
+      resolutionLabel.hidden = true;
+      resolutionLabel.textContent = '';
+    }
     seekControl.disabled = !player.url || !player.duration || Boolean(player.options?.live);
     if (state === 'loading') {
       reportText.hidden = true;
@@ -169,6 +174,10 @@ const player = new CanvasPlayer($('canvas'), {
   },
   onFirstFrame() {
     youtube.markFrame();
+  },
+  onVideoSize(width, height) {
+    resolutionLabel.hidden = false;
+    resolutionLabel.textContent = `${width} × ${height}`;
   },
   onTime: updateTimeline,
   onError(error) {

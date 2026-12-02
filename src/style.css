@@ -417,6 +417,17 @@ body.theater-open .playback-preference { visibility: hidden; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+#playback-resolution {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid #5c4a34;
+  border-radius: 6px;
+  background: #211d18;
+  color: #f1d3ab;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 #seek {
   appearance: none;
   flex: 1;

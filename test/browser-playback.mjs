@@ -39,6 +39,8 @@ async function checkPlayback(page, { quality, width, height }) {
 
   await page.goto(app.href);
   await page.locator('#playback-quality').selectOption(quality);
+  const resolution = page.locator('#playback-resolution');
+  assert.equal(await resolution.isVisible(), false);
   await page.getByRole('button', { name: 'Run playback check' }).click();
   await page.waitForFunction(({ width, height }) => {
     const canvas = document.querySelector('.player-panel canvas');
@@ -48,9 +50,17 @@ async function checkPlayback(page, { quality, width, height }) {
   }, { width, height }, { timeout: 20_000 });
   assert.deepEqual([...new Set(manifests)], [`/assets/openplay-check-${height}.m3u8`]);
   assert.match(await page.locator('[data-metric=audioAhead]').textContent(), /Web Audio/);
+  assert.equal(await resolution.textContent(), `${width} × ${height}`);
+  assert.ok(await resolution.isVisible());
+  assert.ok(await resolution.evaluate(label => {
+    const bounds = label.getBoundingClientRect();
+    const seek = document.querySelector('#seek').getBoundingClientRect();
+    return bounds.left >= seek.right && bounds.right <= innerWidth && seek.width >= 44;
+  }), 'Resolution and time must leave room for the seek control');
 
   await page.locator('#toggle').press('Space');
   await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'paused');
+  assert.equal(await resolution.textContent(), `${width} × ${height}`);
   const gap = await page.locator('[data-metric=longestFrameGap]').textContent();
   assert.match(gap, /^\d+ ms$/);
   await page.locator('#copy-playback-report').press('Space');
@@ -61,6 +71,9 @@ async function checkPlayback(page, { quality, width, height }) {
   assert.ok(copied.includes(`Longest gap between draws: ${gap}`));
   assert.match(copied, /Draw gaps of 250 ms or more: \d+/);
   assert.doesNotMatch(copied, /https?:\/\/|openplay-check-/);
+  await page.locator('#stop').press('Space');
+  await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'stopped');
+  assert.equal(await resolution.isVisible(), false);
   assert.deepEqual(pageErrors, []);
   console.log(`Chrome playback verified at ${width} × ${height}, including Web Audio, pause, and diagnostics.`);
 }
