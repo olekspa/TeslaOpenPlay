@@ -189,12 +189,12 @@ function catalogueCards(session, items) {
   session.catalogue ??= new Map();
   return (items || []).filter(item => jellyfinId.test(item.Id)).map(item => {
     const folder = item.IsFolder === true || ['CollectionFolder', 'Series', 'Season', 'BoxSet', 'Folder'].includes(item.Type);
-    const image = Boolean(item.ImageTags?.Primary);
+    const imageTag = typeof item.ImageTags?.Primary === 'string' ? item.ImageTags.Primary : '';
     session.catalogue.delete(item.Id);
     while (session.catalogue.size >= 512) session.catalogue.delete(session.catalogue.keys().next().value);
-    session.catalogue.set(item.Id, { folder, image, type: item.Type });
+    session.catalogue.set(item.Id, { folder, imageTag, type: item.Type });
     return {
-      id: item.Id, name: item.Name || 'Untitled', folder, image, type: item.Type,
+      id: item.Id, name: item.Name || 'Untitled', folder, image: Boolean(imageTag), type: item.Type,
       year: item.ProductionYear, episode: item.IndexNumber,
     };
   });
@@ -204,16 +204,20 @@ async function jellyfinCatalogue(req, res, url) {
   const session = sessionFor(req);
   if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
   const user = encodeURIComponent(session.userId);
-  const headers = { Authorization: authHeader(session) };
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  const options = { headers: { Authorization: authHeader(session) }, signal: controller.signal };
   const parent = url.searchParams.get('parent');
   const start = url.searchParams.get('start') ?? '0';
   if (parent === null) {
-    const views = await requestJson(jellyfinBase + '/UserViews?userId=' + user, { headers });
+    const [views, latest] = await Promise.all([
+      requestJson(jellyfinBase + '/UserViews?userId=' + user, options),
+      requestJson(jellyfinBase + '/Items/Latest?' + new URLSearchParams({
+        userId: session.userId, includeItemTypes: 'Movie,Episode,Video', limit: '8', groupItems: 'true',
+      }), options).catch(() => []),
+    ]);
     const libraries = catalogueCards(session, (views.Items || []).filter(item =>
       [undefined, null, '', 'movies', 'tvshows', 'homevideos', 'boxsets', 'mixed'].includes(item.CollectionType)));
-    const latest = await requestJson(jellyfinBase + '/Items/Latest?' + new URLSearchParams({
-      userId: session.userId, includeItemTypes: 'Movie,Episode,Video', limit: '8', groupItems: 'true',
-    }), { headers }).catch(() => []);
     return send(res, 200, { libraries, items: catalogueCards(session, latest) });
   }
   if (!jellyfinId.test(parent) || !/^\d{1,7}$/.test(start)) {
@@ -226,7 +230,7 @@ async function jellyfinCatalogue(req, res, url) {
     includeItemTypes: catalogueTypes, sortBy: ['Series', 'Season'].includes(folder.type) ? 'IndexNumber,SortName' : 'SortName',
     sortOrder: 'Ascending', enableUserData: 'false',
   });
-  const data = await requestJson(jellyfinBase + '/Items?' + query, { headers });
+  const data = await requestJson(jellyfinBase + '/Items?' + query, options);
   const items = data.Items || [];
   const next = Number(start) + items.length;
   return send(res, 200, { items: catalogueCards(session, items), next: items.length && next < (data.TotalRecordCount ?? 0) ? next : null });
@@ -235,10 +239,19 @@ async function jellyfinCatalogue(req, res, url) {
 async function jellyfinPoster(req, res, id) {
   const session = sessionFor(req);
   if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
-  if (!session.catalogue?.get(id)?.image) return send(res, 404, { error: 'Jellyfin artwork is unavailable.' });
-  const upstream = await fetch(jellyfinBase + '/Items/' + id + '/Images/Primary?maxWidth=320&maxHeight=480', {
-    headers: { Authorization: authHeader(session) }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+  const tag = session.catalogue?.get(id)?.imageTag;
+  if (!tag) return send(res, 404, { error: 'Jellyfin artwork is unavailable.' });
+  const query = new URLSearchParams({ maxWidth: '320', maxHeight: '480', tag });
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+  const upstream = await fetch(jellyfinBase + '/Items/' + id + '/Images/Primary?' + query, {
+    headers: { Authorization: authHeader(session) }, redirect: 'error', signal,
   });
+  if (session.revoked) {
+    await upstream.body?.cancel();
+    return send(res, 401, { error: 'Sign in to Jellyfin.' });
+  }
   const contentType = upstream.headers.get('content-type');
   if (!upstream.ok || !/^image\/(?:jpeg|png|webp|gif|avif)$/i.test(contentType || '') || !upstream.body) {
     await upstream.body?.cancel();

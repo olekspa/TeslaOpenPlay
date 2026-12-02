@@ -20,7 +20,7 @@ test('Jellyfin HLS accepts either UUID spelling and retains item and origin cont
   assert.throws(() => createJellyfinHls(base, id, key, 'https://other.example.test' + prefix + 'master.m3u8'), /unsupported/);
 });
 
-test('authenticated proxy, session and SponsorBlock contracts', async t => {
+test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000 }, async t => {
   let seenRange, seenAuth, seenMediaQuery, approved = false;
   let holdQuickConnect = false;
   const quickConnectStarted = Promise.withResolvers();
@@ -31,6 +31,10 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   const playId = sequence => String(sequence).padStart(32, '0');
   const slowSegmentStarted = Promise.withResolvers();
   const slowSegmentClosed = Promise.withResolvers();
+  const latestRequested = Promise.withResolvers();
+  const posterRequested = Promise.withResolvers();
+  const posterClosed = Promise.withResolvers();
+  let holdPoster = false;
   const libraryId = 'a'.repeat(32);
   const movieId = 'b'.repeat(32);
   const transcodeId = 'c'.repeat(32);
@@ -71,10 +75,16 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
       });
       return;
     }
-    if(req.url === '/UserViews?userId=user1') return res.end(JSON.stringify({Items:[
-      {Id:libraryId,Name:'Movies',Type:'CollectionFolder',CollectionType:'movies'},
-    ]}));
-    if(req.url.startsWith('/Items/Latest?')) return res.end('[]');
+    if (req.url === '/UserViews?userId=user1') {
+      await latestRequested.promise;
+      return res.end(JSON.stringify({Items:[
+        {Id:libraryId,Name:'Movies',Type:'CollectionFolder',CollectionType:'movies'},
+      ]}));
+    }
+    if (req.url.startsWith('/Items/Latest?')) {
+      latestRequested.resolve();
+      return res.end('[]');
+    }
     if(req.url.startsWith('/Items?')) {
       const query = new URL(req.url,'http://localhost').searchParams;
       assert.equal(query.get('parentId'),libraryId);
@@ -84,6 +94,13 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
     }
     if(req.url.startsWith('/Items/'+movieId+'/Images/Primary?')) {
       assert.match(req.headers.authorization,/test-secret/);
+      assert.deepEqual(Object.fromEntries(new URL(req.url, 'http://localhost').searchParams),
+        { maxWidth: '320', maxHeight: '480', tag: 'tag' });
+      if (holdPoster) {
+        res.once('close', posterClosed.resolve);
+        posterRequested.resolve();
+        return;
+      }
       res.setHeader('content-type','image/jpeg');
       return res.end('fixture');
     }
@@ -180,7 +197,18 @@ test('authenticated proxy, session and SponsorBlock contracts', async t => {
   assert.equal(children.items[0].name,'Test Movie');
   assert.equal((await (await fetch(folder+'&start=1',{headers:{cookie}})).json()).next,null);
   assert.equal((await fetch(poster)).status,401);
-  assert.equal((await fetch(poster,{headers:{cookie}})).headers.get('content-type'),'image/jpeg');
+  const artwork = await fetch(poster, { headers: { cookie } });
+  assert.equal(artwork.headers.get('content-type'), 'image/jpeg');
+  assert.equal(artwork.headers.get('cache-control'), 'private, no-store');
+  assert.equal(await artwork.text(), 'fixture');
+  holdPoster = true;
+  const posterAbort = new AbortController();
+  const canceledPoster = assert.rejects(fetch(poster, { headers: { cookie }, signal: posterAbort.signal }), { name: 'AbortError' });
+  await posterRequested.promise;
+  posterAbort.abort();
+  await canceledPoster;
+  await posterClosed.promise;
+  holdPoster = false;
   const info=await (await fetch(base+'/api/jellyfin/playback/abcdef12',{headers:{cookie}})).json(); assert.ok(!info.streamUrl.includes('test-secret'));
   const stream=await fetch(base+info.streamUrl+'&static=false&mediaSourceId=override',{headers:{cookie,range:'bytes=0-2'}}); assert.equal(stream.status,206); assert.equal(await stream.text(),'abc'); assert.equal(seenRange,'bytes=0-2'); assert.match(seenAuth,/test-secret/);
   assert.equal(seenMediaQuery.get('static'),'true');
