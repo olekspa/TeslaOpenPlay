@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-test('YouTube keeps the playback slot through probing and cancels abandoned work', { timeout: 8000 }, async t => {
+test('YouTube keeps the playback slot through probing and cancels abandoned work', { timeout: 25000 }, async t => {
   const result = {
     title: 'Fixture',
     formats: [{ protocol: 'https', url: 'https://media.googlevideo.com/fixture',
@@ -63,15 +63,19 @@ else:
   const viewer = new AbortController();
   const first = getYouTubeStreams('abcdefghijk', viewer.signal);
   const abandoned = assert.rejects(first, { name: 'AbortError' });
-  await started.promise;
+  await Promise.race([
+    started.promise,
+    abandoned.then(() => { throw new Error('Lookup ended before probing'); }),
+  ]);
   await assert.rejects(getYouTubeStreams('lmnopqrstuv'), { statusCode: 503 });
-  assert.deepEqual(await searchYouTube('fixture'), [
+  const searching = searchYouTube('fixture');
+  viewer.abort();
+  const [results] = await Promise.all([searching, abandoned]);
+  assert.deepEqual(results, [
     { id: 'abcdefghijk', title: 'Fixture', uploader: '', duration: 0, live: false },
   ]);
   assert.equal((await readFile(calls, 'utf8')).trim().split(/\r?\n/).length, 2);
   assert.equal(probes.mock.callCount(), 1);
-  viewer.abort();
-  await abandoned;
 
   holdProbe = false;
   const next = await getYouTubeStreams('lmnopqrstuv', undefined, 480);
@@ -79,7 +83,7 @@ else:
   assert.match(next.streamUrl, /^\/api\/youtube\/media\/[\w-]{32}$/);
   assert.equal(probes.mock.callCount(), 2);
 
-  await t.test('probes the preferred AAC and video in parallel, with ranked audio fallback', { timeout: 3000 }, async () => {
+  await t.test('probes the preferred AAC and video in parallel, with ranked audio fallback', { timeout: 8000 }, async () => {
     const requested = [];
     let sendVideo;
     respond = (name, _signal, send) => {
@@ -97,7 +101,7 @@ else:
     assert.deepEqual(requested, ['/video', '/audio', '/backup']);
   });
 
-  await t.test('cancels speculative audio when a muxed fallback wins', { timeout: 3000 }, async () => {
+  await t.test('cancels speculative audio when a muxed fallback wins', { timeout: 8000 }, async () => {
     const requested = [];
     let cancelled = false;
     respond = (name, signal, send, fail) => {

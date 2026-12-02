@@ -5,10 +5,13 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
-test('Jellyfin transfers stay open on progress and abandoned grants release resources', { timeout: 16000 }, async t => {
+test('Jellyfin transfers stay open on progress and abandoned grants release resources', { timeout: 22000 }, async t => {
   const item = 'a'.repeat(32);
   const directItem = 'b'.repeat(32);
   const startedStops = [];
+  const directIdleMs = 1800;
+  const chunkIntervalMs = 100;
+  const progressingBody = 'abcdefghijklmnopqrstuv';
   let issued = 0;
   const jellyfin = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -30,9 +33,9 @@ test('Jellyfin transfers stay open on progress and abandoned grants release reso
         let index = 0;
         const timer = setInterval(() => {
           if (range === 'bytes=0-9') res.write('x');
-          else if (++index === 3) res.end('d');
-          else res.write('abcd'[index]);
-        }, 550);
+          else if (++index === progressingBody.length - 1) res.end(progressingBody[index]);
+          else res.write(progressingBody[index]);
+        }, chunkIntervalMs);
         res.on('close', () => clearInterval(timer));
         return;
       }
@@ -59,7 +62,7 @@ test('Jellyfin transfers stay open on progress and abandoned grants release reso
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   const child = spawn(process.execPath, ['server.mjs', '--api-only'], {
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), OPENPLAY_HLS_IDLE_MS: '1200', OPENPLAY_DIRECT_IDLE_MS: '1200',
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), OPENPLAY_MEDIA_IDLE_MS: '1800', OPENPLAY_DIRECT_IDLE_MS: String(directIdleMs),
       JELLYFIN_URL: 'http://127.0.0.1:' + jellyfin.address().port },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -94,7 +97,7 @@ test('Jellyfin transfers stay open on progress and abandoned grants release reso
   for (let i = 0; i < 50; i++) {
     const response = await fetch(base + direct.streamUrl, { method: 'HEAD', headers: { cookie } });
     if (response.status === 404) { expired = true; break; }
-    assert.equal(response.status, 206);
+    assert.ok([206, 410].includes(response.status), 'A HEAD racing expiry can be canceled');
     await delay(100);
   }
   assert.equal(expired, true, 'Direct grant expires after the final read closes');
@@ -104,7 +107,7 @@ test('Jellyfin transfers stay open on progress and abandoned grants release reso
   const directRange = range => fetch(base + reopenedDirect.streamUrl, { headers: { cookie, range } });
   const progressing = await directRange('bytes=10-13');
   assert.equal(progressing.status, 206);
-  assert.equal(await progressing.text(), 'abcd', 'Steady response outlives its idle timeout');
+  assert.equal(await progressing.text(), progressingBody, 'Steady response outlives its idle timeout');
   const stalled = await directRange('bytes=20-21');
   assert.equal(stalled.status, 206);
   await assert.rejects(stalled.text(), { name: 'TypeError' });
