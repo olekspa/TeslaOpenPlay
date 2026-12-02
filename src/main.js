@@ -390,9 +390,9 @@ function updateCaptureControls(mode) {
   if (active || mode === 'starting' || mode === 'capture-paused') $('#seek').disabled = true;
 }
 
-function capturePost(path, body = {}) {
+function capturePost(path, body = {}, options = {}) {
   return api('/capture/' + path, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    ...options, method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
 }
 
@@ -436,14 +436,14 @@ const youtube = new YouTubePlayback({
       action: 'play', videoId,
       ...(position >= 1 ? { startAt: Math.floor(position) } : {}),
     }),
-    stop: () => capturePost('stop'),
+    stop: (lease, options) => capturePost('stop', lease ? { lease } : {}, options),
     control: action => capturePost('control', { action }),
     async start(videoId, signal, quality) {
-      await capturePost('start', { quality, videoId });
+      const { lease } = await capturePost('start', { quality, videoId });
       for (let attempt = 0; attempt < 30; attempt++) {
-        if (signal.aborted) return;
+        if (signal.aborted) return lease;
         const { state } = await api('/capture/status', { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) });
-        if (state === 'ready') return;
+        if (state === 'ready') return lease;
         if (state === 'stopped') throw new Error('Firefox capture stopped before it was ready.');
         await new Promise(resolve => setTimeout(resolve, 1000));
       }

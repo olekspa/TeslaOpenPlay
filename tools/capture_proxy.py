@@ -36,6 +36,7 @@ CAPTURE_LOCK = threading.Lock()
 capture_process = None
 capture_run_id = None
 capture_quality = None
+capture_lease = None
 YOUTUBE_PAGES = {'home', 'subscriptions', 'history', 'watch-later', 'liked', 'search'}
 
 
@@ -397,6 +398,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.wfile.write(payload)
 
     def do_POST(self):
+        global capture_lease
         if self.path not in ('/capture/control', '/capture/start', '/capture/stop'):
             self.send_error(404); return
         if self.headers.get('Origin') not in ORIGINS or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
@@ -416,22 +418,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     video_id = body.get('videoId')
                     require_video_fullscreen(video_id)
                     start_capture(body.get('quality'), video_id)
+                    capture_lease = secrets.token_hex(16)
+                    response['lease'] = capture_lease
                     print('Firefox capture started with fullscreen video confirmed.', flush=True)
             elif self.path == '/capture/stop':
-                if body:
+                lease = body.get('lease')
+                if set(body) - {'lease'} or ('lease' in body and
+                        (not isinstance(lease, str) or not re.fullmatch(r'[0-9a-f]{32}', lease))):
                     raise ValueError('Unexpected capture arguments')
                 # Also wait for Firefox control to finish if its client timed out.
                 with CONTROL_LOCK:
-                    stop_capture()
-                    try:
-                        outcome = pause_source()
-                        response['sourcePaused'] = outcome != 'closed'
-                        if outcome == 'closed':
-                            response['sourceClosed'] = True
-                    except (OSError, subprocess.TimeoutExpired):
-                        # The encoder stop succeeded even if Firefox has no
-                        # active MPRIS session or cannot be reached.
-                        response['sourcePaused'] = False
+                    if lease is not None and (not capture_lease or not secrets.compare_digest(lease, capture_lease)):
+                        response['released'] = False
+                    else:
+                        stop_capture()
+                        try:
+                            outcome = pause_source()
+                            capture_lease = None
+                            response['sourcePaused'] = outcome != 'closed'
+                            if outcome == 'closed':
+                                response['sourceClosed'] = True
+                        except (OSError, subprocess.TimeoutExpired):
+                            # The encoder stop succeeded even if Firefox has no
+                            # active MPRIS session or cannot be reached.
+                            response['sourcePaused'] = False
             else:
                 action = body.get('action')
                 start_at = body.get('startAt', 0)
@@ -442,8 +452,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if body.get('action') == 'open' and 'title' in body:
                     normalize_source_title(body['title'])
                 with CONTROL_LOCK:
+                    if action == 'open':
+                        capture_lease = None
                     if action == 'play':
                         response['sourcePlaying'] = ensure_source_playing(body.get('videoId'))
+                        capture_lease = None
                         if start_at and response['sourcePlaying']:
                             response['positionConfirmed'] = confirm_source_position(body['videoId'], start_at)
                     for index, command in enumerate(commands):

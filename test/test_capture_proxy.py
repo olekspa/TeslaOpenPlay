@@ -247,6 +247,38 @@ class CaptureControlTests(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=3) as response:
                 self.assertEqual(json.load(response), {'ok': True, 'sourcePaused': False})
 
+    def test_stale_capture_lease_cannot_stop_a_new_selection(self):
+        server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def post(action, body):
+            req = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/{action}',
+                data=json.dumps(body).encode(), headers={
+                    'Origin': 'http://127.0.0.1:5173', 'Content-Type': 'application/json'})
+            with urllib.request.urlopen(req, timeout=3) as response:
+                return json.load(response)
+
+        with patch.object(module, 'capture_lease', None), patch.object(module, 'require_video_fullscreen'), \
+                patch.object(module, 'start_capture'), patch.object(module, 'ensure_source_playing', return_value=True), \
+                patch.object(module, 'stop_capture') as stop, \
+                patch.object(module, 'pause_source', side_effect=[OSError('busy'), 'paused']) as pause:
+            first = post('start', {'videoId': 'abcdefghijk'})['lease']
+            self.assertRegex(first, r'^[0-9a-f]{32}$')
+            post('control', {'action': 'play', 'videoId': 'lmnopqrstuv'})
+            self.assertFalse(post('stop', {'lease': first})['released'])
+            second = post('start', {'videoId': 'lmnopqrstuv'})['lease']
+            self.assertNotEqual(first, second)
+            self.assertFalse(post('stop', {'lease': first})['released'])
+            stop.assert_not_called()
+            pause.assert_not_called()
+            self.assertFalse(post('stop', {'lease': second})['sourcePaused'])
+            self.assertTrue(post('stop', {'lease': second})['sourcePaused'])
+            self.assertFalse(post('stop', {'lease': second})['released'])
+            self.assertEqual(stop.call_count, 2)
+            self.assertEqual(pause.call_count, 2)
+
     def test_inactive_media_requests_do_not_open_a_worker(self):
         server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()

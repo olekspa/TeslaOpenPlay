@@ -7,7 +7,7 @@ const second = { id: 'lmnopqrstuv', title: 'Second video' };
 const rejected = () => Object.assign(new Error('Media refused'), { code: 'YOUTUBE_MEDIA_REJECTED' });
 const stalled = () => Object.assign(new Error('Media stalled'), { code: 'PLAYBACK_MEDIA_STALLED' });
 
-function fixture({ resolve, open, available = true, start, captureStop, positionConfirmed = true } = {}) {
+function fixture({ resolve, open, available = true, start, captureStop, captureLease, positionConfirmed = true } = {}) {
   const calls = [];
   const messages = [];
   const player = {
@@ -28,8 +28,11 @@ function fixture({ resolve, open, available = true, start, captureStop, position
       available: async () => available,
       async open(item, at) { calls.push(['capture:open', item.id, at]); await open?.(); },
       async play(id, at) { calls.push(['capture:play', id, at]); return { sourcePlaying: true, positionConfirmed }; },
-      async start(id, signal, quality) { calls.push(['capture:start', quality]); await start?.(); },
-      async stop() { calls.push(['capture:stop']); return captureStop ? captureStop() : { sourcePaused: true }; },
+      async start(id, signal, quality) { calls.push(['capture:start', quality]); await start?.(); return captureLease; },
+      async stop(lease, options) {
+        calls.push(lease ? ['capture:stop', lease, options] : ['capture:stop']);
+        return captureStop ? captureStop() : { sourcePaused: true };
+      },
     },
     begin: (title, url, options) => calls.push(['begin', url, options]),
     message: text => messages.push(text),
@@ -248,7 +251,7 @@ test('page exit cancels a pending direct lookup', async () => {
   assert.ok(!calls.some(call => call[0] === 'capture:open'));
 });
 
-test('page exit leaves Firefox cleanup to the viewer lease', async () => {
+test('page exit leaves cleanup to the timeout for older Firefox adapters', async () => {
   const { playback, calls } = fixture();
   await playback.select(first, { firefox: true });
   assert.equal(playback.mode, 'capture');
@@ -257,6 +260,20 @@ test('page exit leaves Firefox cleanup to the viewer lease', async () => {
   assert.equal(playback.sourceOwned, false);
   await playback.stop();
   assert.ok(!calls.some(call => call[0] === 'capture:stop'));
+});
+
+test('page exit releases only the established Firefox lease, even when both lifecycle events fire', async () => {
+  const lease = 'a'.repeat(32);
+  const { playback, calls } = fixture({ captureLease: lease });
+  await playback.select(first, { firefox: true });
+  assert.equal(playback.mode, 'capture');
+  playback.suspendForPageHide();
+  playback.suspendForPageHide();
+  await playback.pending;
+  assert.equal(playback.mode, 'idle');
+  assert.equal(playback.sourceOwned, false);
+  assert.deepEqual(calls.filter(call => call[0] === 'capture:stop'),
+    [['capture:stop', lease, { keepalive: true }]]);
 });
 
 test('page exit cancels an opening Firefox source and stops it after its pending command', async () => {

@@ -21,6 +21,7 @@ export class YouTubePlayback {
     this.pending = Promise.resolve();
     this.session = null;
     this.sourceOwned = false;
+    this.captureLease = undefined;
     this.mode = 'idle';
   }
 
@@ -53,14 +54,19 @@ export class YouTubePlayback {
   }
 
   suspendForPageHide() {
-    // An established capture is shared. Relinquish local ownership and let its
-    // viewer lease expire rather than sending an unscoped Stop from history.
+    // A late pagehide request must never stop a newer Firefox selection.
     if (this.mode === 'capture' || this.mode === 'capture-paused') {
+      const lease = this.captureLease;
+      this.captureLease = undefined;
       this.session?.controller.abort();
       this.session = null;
       this.sourceOwned = false;
       this.setMode('idle');
       void this.player.stop();
+      if (lease) {
+        const release = this.capture.stop(lease, { keepalive: true }).catch(() => {});
+        void this.enqueue(() => release);
+      }
       return;
     }
     // Opening Firefox may have started the source before a capture lease exists.
@@ -81,8 +87,9 @@ export class YouTubePlayback {
 
   async releaseSource() {
     if (!this.sourceOwned) return '';
-    const result = await this.capture.stop();
+    const result = await this.capture.stop(this.captureLease);
     this.sourceOwned = result.sourcePaused === false && !result.sourceClosed;
+    if (!this.sourceOwned) this.captureLease = undefined;
     if (result.sourceClosed) return 'Capture stopped and the source page was closed.';
     return this.sourceOwned ? 'Capture stopped. Firefox playback could not be confirmed paused.' : '';
   }
@@ -227,7 +234,7 @@ export class YouTubePlayback {
     const source = await this.capture.play(session.item.id, position);
     if (this.session !== session) return;
     this.message('Waiting for Firefox to present the video…');
-    await this.capture.start(session.item.id, session.controller.signal, session.quality);
+    this.captureLease = await this.capture.start(session.item.id, session.controller.signal, session.quality);
     if (this.session !== session) return;
     this.setMode('capture');
     this.begin(session.item.title, '/capture/index.m3u8', { live: true });
@@ -264,7 +271,7 @@ export class YouTubePlayback {
         this.sourceOwned = true;
         await this.capture.play(session.item.id, 0);
         if (this.session !== session) return;
-        await this.capture.start(session.item.id, session.controller.signal, session.quality);
+        this.captureLease = await this.capture.start(session.item.id, session.controller.signal, session.quality);
         if (this.session !== session) return;
         this.setMode('capture');
         this.begin(session.item.title, '/capture/index.m3u8', { live: true });
