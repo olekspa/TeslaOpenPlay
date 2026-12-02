@@ -84,6 +84,24 @@ On a Linux Jellyfin host with Intel Quick Sync, run `python3 tools/benchmark_qui
 3. Repeat with **480p bandwidth saver** and confirm **854 × 480**. Record the firmware version, connection type, whether the tones stayed in sync with the flashes, and both playback reports.
 4. While a YouTube video plays, tap the picture to show the controls and choose **Back to library**. Open a Jellyfin item and verify that it takes over from YouTube. Repeat from Jellyfin to YouTube. If you use Firefox capture, leave OpenPlay for another activity during a separate run and check that the capture adapter goes idle or reports the capture stopped. Use a game for that handoff if one is available.
 
+### Paired HTTPS on home Wi-Fi
+
+Run the optional gateway on the same machine as the loopback OpenPlay app. Use a DNS name covered by a certificate the vehicle browser trusts, and configure your home DNS so that name resolves to the server's private LAN IPv4 address. The gateway accepts private IPv4 connections, uses a one-time PIN to pair the browser, and sends authorized requests to the loopback app. Keep the listener on your LAN and keep the app's own listener on loopback.
+
+```bash
+pairing="$HOME/.local/state/openplay-lan-pairing"
+node tools/issue_pairing_pin.mjs "$pairing"
+OPENPLAY_LAN_HOST=openplay.example.com:8444 \
+OPENPLAY_LAN_BIND=192.168.1.10 \
+OPENPLAY_LAN_TLS_CERT=/path/to/fullchain.pem \
+OPENPLAY_LAN_TLS_KEY=/path/to/privkey.pem \
+OPENPLAY_PAIRING_DIRECTORY="$pairing" \
+OPENPLAY_APP_PORT=8787 \
+node tools/public_gateway.mjs
+```
+
+Open the matching HTTPS URL on the car's Wi-Fi and enter the displayed PIN. It expires after ten minutes or five incorrect attempts. Keep the TLS key and pairing directory private, and start the app with `COOKIE_SECURE=true`. Use a separate pairing directory if you also operate a public proxy. If you already have a Tailscale HTTPS certificate for the machine's name, you can use it with a local DNS override for that name and renew the certificate as needed. [Tailscale certificate documentation](https://tailscale.com/docs/how-to/set-up-https-certificates)
+
 If an eligible YouTube or Jellyfin stream stops delivering media after playback begins, OpenPlay can try 480p bandwidth saver once from the current position. Your saved preference still applies to the next video you choose.
 
 ### Optional playback check

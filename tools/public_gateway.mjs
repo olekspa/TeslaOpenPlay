@@ -1,18 +1,38 @@
-/** Loopback-only route guard for an authenticated public proxy. Never expose directly. */
+/** Route guard for an authenticated proxy or an explicitly configured LAN TLS listener. */
 import http from 'node:http';
+import https from 'node:https';
+import { readFileSync } from 'node:fs';
+import { isIPv4 } from 'node:net';
 
-const host = process.env.OPENPLAY_PUBLIC_HOST || '';
-const listenPort = Number(process.env.OPENPLAY_PUBLIC_GATEWAY_PORT || 18792);
+const lanHost = process.env.OPENPLAY_LAN_HOST || '';
+const host = lanHost || process.env.OPENPLAY_PUBLIC_HOST || '';
+const bindAddress = lanHost ? process.env.OPENPLAY_LAN_BIND : '127.0.0.1';
+const listenPort = lanHost ? Number(lanHost.split(':')[1] || 443) : Number(process.env.OPENPLAY_PUBLIC_GATEWAY_PORT || 18792);
 const appPort = Number(process.env.OPENPLAY_APP_PORT || 18787);
 const pairingDir = process.env.OPENPLAY_PAIRING_DIRECTORY;
 const upstreamAuth = process.env.OPENPLAY_PUBLIC_AUTH_MODE === 'upstream';
-if (!/^[a-z0-9.-]+\.ts\.net:10000$/.test(host) ||
-    ![listenPort, appPort].every(n=>Number.isInteger(n) && n>0 && n<65536)) {
-  throw new Error('A valid public hostname and loopback ports are required.');
+function privateIPv4(address) {
+  if (typeof address !== 'string' || !isIPv4(address)) return false;
+  const [first, second] = address.split('.').map(Number);
+  return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168);
+}
+if (lanHost) {
+  if (!/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]+(?::[1-9]\d{0,4})?$/.test(lanHost) ||
+      !privateIPv4(bindAddress) || !pairingDir || upstreamAuth ||
+      !process.env.OPENPLAY_LAN_TLS_CERT || !process.env.OPENPLAY_LAN_TLS_KEY) {
+    throw new Error('LAN access requires a DNS name, private IPv4 bind address, TLS files, and browser pairing.');
+  }
+  if (new URL(`https://${lanHost}`).host !== lanHost) throw new Error('Use the canonical LAN HTTPS host and port.');
+} else if (!/^[a-z0-9.-]+\.ts\.net:10000$/.test(host)) {
+  throw new Error('A valid public hostname is required.');
+}
+if (![listenPort, appPort].every(n => Number.isInteger(n) && n > 0 && n < 65536)) {
+  throw new Error('Valid gateway and app ports are required.');
 }
 if (!pairingDir && !upstreamAuth) throw new Error('OpenPlay public authentication is not configured.');
 const pairing = pairingDir
-  ? (await import('./public_pairing.mjs')).createPairing(pairingDir, `https://${host}`)
+  ? (await import('./public_pairing.mjs')).createPairing(pairingDir, `https://${host}`, { lan: Boolean(lanHost) })
   : null;
 const jellyfinSession = /^\/api\/jellyfin\/(?:login|logout|release|quick-connect\/(?:start|poll))$/;
 const jellyfinRead = /^\/api\/jellyfin\/(?:me|search|catalogue|(?:playback|poster)\/[\da-f-]{8,})$/i;
@@ -22,8 +42,8 @@ const allowed = path => path === '/' || /^\/assets\/[a-zA-Z0-9_.-]+$/.test(path)
   /^\/capture\/(?:status|control|start|stop|index\.m3u8|init\.mp4|seg\d{5}\.m4s)$/.test(path) ||
   jellyfinSession.test(path) || jellyfinRead.test(path) || jellyfinMedia.test(path);
 function deny(res, code=403) { res.writeHead(code, {'cache-control':'no-store', 'content-type':'text/plain; charset=utf-8'}); res.end('Access denied.'); }
-const server = http.createServer((req, res) => {
-  if (req.headers.host !== host) return deny(res);
+function handle(req, res) {
+  if (req.headers.host !== host || (lanHost && !privateIPv4(req.socket.remoteAddress))) return deny(res);
   let url;
   try { url = new URL(req.url, `https://${host}`); } catch { return deny(res,400); }
   if (pairing && url.pathname === '/pair') {
@@ -71,5 +91,10 @@ const server = http.createServer((req, res) => {
     req.on('data',chunk=>{ size+=chunk.length; if(size>limit){upstream.destroy();req.destroy();} });
   }
   req.pipe(upstream);
-});
-server.listen(listenPort,'127.0.0.1',()=>console.log('Public route guard listening on loopback'));
+}
+const server = lanHost ? https.createServer({
+  cert: readFileSync(process.env.OPENPLAY_LAN_TLS_CERT),
+  key: readFileSync(process.env.OPENPLAY_LAN_TLS_KEY),
+  minVersion: 'TLSv1.2',
+}, handle) : http.createServer(handle);
+server.listen(listenPort, bindAddress, () => console.log(lanHost ? 'LAN HTTPS gateway listening' : 'Public route guard listening on loopback'));

@@ -1,9 +1,7 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const cookie = '__Host-openplay';
-const formCookie = '__Host-openplay-pair';
 const formCookieAttributes = 'Path=/; Secure; HttpOnly; SameSite=Strict';
 const sessionSeconds = 30 * 24 * 60 * 60;
 const maxAttempts = 5;
@@ -12,23 +10,66 @@ function same(a, b) {
   return a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
-export function createPairing(directory, origin) {
+function checkPairingDirectory(directory) {
+  const state = lstatSync(directory);
+  if (!state.isDirectory() || (process.platform !== 'win32' && (state.mode & 0o077))) {
+    throw new Error('OpenPlay pairing directory must be private.');
+  }
+}
+
+function pairingKey(directory) {
+  checkPairingDirectory(directory);
   const keyFile = join(directory, 'session.key');
-  if (process.platform !== 'win32' &&
-      ((statSync(directory).mode & 0o077) || (statSync(keyFile).mode & 0o077))) {
+  const keyInfo = lstatSync(keyFile);
+  if (!keyInfo.isFile() || (process.platform !== 'win32' && (keyInfo.mode & 0o077))) {
     throw new Error('OpenPlay pairing files must be private.');
   }
   const key = readFileSync(keyFile);
   if (key.length !== 32) throw new Error('Invalid OpenPlay session key.');
+  return key;
+}
+
+function sign(key, value) {
+  return createHmac('sha256', key).update(value).digest('base64url');
+}
+
+function savePin(file, state) {
+  const temporary = file + '.next-' + randomBytes(12).toString('hex');
+  try {
+    writeFileSync(temporary, JSON.stringify(state), { mode: 0o600, flag: 'wx' });
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+export function issuePairingPin(directory) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  checkPairingDirectory(directory);
+  try {
+    writeFileSync(join(directory, 'session.key'), randomBytes(32), { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  const key = pairingKey(directory);
+  const pin = String(randomInt(100_000)).padStart(5, '0');
+  savePin(join(directory, 'pin.json'), { digest: sign(key, 'pin:' + pin), expires: Date.now() + 600_000, attempts: 0 });
+  return pin;
+}
+
+export function createPairing(directory, origin, { lan = false } = {}) {
+  const key = pairingKey(directory);
+  const cookie = lan ? '__Host-openplay-lan' : '__Host-openplay';
+  const formCookie = cookie + '-pair';
   const pinFile = join(directory, 'pin.json');
-  const sign = value => createHmac('sha256', key).update(value).digest('base64url');
+  const sessionSignature = value => sign(key, lan ? `lan:${origin}:${value}` : value);
 
   function paired(req) {
     const value = req.headers.cookie?.match(new RegExp(`(?:^|;\\s*)${cookie}=([\\w.-]+)(?=;|$)`))?.[1];
     if (!value) return false;
     const match = /^(\d{10})\.([\w-]{24})\.([\w-]{43})$/.exec(value);
     return Boolean(match && Number(match[1]) > Math.floor(Date.now() / 1000) &&
-      same(match[3], sign(match[1] + '.' + match[2])));
+      same(match[3], sessionSignature(match[1] + '.' + match[2])));
   }
 
   function page(res, status = 200, message = '') {
@@ -57,7 +98,7 @@ export function createPairing(directory, origin) {
     }
     const fields = new URLSearchParams(text);
     const challenge = fields.get('challenge') || '';
-    const expected = req.headers.cookie?.match(/(?:^|;\s*)__Host-openplay-pair=([\w-]{24})(?=;|$)/)?.[1];
+    const expected = req.headers.cookie?.match(new RegExp(`(?:^|;\\s*)${formCookie}=([\\w-]{24})(?=;|$)`))?.[1];
     if (!expected || !/^[\w-]{24}$/.test(challenge) || !same(challenge, expected)) {
       return page(res, 403, 'This pairing form is out of date. Enter your PIN again below.');
     }
@@ -76,17 +117,16 @@ export function createPairing(directory, origin) {
     }
     if (pairing.used === true) return page(res, 410, 'This PIN has already been used. Request a new PIN.');
     const matched = typeof pairing.digest === 'string' && /^[\w-]{43}$/.test(pairing.digest) &&
-      same(sign('pin:' + pin), pairing.digest);
+      same(sign(key, 'pin:' + pin), pairing.digest);
     const next = matched ? { expires: pairing.expires, used: true, attempts: pairing.attempts }
       : { ...pairing, attempts: pairing.attempts + 1 };
-    writeFileSync(pinFile + '.next', JSON.stringify(next), { mode: 0o600 });
-    renameSync(pinFile + '.next', pinFile);
+    savePin(pinFile, next);
     if (!matched) return page(res, 403, 'That PIN did not match.');
     const expires = Math.floor(Date.now() / 1000) + sessionSeconds;
     const value = expires + '.' + randomBytes(18).toString('base64url');
     res.writeHead(303, {
       location: '/', 'cache-control': 'no-store',
-      'set-cookie': `${cookie}=${value}.${sign(value)}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${sessionSeconds}`,
+      'set-cookie': `${cookie}=${value}.${sessionSignature(value)}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${sessionSeconds}`,
     });
     res.end();
   }
