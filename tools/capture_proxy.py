@@ -209,22 +209,20 @@ def start_capture(quality=None, video_id=None):
 
 
 def stop_capture():
-    """Signal only the FFmpeg process started by this adapter instance."""
+    """Ask only this adapter's capture supervisor to stop its encoder."""
     with CAPTURE_LOCK:
         if capture_process is None or capture_process.poll() is not None:
             return
         if not capture_run_id or not re.fullmatch(r'[0-9a-f]{32}', capture_run_id):
             raise OSError('Capture identity unavailable')
-        code = '''import os, signal, sys, time
+        code = '''import sys, time
 token = sys.argv[1]
-path = '/dev/shm/openplay-live/' + token + '/encoder.pid'
+path = '/dev/shm/openplay-live/' + token + '/stop'
 for attempt in range(30):
     try:
-        with open(path) as f: pid = int(f.read())
-        with open('/proc/%d/cmdline' % pid, 'rb') as f: cmd = f.read().split(b'\\0')
-        if ('comment=openplay-' + token).encode() not in cmd:
-            raise RuntimeError('Capture identity does not match')
-        os.kill(pid, signal.SIGINT)
+        open(path, 'x').close()
+        sys.exit(0)
+    except FileExistsError:
         sys.exit(0)
     except FileNotFoundError:
         time.sleep(.1)
@@ -238,7 +236,7 @@ sys.exit(1)
         # Do not report a completed stop while the old supervisor can still
         # be mistaken for a reusable capture by a quick pause/resume.
         try:
-            capture_process.wait(timeout=15)
+            capture_process.wait(timeout=20)
         except subprocess.TimeoutExpired as error:
             raise OSError('Capture is still stopping') from error
 

@@ -1,12 +1,15 @@
 import importlib.util
 import json
+import os
 import runpy
 import shlex
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from unittest.mock import patch, Mock
@@ -216,17 +219,73 @@ class CaptureControlTests(unittest.TestCase):
             module.stop_capture()
             args, kwargs = run.call_args
             self.assertTrue(args[0][-1].endswith('python3 - ' + token))
-            self.assertIn(b"comment=openplay-", kwargs['input'])
-            self.assertIn(b"os.kill(pid, signal.SIGINT)", kwargs['input'])
-            process.wait.assert_called_once_with(timeout=15)
+            self.assertIn(b"/dev/shm/openplay-live/' + token + '/stop'", kwargs['input'])
+            self.assertIn(b"open(path, 'x').close()", kwargs['input'])
+            process.wait.assert_called_once_with(timeout=20)
 
     def test_stop_does_not_report_success_if_supervisor_is_still_running(self):
         process = Mock()
         process.poll.return_value = None
-        process.wait.side_effect = subprocess.TimeoutExpired('capture', 15)
+        process.wait.side_effect = subprocess.TimeoutExpired('capture', 20)
         with patch.object(module, 'capture_process', process), patch.object(module, 'capture_run_id', 'a' * 32), patch.object(module.subprocess, 'run', return_value=Mock(returncode=0)):
             with self.assertRaisesRegex(OSError, 'still stopping'):
                 module.stop_capture()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux supervisor and signals')
+    def test_supervisor_reaps_the_encoder_and_spool_on_stop(self):
+        script = Path(__file__).resolve().parents[1] / 'tools' / 'start_vm_capture.py'
+        run_id = 'e' * 32
+        args = ['start_vm_capture.py', '--duration', '30', '--run-id', run_id]
+        with patch.object(sys, 'argv', args), patch('subprocess.run') as launcher:
+            runpy.run_path(str(script), run_name='__main__')
+
+        for action in ('stop marker', 'SIGTERM'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                spool = root / 'spool' / run_id
+                encoder = root / 'ffmpeg'
+                # Exercise the real stop deadlines with a child that ignores
+                # both graceful signals for the marker case.
+                encoder.write_text(
+                    '#!/usr/bin/env python3\nimport pathlib, signal, sys, time\n'
+                    + ('signal.signal(signal.SIGINT, signal.SIG_IGN)\n'
+                       'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n' if action == 'stop marker' else '')
+                    + 'pathlib.Path(sys.argv[-1]).with_name("ready").touch()\n'
+                      'while True: time.sleep(1)\n',
+                    encoding='utf-8',
+                )
+                encoder.chmod(0o700)
+                wrapper = launcher.call_args.kwargs['input'].decode()
+                wrapper = wrapper.replace('/dev/shm/openplay-live', str(root / 'spool'))
+                env = {**os.environ, 'PATH': tmp + os.pathsep + os.environ['PATH']}
+                proc = subprocess.Popen([sys.executable, '-c', wrapper], env=env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                encoder_pid = None
+                try:
+                    until = time.monotonic() + 4
+                    while proc.poll() is None and time.monotonic() < until:
+                        if (spool / 'ready').exists() and (spool / 'encoder.pid').exists():
+                            encoder_pid = int((spool / 'encoder.pid').read_text())
+                            break
+                        time.sleep(0.025)
+                    self.assertIsNotNone(encoder_pid, 'The fixture encoder did not start')
+                    if action == 'stop marker':
+                        (spool / 'stop').touch()
+                    else:
+                        proc.send_signal(signal.SIGTERM)
+                    self.assertEqual(proc.wait(timeout=9), 0)
+                    self.assertFalse(spool.exists())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(encoder_pid, 0)
+                finally:
+                    if proc.poll() is None:
+                        if encoder_pid is not None:
+                            try:
+                                os.kill(encoder_pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        proc.kill()
+                        proc.wait(timeout=3)
 
     def test_stop_rejects_invalid_identity(self):
         process = Mock()

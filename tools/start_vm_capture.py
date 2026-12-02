@@ -50,7 +50,7 @@ if height < 720:
     video_filters += f',scale_vaapi=w={width}:h={height}'
 gop = str(fps * 2)
 directory = '/dev/shm/openplay-live/' + run_id
-# The marker in argv lets the adapter verify PID ownership before a signal.
+# The marker in argv lets the adapter verify which encoder owns the capture.
 argv = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
         '-init_hw_device', 'vaapi=va:/dev/dri/renderD128', '-filter_hw_device', 'va',
         '-f', 'x11grab', '-video_size', '1280x720', '-framerate', str(fps), '-i', ':0.0',
@@ -69,13 +69,21 @@ argv = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
 pause_script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
 wrapper = f'''import ctypes, os, re, shutil, signal, subprocess, sys, time
 directory = {directory!r}
-os.makedirs(os.path.dirname(directory), exist_ok=True)
-os.mkdir(directory, 0o700)
 pidfile = directory + '/encoder.pid'
 lease = directory + '/lease'
+stopfile = directory + '/stop'
 source_file = directory + '/source'
 ttl = {args.lease_seconds}
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
+stop_requested = False
+def request_stop(_signum, _frame):
+    global stop_requested
+    stop_requested = True
+
+signal.signal(signal.SIGINT, request_stop)
+signal.signal(signal.SIGTERM, request_stop)
+os.makedirs(os.path.dirname(directory), exist_ok=True)
+os.mkdir(directory, 0o700)
 expected_parent = os.getpid()
 def stop_if_parent_dies():
     # The container supervisor is single-threaded. Fail closed if Linux cannot
@@ -86,6 +94,19 @@ def stop_if_parent_dies():
     if os.getppid() != expected_parent:
         os._exit(126)
 
+def finish_encoder(encoder):
+    encoder.send_signal(signal.SIGINT)
+    try:
+        encoder.wait(timeout=4)
+        return
+    except subprocess.TimeoutExpired:
+        encoder.terminate()
+    try:
+        encoder.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        encoder.kill()
+        encoder.wait()
+
 proc = None
 lease_expired = False
 try:
@@ -95,10 +116,14 @@ try:
     if video_id is not None:
         with open(source_file, 'w') as f:
             f.write(video_id)
-    proc = subprocess.Popen({argv!r}, preexec_fn=stop_if_parent_dies)
-    with open(pidfile, 'w') as f:
-        f.write(str(proc.pid))
-    while proc.poll() is None:
+    if not stop_requested and not os.path.exists(stopfile):
+        proc = subprocess.Popen({argv!r}, preexec_fn=stop_if_parent_dies)
+        with open(pidfile, 'w') as f:
+            f.write(str(proc.pid))
+    while proc is not None and proc.poll() is None:
+        if stop_requested or os.path.exists(stopfile):
+            stop_requested = True
+            break
         if ttl:
             try:
                 expired = time.time() - os.path.getmtime(lease) > ttl
@@ -106,25 +131,14 @@ try:
                 expired = True
             if expired:
                 lease_expired = True
-                proc.send_signal(signal.SIGINT)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
                 break
-        time.sleep(1)
+        time.sleep(0.25)
 finally:
     if proc is not None and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        finish_encoder(proc)
     try:
         with open(source_file) as f:
-            video_id = f.read(12) if proc is not None else ''
+            video_id = f.read(12)
         if re.fullmatch(r'[A-Za-z0-9_-]{{11}}', video_id):
             # On abandoned-viewer cleanup, Firefox may register its media
             # session slightly late. Retry only the same selected video.
@@ -138,7 +152,7 @@ finally:
     except (OSError, subprocess.SubprocessError):
         pass
     shutil.rmtree(directory)
-sys.exit(proc.returncode or 0)
+sys.exit(0 if stop_requested or lease_expired or proc is None else (proc.returncode or 0))
 '''
 command = (remote + 'docker exec -i --user 1000:1000 -e DISPLAY=:0 '
            '-e PULSE_SERVER=unix:/tmp/pulseaudio.sock openplay-browser-gpu python3 -')
