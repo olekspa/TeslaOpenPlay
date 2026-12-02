@@ -464,15 +464,11 @@ document.querySelectorAll('nav button').forEach(button => button.addEventListene
   if (source === 'youtube') {
     catalogueRequest?.abort();
     catalogueRequest = undefined;
-    if (resumeLibrary && !libraryRequest) void loadYouTubeLibrary(...resumeLibrary);
   } else {
     libraryRequest?.abort();
     libraryRequest = undefined;
-    if (!$('#library').hidden && !catalogueRequest) {
-      if (resumeCatalogue) void browseJellyfin(...resumeCatalogue);
-      else if (!catalogueLoaded) void browseJellyfin([]);
-    }
   }
+  resumeVisibleBrowsing();
   window.scrollTo(0, sourceScroll[source]);
 }));
 $('#login').addEventListener('submit', async e => { e.preventDefault(); const form=e.currentTarget; const data=new FormData(form); try { await api('/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:data.get('username'),password:data.get('password')})}); form.reset(); quickConnectRequest++; $('#quick-connect-status').hidden=true; message(''); showAuth(true); } catch(err) { form.elements.password.value=''; message(err.message); } });
@@ -726,10 +722,30 @@ function suspendBackgroundPlayback() {
   }
 }
 
+function resumeVisibleBrowsing() {
+  if (document.hidden) return;
+  if (!$('#youtube').hidden) {
+    if (resumeLibrary && !libraryRequest) void loadYouTubeLibrary(...resumeLibrary);
+  } else if (!$('#library').hidden && !catalogueRequest) {
+    if (resumeCatalogue) void browseJellyfin(...resumeCatalogue);
+    else if (!catalogueLoaded) void browseJellyfin([]);
+  }
+}
+
+function suspendPageActivity() {
+  catalogueRequest?.abort();
+  catalogueRequest = undefined;
+  libraryRequest?.abort();
+  libraryRequest = undefined;
+  suspendBackgroundPlayback();
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) suspendBackgroundPlayback();
+  if (document.hidden) suspendPageActivity();
+  else resumeVisibleBrowsing();
 });
-window.addEventListener('pagehide', suspendBackgroundPlayback);
+window.addEventListener('pagehide', suspendPageActivity);
+window.addEventListener('pageshow', resumeVisibleBrowsing);
 
 function addJellyfinCards(grid, items, path) {
   for (const item of items) {
@@ -770,9 +786,10 @@ function jellyfinShelf(title, items, path, className = '') {
 }
 
 async function browseJellyfin(path, start = 0, search = '') {
+  resumeCatalogue = [path, start, search];
+  if (document.hidden) return;
   catalogueRequest?.abort();
   const request = catalogueRequest = new AbortController();
-  resumeCatalogue = [path, start, search];
   const parent = path.at(-1);
   const status = $('#jf-status');
   const content = $('#jf-catalogue');
@@ -833,6 +850,8 @@ const libraryTitles = {
 };
 
 async function loadYouTubeLibrary(view, query = '', refresh = false) {
+  resumeLibrary = [view, query, refresh];
+  if (document.hidden) return;
   libraryRequest?.abort();
   libraryView = { view, query };
   const status = $('#yt-library-status');
@@ -853,7 +872,6 @@ async function loadYouTubeLibrary(view, query = '', refresh = false) {
     return;
   }
   const controller = libraryRequest = new AbortController();
-  resumeLibrary = [view, query, refresh];
   root.setAttribute('aria-busy', 'true');
   status.hidden = false;
   status.textContent = query ? 'Searching YouTube…' : 'Loading ' + libraryTitles[view].toLowerCase() + '…';
