@@ -60,6 +60,10 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       return res.end();
     }
     if(req.url.startsWith('/Users/AuthenticateByName')) return res.end(JSON.stringify({AccessToken:'test-secret',User:{Id:'user1',Name:'Test'}}));
+    if (req.url === '/Users/Me') {
+      assert.match(req.headers.authorization, /test-secret/);
+      return res.end(JSON.stringify({ Id: 'user1', Name: 'Test' }));
+    }
     if (req.url === '/QuickConnect/Initiate') {
       if (holdQuickConnect) {
         quickConnectStarted.resolve();

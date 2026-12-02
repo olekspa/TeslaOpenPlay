@@ -16,12 +16,16 @@ test('Jellyfin sign-in survives restart and sign-out invalidates the saved cooki
   t.after(() => rm(state, { recursive: true, force: true }));
   const item = 'a'.repeat(32);
   const token = 'jellyfin-fixture-token';
+  let profileStatus = 200;
   const jellyfin = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/Users/AuthenticateByName') {
       return res.end(JSON.stringify({ AccessToken: token, User: { Id: item, Name: 'Fixture' } }));
     }
-    if (url.pathname === '/Items/' + item + '/PlaybackInfo' && req.headers.authorization.includes(token)) {
+    if (url.pathname === '/Users/Me' && req.headers.authorization?.includes(token)) {
+      return res.writeHead(profileStatus).end(JSON.stringify({ Id: item, Name: 'Fixture' }));
+    }
+    if (url.pathname === '/Items/' + item + '/PlaybackInfo' && req.headers.authorization?.includes(token)) {
       return res.end(JSON.stringify({ MediaSources: [{ Id: 'direct', Container: 'mp4', SupportsDirectPlay: true }] }));
     }
     res.writeHead(404).end();
@@ -83,6 +87,19 @@ test('Jellyfin sign-in survives restart and sign-out invalidates the saved cooki
   await stop();
   await start();
   assert.equal((await request('/api/jellyfin/me', cookie)).status, 401);
+
+  const nextLogin = await request('/api/jellyfin/login', undefined, { username: 'fixture', password: 'fixture-password' });
+  const revokedCookie = nextLogin.headers.get('set-cookie').split(';')[0];
+  profileStatus = 503;
+  assert.equal((await request('/api/jellyfin/me', revokedCookie)).status, 200, 'An outage preserves the sign-in');
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).sessions.length, 1);
+  profileStatus = 401;
+  assert.equal((await request('/api/jellyfin/me', revokedCookie)).status, 401);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).sessions, []);
+  await stop();
+  await start();
+  profileStatus = 200;
+  assert.equal((await request('/api/jellyfin/me', revokedCookie)).status, 401, 'A revoked sign-in cannot return after restart');
   await stop();
 });
 

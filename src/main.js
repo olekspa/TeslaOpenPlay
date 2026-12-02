@@ -67,7 +67,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <div id="yt-results" class="yt-grid" aria-busy="false"><p class="yt-empty">Search YouTube to find a video.</p></div>
   </section>
 </section>
-<section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p>Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" placeholder="Search movies and episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
+<section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p id="jf-signin-hint" role="status">Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" placeholder="Search movies and episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
 <section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="playback-timeline"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek video" disabled><span id="time">0:00 / 0:00</span></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
   <summary>Playback diagnostics</summary>
   <dl>
@@ -100,6 +100,8 @@ let jellyfinGrant;
 let jellyfinRelease;
 let jellyfinItem;
 let jellyfinResume;
+let jellyfinAuthRevision = 0;
+let jellyfinAuthCheck;
 const theaterPanel = $('.player-panel');
 let toolbarTimer;
 let theaterReturnFocus;
@@ -126,8 +128,13 @@ const message = text => {
 };
 
 async function api(url, options) {
+  const authRevision = jellyfinAuthRevision;
   const res = await fetch(url, options);
   const data = await res.json().catch(() => null);
+  if (res.status === 401 && authRevision === jellyfinAuthRevision &&
+      /^\/api\/jellyfin\/(?:catalogue|search|playback)(?:[/?]|$)/.test(url)) {
+    void checkJellyfinSession();
+  }
   if (!res.ok) throw Object.assign(new Error(data?.error || `Request failed (HTTP ${res.status}).`), { status: res.status });
   if (!data) throw new Error('The server returned an invalid response.');
   return data;
@@ -251,6 +258,8 @@ function fmt(time) {
 }
 
 function showAuth(user) {
+  jellyfinAuthRevision++;
+  $('#jf-signin-hint').textContent = 'Sign in to explore your library.';
   $('#signin').hidden = !!user;
   $('#library').hidden = !user;
   if (!user) {
@@ -264,6 +273,35 @@ function showAuth(user) {
   } else if (!$('#jellyfin').hidden && !catalogueLoaded) {
     void browseJellyfin([]);
   }
+}
+
+function checkJellyfinSession(initial = false) {
+  const revision = jellyfinAuthRevision;
+  if (jellyfinAuthCheck?.revision === revision) return jellyfinAuthCheck.promise;
+  const check = { revision };
+  jellyfinAuthCheck = check;
+  check.promise = fetch('/api/jellyfin/me').then(res => {
+    if (revision !== jellyfinAuthRevision) return;
+    if (initial) {
+      if (res.status === 404) $('nav [data-tab="jellyfin"]').hidden = true;
+      else showAuth(res.ok);
+      return;
+    }
+    if (res.status !== 401 || $('#library').hidden) return;
+    if (jellyfinItem) {
+      ++playbackRequest;
+      void leaveJellyfin().catch(() => {});
+      void player.stop();
+      setTheaterMode(false);
+    }
+    showAuth(false);
+    $('#jf-signin-hint').textContent = 'Your Jellyfin sign-in expired. Sign in again to continue.';
+  }).catch(() => {
+    if (initial && revision === jellyfinAuthRevision) showAuth(false);
+  }).finally(() => {
+    if (jellyfinAuthCheck === check) jellyfinAuthCheck = undefined;
+  });
+  return check.promise;
 }
 
 function renderYouTubeCards(items, view) {
@@ -615,6 +653,13 @@ async function playJellyfin(item, startAt = 0, resume) {
           if (request !== playbackRequest) return false;
           const releasing = releaseJellyfin();
           clearJellyfinElapsed();
+          if (error.code === 'JELLYFIN_AUTH_REQUIRED') {
+            void releasing.catch(() => {});
+            player.discardPreparedAudio();
+            message(error.message);
+            void checkJellyfinSession();
+            return true;
+          }
           if (error.code === 'PLAYBACK_MEDIA_STALLED' && played && !bandwidthSaver && attempts < 4 &&
               (media.serverTranscoding || media.sourceHeight > 480 || media.sourceBitrate > 2_100_000)) {
             bandwidthSaver = reducedOnStall = true;
@@ -1056,4 +1101,4 @@ document.addEventListener('keydown', event => {
   if (event.key === 'Escape') setTheaterMode(false);
 });
 $('#capabilities').textContent = `${window.isSecureContext ? 'Secure context' : 'Insecure context'} · ${window.VideoDecoder && window.AudioDecoder ? 'WebCodecs available' : 'WebCodecs unavailable'} · hardware decode unverified`;
-fetch('/api/jellyfin/me').then(res=>{ if(res.status===404){ document.querySelector('nav button[data-tab="jellyfin"]').hidden=true; return; } showAuth(res.ok); }).catch(()=>showAuth(false));
+void checkJellyfinSession(true);

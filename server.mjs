@@ -406,6 +406,21 @@ async function route(req, res) {
   if (url.pathname === '/api/jellyfin/me') {
     const session = sessionFor(req);
     if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    try {
+      await requestJson(jellyfinBase + '/Users/Me', {
+        headers: { Authorization: authHeader(session) }, timeout: 4000, signal: controller.signal,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      // Only an explicit rejection of the token invalidates a saved sign-in.
+      if (error.status === 401 && !session.revoked) {
+        revokeSession(sessionId(req));
+        checkpointSessions();
+      }
+    }
+    if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin again.' });
     return send(res, 200, { user: { id: session.userId, name: session.username } });
   }
   if (req.method === 'GET' && url.pathname === '/api/jellyfin/catalogue') return jellyfinCatalogue(req, res, url);
@@ -770,6 +785,9 @@ const server = http.createServer(async (req, res) => {
     if (error?.statusCode === 503) return send(res, 503, { error: error.message }, { 'retry-after': '3' });
     const message = error instanceof Error ? error.message : 'Unexpected server error';
     if (res.headersSent) { res.destroy(); return; }
+    if (error?.status === 401 && /^\/api\/jellyfin\/(catalogue|search)(?:[?]|$)/.test(req.url)) {
+      return send(res, 401, { error: 'Jellyfin rejected this request. Check your sign-in.' });
+    }
     if (message.includes('timeout') || message.includes('abort')) return send(res, 504, { error: 'Upstream timed out.' });
     return send(res, 502, { error: /^(YouTube extraction failed|YouTube extractor is not installed|YouTube refused|No compatible|Live streams are not supported|SponsorBlock is unavailable|Upstream returned HTTP)/.test(message) ? message : 'Request failed. Check the configured upstream service.' });
   }
