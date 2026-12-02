@@ -5,6 +5,7 @@ paths and does not persist or log browser/session contents.
 """
 import base64
 import binascii
+from contextlib import contextmanager
 import http.server
 import json
 import os
@@ -13,6 +14,7 @@ import queue
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -33,11 +35,24 @@ CONTAINER = 'openplay-browser-gpu'
 ORIGINS = {'http://127.0.0.1:5173'}
 CONTROL_LOCK = threading.Lock()
 CAPTURE_LOCK = threading.Lock()
+STOPPING = threading.Event()
 capture_process = None
 capture_run_id = None
 capture_quality = None
 capture_lease = None
 YOUTUBE_PAGES = {'home', 'subscriptions', 'history', 'watch-later', 'liked', 'search'}
+
+
+class AdapterStopping(Exception):
+    pass
+
+
+@contextmanager
+def capture_controls():
+    with CONTROL_LOCK:
+        if STOPPING.is_set():
+            raise AdapterStopping()
+        yield
 
 
 def youtube_library(view, query):
@@ -49,6 +64,8 @@ def youtube_library(view, query):
     if not CONTROL_LOCK.acquire(blocking=False):
         raise BlockingIOError('Firefox is busy. Try again in a moment.')
     try:
+        if STOPPING.is_set():
+            raise BlockingIOError('Firefox capture is shutting down.')
         with CAPTURE_LOCK:
             if capture_process is not None and capture_process.poll() is None:
                 raise BlockingIOError('Stop Firefox capture before opening your YouTube library')
@@ -412,7 +429,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.path == '/capture/start':
                 if set(body) - {'quality', 'videoId'} or ('quality' in body and not isinstance(body['quality'], str)):
                     raise ValueError('Unexpected capture arguments')
-                with CONTROL_LOCK:
+                with capture_controls():
                     video_id = body.get('videoId')
                     require_video_fullscreen(video_id)
                     start_capture(body.get('quality'), video_id)
@@ -425,7 +442,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         (not isinstance(lease, str) or not re.fullmatch(r'[0-9a-f]{32}', lease))):
                     raise ValueError('Unexpected capture arguments')
                 # Also wait for Firefox control to finish if its client timed out.
-                with CONTROL_LOCK:
+                with capture_controls():
                     if lease is not None and (not capture_lease or not secrets.compare_digest(lease, capture_lease)):
                         response['released'] = False
                     else:
@@ -449,7 +466,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 commands = [] if action == 'play' else control_commands(action, body.get('videoId'), start_at)
                 if body.get('action') == 'open' and 'title' in body:
                     normalize_source_title(body['title'])
-                with CONTROL_LOCK:
+                with capture_controls():
                     if action == 'open':
                         capture_lease = None
                     if action == 'play':
@@ -470,6 +487,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         wait_for_source_title(body['title'])
         except (ValueError, TypeError, json.JSONDecodeError):
             self.send_error(400); return
+        except AdapterStopping:
+            self.json_error(503, 'Firefox capture is shutting down.'); return
         except VideoPresentationError:
             print('Firefox capture declined because fullscreen video was not confirmed.', flush=True)
             self.json_error(409, 'Firefox could not confirm fullscreen video. Capture was not started. Try the title again.'); return
@@ -487,6 +506,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.wfile.write(payload)
 
     def do_GET(self):
+        if STOPPING.is_set():
+            self.json_error(503, 'Firefox capture is shutting down.')
+            return
         url = urlsplit(self.path)
         if url.path == '/capture/youtube-library':
             if not VM_LOCAL:
@@ -542,8 +564,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError): pass
 
 
+def serve(port):
+    def request_shutdown(_signum, _frame):
+        STOPPING.set()
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler) as server:
+        signal.signal(signal.SIGINT, request_shutdown)
+        signal.signal(signal.SIGTERM, request_shutdown)
+        server.timeout = 0.25
+        while not STOPPING.is_set():
+            server.handle_request()
+
+    if not CONTROL_LOCK.acquire(timeout=10):
+        print('Firefox control is still busy. The capture inactivity timeout remains active.', flush=True)
+        return
+    try:
+        stop_capture()
+    except (OSError, subprocess.TimeoutExpired):
+        print('Capture shutdown could not be confirmed. The capture inactivity timeout remains active.', flush=True)
+    finally:
+        CONTROL_LOCK.release()
+
+
 if __name__ == '__main__':
     port = int(os.environ.get('OPENPLAY_CAPTURE_BIND_PORT', '8790'))
     if not 1 <= port <= 65535:
         raise ValueError('Invalid loopback adapter port')
-    http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
+    serve(port)

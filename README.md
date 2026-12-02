@@ -61,6 +61,8 @@ The direct YouTube selector keeps a distinct 480p alternative when YouTube lists
 
 The development server and capture adapter are designed for loopback. For remote use, put the app behind an authenticated HTTPS proxy, set `COOKIE_SECURE=true`, and keep the app and adapter behind the proxy. HTTPS and browser-supported WebCodecs are required outside loopback. The gateway examples include private tailnet and experimental public-edge configurations. The tailnet identity gateway requires a trusted Tailscale Serve proxy.
 
+For a systemd-managed Firefox capture adapter, set `KillMode=mixed` and allow at least 60 seconds for shutdown. This lets the adapter receive SIGTERM and stop its active capture through the supervisor before systemd terminates leftover subprocesses.
+
 On Unix, set `OPENPLAY_SESSION_DIRECTORY` to an existing private directory owned by the app user (mode `0700`) to preserve Jellyfin sign-ins across app restarts. Use one app instance per directory and a separate directory for each Jellyfin server. For a container, mount a directory owned by the container's app user and pass the absolute mount path. The state file is mode `0600` and contains Jellyfin access tokens, so treat it as credential data. Browser session cookies stay opaque and sign out removes the stored session. Playback grants are recreated as needed. When the setting is omitted, restarting OpenPlay clears its sign-ins.
 
 Production builds include precompressed Brotli and gzip variants of the JavaScript and CSS bundles. Keep the variant files with `dist/` when deploying. The app and included gateways negotiate them through `Accept-Encoding`, with an uncompressed option for older clients.

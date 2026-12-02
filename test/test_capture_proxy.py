@@ -4,6 +4,7 @@ import os
 import runpy
 import shlex
 import signal
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -305,6 +306,43 @@ class CaptureControlTests(unittest.TestCase):
                 headers={'Origin':'http://127.0.0.1:5173', 'Content-Type':'application/json'})
             with urllib.request.urlopen(req, timeout=3) as response:
                 self.assertEqual(json.load(response), {'ok': True, 'sourcePaused': False})
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires POSIX signal delivery')
+    def test_adapter_sigterm_finishes_the_running_capture_before_exit(self):
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+        program = """
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location('adapter', sys.argv[1])
+adapter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adapter)
+adapter.capture_status = lambda: 'ready'
+adapter.stop_capture = lambda: pathlib.Path(sys.argv[3]).write_text('stopped')
+adapter.serve(int(sys.argv[2]))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / 'stopped'
+            args = [sys.executable, '-c', program, module.__file__, str(port), str(marker)]
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                until = time.monotonic() + 4
+                while proc.poll() is None and time.monotonic() < until:
+                    try:
+                        with urllib.request.urlopen(f'http://127.0.0.1:{port}/capture/status', timeout=0.3) as result:
+                            self.assertEqual(json.load(result), {'state': 'ready'})
+                        break
+                    except OSError:
+                        time.sleep(0.025)
+                else:
+                    self.fail('The adapter did not start')
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=4), 0)
+                self.assertEqual(marker.read_text(), 'stopped')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
 
     def test_stale_capture_lease_cannot_stop_a_new_selection(self):
         server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
