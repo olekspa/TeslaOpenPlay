@@ -4,6 +4,37 @@ import { requireBrowserPlayback } from './player/browser-support.js';
 import { YouTubePlayback } from './player/youtube-playback.js';
 import { fetchJellyfinMedia } from './player/jellyfin-media.js';
 const $ = s => document.querySelector(s);
+const pendingArtwork = new Map();
+const artworkObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting || target.closest('[hidden]')) continue;
+    const load = pendingArtwork.get(target);
+    pendingArtwork.delete(target);
+    artworkObserver.unobserve(target);
+    if (target.isConnected) load?.();
+  }
+}, { rootMargin: '120px 0px' }) : null;
+
+function loadNearbyArtwork(image, load) {
+  image.alt = '';
+  image.decoding = 'async';
+  if (!artworkObserver) {
+    image.loading = 'lazy';
+    load();
+    return;
+  }
+  pendingArtwork.set(image, load);
+  artworkObserver.observe(image);
+}
+
+function replaceArtworkCards(container, ...children) {
+  if (artworkObserver) {
+    for (const image of container.querySelectorAll('img')) {
+      if (pendingArtwork.delete(image)) artworkObserver.unobserve(image);
+    }
+  }
+  container.replaceChildren(...children);
+}
 $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="brandmark">◈</span><div><strong>OPENPLAY</strong></div></div><nav aria-label="Media source"><button data-tab="youtube" class="active" aria-pressed="true"><span>▶</span> YouTube</button><button data-tab="jellyfin" aria-pressed="false"><span>◉</span> Jellyfin</button></nav><span class="top-status">Enjoy while parked</span></header>
 <main>
 <div class="playback-preference">
@@ -227,7 +258,7 @@ function showAuth(user) {
     resumeCatalogue = undefined;
     catalogueLoaded = false;
     cataloguePath = [];
-    $('#jf-catalogue').replaceChildren();
+    replaceArtworkCards($('#jf-catalogue'));
   } else if (!$('#jellyfin').hidden && !catalogueLoaded) {
     void browseJellyfin([]);
   }
@@ -235,7 +266,7 @@ function showAuth(user) {
 
 function renderYouTubeCards(items, view) {
   const root = $('#yt-results');
-  root.replaceChildren();
+  replaceArtworkCards(root);
   if (!items.length) {
     const empty = document.createElement('p');
     empty.className = 'yt-empty';
@@ -244,7 +275,7 @@ function renderYouTubeCards(items, view) {
     return;
   }
   const cards = document.createDocumentFragment();
-  for (const [index, item] of items.entries()) {
+  for (const item of items) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'yt-card';
@@ -252,14 +283,13 @@ function renderYouTubeCards(items, view) {
     thumbnail.className = 'yt-thumbnail';
     const image = document.createElement('img');
     const base = 'https://i.ytimg.com/vi/' + encodeURIComponent(item.id);
-    image.alt = '';
-    image.decoding = 'async';
-    if (index >= 4) image.loading = 'lazy';
-    image.src = base + '/mqdefault.jpg';
-    image.srcset = base + '/mqdefault.jpg 320w, ' + base + '/hqdefault.jpg 480w';
     image.sizes = '(max-width: 490px) 92vw, (max-width: 740px) 46vw, (max-width: 1120px) 30vw, 23vw';
     image.addEventListener('error', () => image.remove(), { once: true });
     thumbnail.append(image);
+    loadNearbyArtwork(image, () => {
+      image.srcset = base + '/mqdefault.jpg 320w, ' + base + '/hqdefault.jpg 480w';
+      image.src = base + '/mqdefault.jpg';
+    });
     const seconds = Number(item.duration);
     const duration = item.durationLabel || (seconds > 0 && Number.isFinite(seconds) ? videoDuration(seconds) : '');
     if (item.live || duration) {
@@ -704,11 +734,9 @@ function addJellyfinCards(grid, items, path) {
     label.textContent = item.name;
     if (item.image) {
       const image = document.createElement('img');
-      image.alt = '';
-      image.loading = 'lazy';
-      image.src = '/api/jellyfin/poster/' + encodeURIComponent(item.id);
       image.onerror = () => image.remove();
       card.append(image);
+      loadNearbyArtwork(image, () => { image.src = '/api/jellyfin/poster/' + encodeURIComponent(item.id); });
     }
     card.append(label);
     const detail = item.type === 'Episode' && Number.isInteger(item.episode) ? 'Episode ' + item.episode : item.year;
@@ -745,7 +773,7 @@ async function browseJellyfin(path, start = 0, search = '') {
   const more = $('#jf-more');
   if (!start) {
     catalogueLoaded = false;
-    content.replaceChildren();
+    replaceArtworkCards(content);
     cataloguePath = path;
     catalogueOffset = null;
     $('#jf-catalogue-nav').hidden = !parent && !search;
@@ -824,7 +852,7 @@ async function loadYouTubeLibrary(view, query = '', refresh = false) {
   status.hidden = false;
   status.textContent = query ? 'Searching YouTube…' : 'Loading ' + libraryTitles[view].toLowerCase() + '…';
   if (!cached || !refresh) {
-    root.replaceChildren(...Array.from({ length: 4 }, () => {
+    replaceArtworkCards(root, ...Array.from({ length: 4 }, () => {
       const tile = document.createElement('span');
       tile.className = 'yt-placeholder';
       tile.setAttribute('aria-hidden', 'true');
@@ -863,7 +891,7 @@ async function loadYouTubeLibrary(view, query = '', refresh = false) {
   } catch (error) {
     if (controller.signal.aborted) return;
     if (cached) renderYouTubeCards(cached.items, view);
-    else root.replaceChildren();
+    else replaceArtworkCards(root);
     status.textContent = error.message;
   } finally {
     if (libraryRequest === controller) {
