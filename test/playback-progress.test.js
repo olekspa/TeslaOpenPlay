@@ -43,12 +43,13 @@ test('paused seeks update the position without opening media, and seeking to the
   player.url = '/fixture.mp4';
   player.options = {};
   player.duration = 80;
+  player.position = 12.75;
   const opened = [];
   player.play = (url, options) => opened.push(options.startAt);
   await player.pause();
   player.seek(40);
   player.seek(Number.NaN);
-  assert.deepEqual(positions, [40]);
+  assert.deepEqual(positions, [12.75, 40]);
   assert.deepEqual(opened, []);
   player.resume();
   assert.deepEqual(opened, [40]);

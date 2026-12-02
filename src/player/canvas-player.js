@@ -3,6 +3,7 @@ import { audioTimelineOrigin } from './timeline.js';
 import { PlaybackProgress } from './playback-progress.js';
 
 const rangeCacheBytes = 16 * 1024 * 1024;
+const timelineUpdateIntervalMs = 250;
 const videoDecoderErrors = new Set(['NotSupportedError', 'OperationError', 'EncodingError']);
 
 // Video always renders to canvas. The audio output supplies the playback clock.
@@ -197,6 +198,7 @@ export class CanvasPlayer {
             .catch(error => this.fail(error, generation))
         : null;
       let frameEnd = start;
+      let nextTimelineUpdate = 0;
       for await (const frame of progress.read('video', first.value, frames, wait => {
         metrics.frameWaitMaxMs = Math.max(metrics.frameWaitMaxMs ?? 0, wait);
       })) {
@@ -228,7 +230,12 @@ export class CanvasPlayer {
         } else {
           metrics.lateFrames++;
         }
-        this.position = time; this.onTime(time, this.duration);
+        this.position = time;
+        const now = performance.now();
+        if (now >= nextTimelineUpdate) {
+          nextTimelineUpdate = now + timelineUpdateIntervalMs;
+          this.onTime(time, this.duration);
+        }
         frameEnd = time + (frame.duration || 0);
       }
       if (generation !== this.generation) return;
@@ -322,6 +329,7 @@ export class CanvasPlayer {
     this.playing = false;
     this.paused = true;
     this.cleanup();
+    this.onTime(this.position, this.duration);
     this.onState('paused');
   }
   resume() {
