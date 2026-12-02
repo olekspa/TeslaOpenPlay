@@ -466,7 +466,7 @@ $('#playback-check').onclick = async () => {
   const request = ++playbackRequest;
   try {
     requireBrowserPlayback(window);
-    player.prepareAudio();
+    player.preparePlayback();
     setTheaterMode(true);
     const height = qualitySelect.value === '480p30' ? 480 : 720;
     await Promise.all([leaveJellyfin(), youtube.replace(null, true, { requireIdle: true })]);
@@ -485,7 +485,7 @@ async function playYouTube(item, options) {
   ++playbackRequest;
   const previousRelease = leaveJellyfin();
   setTheaterMode(true);
-  player.prepareAudio();
+  player.preparePlayback();
   await youtube.select(item, {
     firefox: signedInYoutube && $('#yt-account-playback').checked,
     skipSponsors: $('#skip-sponsors').checked, quality: qualitySelect.value, ...options, previousRelease,
@@ -597,7 +597,7 @@ async function playJellyfin(item, startAt = 0, resume) {
   let phase = '';
   $('#title').textContent = item.name;
   wait('Asking Jellyfin for sources');
-  player.prepareAudio();
+  player.preparePlayback();
   try {
     await Promise.all([previousRelease, youtube.replace(null, true, { requireIdle: true })]);
     await open(resume?.conversion, resume?.source, resume?.alternateSource);

@@ -23,8 +23,50 @@ try {
       await context.close();
     }
   }
+  const context = await browser.newContext();
+  try {
+    await checkDecoderOverlap(await context.newPage());
+  } finally {
+    await context.close();
+  }
 } finally {
   await browser.close();
+}
+
+async function checkDecoderOverlap(page) {
+  const scripts = new Set();
+  page.on('request', request => {
+    if (request.resourceType() === 'script') scripts.add(request.url());
+  });
+  await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: {
+    libraries: [], items: [{ id: 'a'.repeat(32), name: 'Cold-start fixture', type: 'Movie' }],
+  } }));
+  let releaseLookup;
+  const heldLookup = new Promise(resolve => { releaseLookup = resolve; });
+  await page.route('**/api/jellyfin/playback/*', async route => {
+    await heldLookup;
+    await route.fulfill({ json: {
+      streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720,
+    } }).catch(() => {});
+  });
+  try {
+    await page.goto(app.href);
+    await page.locator('nav [data-tab=jellyfin]').click();
+    const card = page.getByRole('button', { name: 'Cold-start fixture' });
+    await card.waitFor();
+    const browsingScripts = new Set(scripts);
+    const lookup = page.waitForRequest(request => request.url().includes('/api/jellyfin/playback/'), { timeout: 8000 });
+    const decoder = page.waitForRequest(request => request.resourceType() === 'script' &&
+      request.url().startsWith(app.origin + '/assets/') && !browsingScripts.has(request.url()), { timeout: 8000 });
+    await Promise.all([card.click(), lookup, decoder]);
+    releaseLookup();
+    await page.waitForFunction(() => document.querySelector('#playback-resolution').textContent === '1280 × 720',
+      null, { timeout: 20_000 });
+    console.log('Chrome requested the cold decoder bundle while Jellyfin was still choosing the stream.');
+  } finally {
+    releaseLookup();
+  }
 }
 
 async function checkPlayback(page, { quality, width, height }) {

@@ -7,6 +7,17 @@ const timelineUpdateIntervalMs = 250;
 const longFrameGapMs = 250;
 const videoDecoderErrors = new Set(['NotSupportedError', 'OperationError', 'EncodingError']);
 
+let decoderModule;
+function loadDecoder() {
+  return decoderModule ??= import('mediabunny')
+    .then(({ ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource }) =>
+      ({ ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource }))
+    .catch(error => {
+      decoderModule = undefined;
+      throw error;
+    });
+}
+
 // Video always renders to canvas. The audio output supplies the playback clock.
 export class CanvasPlayer {
   constructor(canvas, callbacks = {}) {
@@ -22,6 +33,10 @@ export class CanvasPlayer {
     // Called synchronously from a result click, before slow source navigation.
     if (!this.preparedAudio || this.preparedAudio.state === 'closed') this.preparedAudio = new AudioContext();
     this.preparedAudio.resume().catch(() => {});
+  }
+  preparePlayback() {
+    this.prepareAudio();
+    void loadDecoder().catch(() => {});
   }
   discardPreparedAudio() {
     const audio = this.preparedAudio; this.preparedAudio = null;
@@ -98,7 +113,7 @@ export class CanvasPlayer {
         await audio.resume();
       }
       if (generation !== this.generation) return;
-      const { ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource } = await import('mediabunny');
+      const { ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource } = await loadDecoder();
       if (generation !== this.generation) return;
       const retry = (attempt, error) => !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE', 'JELLYFIN_AUTH_REQUIRED'].includes(error?.code) &&
         attempt < (options.live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;

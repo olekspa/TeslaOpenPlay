@@ -67,6 +67,8 @@ On Unix, set `OPENPLAY_SESSION_DIRECTORY` to an existing private directory owned
 
 Production builds include precompressed Brotli and gzip variants of the JavaScript and CSS bundles. Keep the variant files with `dist/` when deploying. The app and included gateways negotiate them through `Accept-Encoding`, with an uncompressed option for older clients.
 
+The decoder bundle loads after you select a video. It can download while the server finds the stream, so the library can stay lightweight while you browse.
+
 Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
 
 To run the same browser smoke check as Ubuntu CI, start OpenPlay with the playback-check fixtures and run `npm run test:browser -- http://127.0.0.1:8787` with Google Chrome installed. The check plays both resolutions in the real browser and verifies Web Audio, pause, and the copyable playback diagnostics.
