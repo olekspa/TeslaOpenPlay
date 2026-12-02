@@ -31,7 +31,9 @@ const mediaIdleMs = Math.min(30 * 60_000, Math.max(1000, Number(process.env.OPEN
 const directMediaIdleMs = Math.min(300_000, Math.max(1000, Number(process.env.OPENPLAY_DIRECT_IDLE_MS) || 60_000));
 const maxSessions = 64;
 const encodingStops = [];
+const pendingEncodingStops = new Set();
 let activeEncodingStops = 0;
+let shuttingDown = false;
 const maxBodyBytes = 32 * 1024;
 const cataloguePageSize = 12;
 const jellyfinId = /^[a-f0-9]{32}$|^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -117,7 +119,7 @@ function sessionFor(req) {
 }
 
 function signIn(req, res, auth, deviceId) {
-  if (res.destroyed) return;
+  if (res.destroyed || shuttingDown) return;
   revokeSession(sessionId(req));
   while (sessions.size >= maxSessions) revokeSession(sessions.keys().next().value);
   const id = randomBytes(32).toString('base64url');
@@ -166,13 +168,17 @@ async function releaseMedia(session, key) {
   if (!grant.playSessionId) throw new Error('Jellyfin did not supply a playback session ID.');
   if (encodingStops.length >= 128) throw new Error('The encoding cleanup queue is full.');
   const query = new URLSearchParams({ deviceId: session.deviceId, playSessionId: grant.playSessionId });
-  return new Promise((resolve, reject) => {
+  const pending = new Promise((resolve, reject) => {
     encodingStops.push({ query, authorization: authHeader(session), resolve, reject });
     drainEncodingStops();
   });
+  pendingEncodingStops.add(pending);
+  const remove = () => pendingEncodingStops.delete(pending);
+  void pending.then(remove, remove);
+  return pending;
 }
 
-setInterval(() => {
+const sessionSweep = setInterval(() => {
   const now = Date.now();
   for (const [id, session] of sessions) {
     if (session.expires <= now) revokeSession(id);
@@ -673,6 +679,7 @@ async function staticFile(file) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (shuttingDown) return send(res, 503, { error: 'OpenPlay is restarting.' }, { connection: 'close' });
     if (req.url.startsWith('/capture/')) return await proxyCapture(req, res);
     if (req.url.startsWith('/api/') || req.url.startsWith('/jf/')) return await route(req, res);
     if (apiOnly) return send(res, 404, { error: 'Not found' });
@@ -731,4 +738,26 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearInterval(sessionSweep);
+  server.close();
+  for (const id of sessions.keys()) revokeSession(id);
+  server.closeAllConnections();
+  // Leave time for the runtime's termination deadline after aborting media reads.
+  const deadline = setTimeout(() => {
+    console.warn('Jellyfin encoding cleanup exceeded the shutdown deadline.');
+    process.exit(0);
+  }, 8000);
+  const results = await Promise.allSettled(pendingEncodingStops);
+  clearTimeout(deadline);
+  if (results.some(result => result.status === 'rejected')) {
+    console.warn('Jellyfin did not confirm all encoding cleanup before shutdown.');
+  }
+  process.exit(0);
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 server.listen(port, host, () => console.log(`Local Media API listening on http://${host}:${port}`));

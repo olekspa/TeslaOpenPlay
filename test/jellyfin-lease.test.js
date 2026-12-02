@@ -13,6 +13,7 @@ test('Jellyfin transfers stay open on progress and abandoned grants release reso
   const chunkIntervalMs = 100;
   const progressingBody = 'abcdefghijklmnopqrstuv';
   let issued = 0;
+  let holdEncodingStops;
   const jellyfin = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const json = data => res.end(JSON.stringify(data));
@@ -48,6 +49,10 @@ test('Jellyfin transfers stay open on progress and abandoned grants release reso
     if (url.pathname === '/videos/' + item + '/master.m3u8') return res.end('#EXTM3U\nmain.m3u8\n');
     if (url.pathname === '/Videos/ActiveEncodings' && req.method === 'DELETE') {
       startedStops.push(url.searchParams.get('playSessionId'));
+      if (holdEncodingStops) {
+        void holdEncodingStops.then(() => res.writeHead(204).end());
+        return;
+      }
       res.writeHead(204);
       return res.end();
     }
@@ -120,4 +125,36 @@ test('Jellyfin transfers stay open on progress and abandoned grants release reso
   for (let i = 0; i < 20 && startedStops.length < 2; i++) await delay(50);
   assert.deepEqual(startedStops, [String(1).padStart(32, '0'), String(3).padStart(32, '0')]);
   assert.equal((await get(resumed.streamUrl)).status, 401);
+
+  // Windows child.kill terminates the process without delivering a POSIX signal.
+  if (process.platform !== 'win32') {
+    const signedIn = await post('/api/jellyfin/login', { username: 'fixture', password: 'fixture' });
+    const nextCookie = signedIn.headers.get('set-cookie').split(';')[0];
+    const getAfterLogin = path => fetch(base + path, { headers: { cookie: nextCookie } });
+    const acquire = async () => (await getAfterLogin('/api/jellyfin/playback/' + item)).json();
+    const releasing = await acquire();
+    const playing = await acquire();
+    await acquire();
+    for (const stream of [releasing, playing]) {
+      assert.match(await (await getAfterLogin(stream.streamUrl)).text(), /^#EXTM3U/);
+    }
+
+    const held = Promise.withResolvers();
+    holdEncodingStops = held.promise;
+    const exited = once(child, 'exit');
+    const releaseRequest = post('/api/jellyfin/release', { grant: releasing.grant }, nextCookie).catch(() => {});
+    try {
+      for (let i = 0; i < 40 && startedStops.length < 3; i++) await delay(25);
+      assert.equal(startedStops[2], String(4).padStart(32, '0'));
+      assert.equal(child.kill('SIGTERM'), true);
+      for (let i = 0; i < 40 && startedStops.length < 4; i++) await delay(25);
+      assert.deepEqual(startedStops.slice(2), ['4', '5'].map(id => id.padStart(32, '0')));
+      const earlyExit = await Promise.race([exited.then(() => true), delay(100, false)]);
+      assert.equal(earlyExit, false, 'Waits for both confirmation responses before exit');
+    } finally {
+      held.resolve();
+    }
+    assert.deepEqual(await exited, [0, null]);
+    await releaseRequest;
+  }
 });
