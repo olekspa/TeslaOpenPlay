@@ -77,6 +77,13 @@ The controls show the current canvas resolution after the first frame appears. O
 
 On a Linux Jellyfin host with Intel Quick Sync, run `python3 tools/benchmark_quicksync.py --compare-software` while playback is idle, as a user with access to the render device. It measures one transcode at a time at 480p and 720p and reports the verified output size, real-time factor, and FFmpeg CPU time. It uses a synthetic 1080p30 sample by default. Pass `--input` to measure a specific local codec and `--device` to select another render node. The software run is a two-thread reference. The benchmark covers server decode, scaling, and encode throughput. Use Playback diagnostics separately to measure browser playback and network behavior.
 
+## Parked-vehicle playback check
+
+1. While parked, open your deployment's authenticated HTTPS URL in the car browser. Verify the page reports a secure context and WebCodecs support. A Tailscale Serve address requires a route and identity that Tailscale can authorize for the device. [Tailscale Serve documentation](https://tailscale.com/docs/features/tailscale-serve)
+2. With playback-check media installed, select **720p preferred** and run the full one-minute playback check. Confirm the controls show **1280 × 720**, listen for the test tones, and use **Copy playback report** after playback ends.
+3. Repeat with **480p bandwidth saver** and confirm **854 × 480**. Record the firmware version, connection type, whether the tones stayed in sync with the flashes, and both playback reports.
+4. While a YouTube video plays, tap the picture to show the controls and choose **Back to library**. Open a Jellyfin item and verify that it takes over from YouTube. Repeat from Jellyfin to YouTube. If you use Firefox capture, leave OpenPlay for another activity during a separate run and check that the capture adapter goes idle or reports the capture stopped. Use a game for that handoff if one is available.
+
 If an eligible YouTube or Jellyfin stream stops delivering media after playback begins, OpenPlay can try 480p bandwidth saver once from the current position. Your saved preference still applies to the next video you choose.
 
 ### Optional playback check
