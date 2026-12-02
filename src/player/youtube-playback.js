@@ -138,6 +138,7 @@ export class YouTubePlayback {
       this.begin(media.title || session.item.title, media.streamUrl, {
         audioUrl: media.audioUrl, duration: media.duration, sponsors: sponsors || [],
         browserAudio: Boolean(media.audioUrl),
+        adaptOnLateFrames: media.height > 480 && session.quality !== '480p30',
         startAt: position, startupMs, fetchFn: fetchYouTubeMedia, preserveAudioOnError: true,
       });
       const notices = [];

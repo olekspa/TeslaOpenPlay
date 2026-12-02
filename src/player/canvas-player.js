@@ -97,7 +97,7 @@ export class CanvasPlayer {
       if (generation !== this.generation) return;
       const { ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource } = await import('mediabunny');
       if (generation !== this.generation) return;
-      const retry = (attempt, error) => !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE'].includes(error?.code) &&
+      const retry = (attempt, error) => !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE', 'JELLYFIN_AUTH_REQUIRED'].includes(error?.code) &&
         attempt < (options.live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;
       const sourceOptions = { getRetryDelay: retry, fetchFn: options.fetchFn, maxCacheSize: rangeCacheBytes };
       const input = new Input({ formats: options.live ? HLS_FORMATS : ALL_FORMATS, source: new UrlSource(url, sourceOptions) });
@@ -217,7 +217,8 @@ export class CanvasPlayer {
           }, 0);
           return;
         }
-        if (clock() - (base + time - start) < 0.25) {
+        const late = clock() - (base + time - start) >= 0.25;
+        if (!late) {
           if (this.canvas.width !== frame.canvas.width || this.canvas.height !== frame.canvas.height) { this.canvas.width = frame.canvas.width; this.canvas.height = frame.canvas.height; }
           this.ctx.drawImage(frame.canvas, 0, 0);
           metrics.framesDrawn++;
@@ -232,6 +233,11 @@ export class CanvasPlayer {
         }
         this.position = time;
         const now = performance.now();
+        if (options.adaptOnLateFrames && progress.recordFrame(now, late && !globalThis.document?.hidden)) {
+          throw Object.assign(new Error('Video could not keep up with the playback clock.'), {
+            code: 'PLAYBACK_MEDIA_STALLED',
+          });
+        }
         if (now >= nextTimelineUpdate) {
           nextTimelineUpdate = now + timelineUpdateIntervalMs;
           this.onTime(time, this.duration);

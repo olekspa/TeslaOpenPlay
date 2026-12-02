@@ -630,8 +630,11 @@ async function playJellyfin(item, startAt = 0, resume) {
         alternateSource: media.nextSource ?? alternateSource,
       };
       let played = false;
+      const canReduceQuality = !bandwidthSaver &&
+        (media.serverTranscoding || media.sourceHeight > 480 || media.sourceBitrate > 2_100_000);
       begin(item.name, media.streamUrl, {
         duration: media.duration, startAt: position, startupMs: 75_000, preserveAudioOnError: true,
+        adaptOnLateFrames: canReduceQuality,
         fetchFn: fetchJellyfinMedia,
         onPlaybackStage(stage) {
           if (request !== playbackRequest) return;
@@ -660,8 +663,7 @@ async function playJellyfin(item, startAt = 0, resume) {
             void checkJellyfinSession();
             return true;
           }
-          if (error.code === 'PLAYBACK_MEDIA_STALLED' && played && !bandwidthSaver && attempts < 4 &&
-              (media.serverTranscoding || media.sourceHeight > 480 || media.sourceBitrate > 2_100_000)) {
+          if (error.code === 'PLAYBACK_MEDIA_STALLED' && played && canReduceQuality && attempts < 4) {
             bandwidthSaver = reducedOnStall = true;
             const position = player.position;
             wait('Switching Jellyfin to 480p bandwidth saver');

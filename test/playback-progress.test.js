@@ -34,6 +34,19 @@ test('the watchdog gives a fresh window after a hidden page or suspended timers'
   assert.equal(progress.check(12000, 0.02, true), null);
 });
 
+test('quality recovery requires sustained late frames and resets after an on-time frame', () => {
+  const progress = new PlaybackProgress(0, 0, 20000);
+  assert.equal(progress.recordFrame(100, true), false);
+  assert.equal(progress.recordFrame(4300, true), false, 'Sparse frames alone do not indicate a deficit');
+  assert.equal(progress.recordFrame(4400, false), false);
+  for (let at = 5000; at < 9000; at += 250) {
+    assert.equal(progress.recordFrame(at, true), false);
+  }
+  assert.equal(progress.recordFrame(9000, true), true);
+  assert.equal(progress.check(9200, 1, false), null);
+  assert.equal(progress.recordFrame(9250, true), false, 'Background time cannot trigger recovery');
+});
+
 test('paused seeks update the position without opening media, and seeking to the end completes it', async () => {
   const states = [];
   const positions = [];
