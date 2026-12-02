@@ -73,3 +73,4 @@ jobs:
             curl --fail --silent --show-error --output "$RUNNER_TEMP/$name.m4s" "http://$endpoint/assets/$name-000.m4s"
             test -s "$RUNNER_TEMP/$name.m4s"
           done
+          npm run test:browser -- "http://$endpoint"
