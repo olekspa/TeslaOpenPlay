@@ -76,6 +76,8 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <div><dt>Decoder preference</dt><dd data-metric="decoder">—</dd></div>
     <div><dt>Frames drawn</dt><dd data-metric="framesDrawn">—</dd></div>
     <div><dt>Late frames skipped</dt><dd data-metric="lateFrames">—</dd></div>
+    <div><dt>Longest gap between draws</dt><dd data-metric="longestFrameGap">—</dd></div>
+    <div><dt>Draw gaps of 250 ms or more</dt><dd data-metric="longFrameGaps">—</dd></div>
     <div><dt>Longest subsequent frame wait</dt><dd data-metric="frameWait">—</dd></div>
     <div><dt>Audio ahead</dt><dd data-metric="audioAhead">—</dd></div>
   </dl>
@@ -211,6 +213,8 @@ function renderDiagnostics() {
       stats?.hardwareAcceleration === 'no-preference' ? 'Browser default' : '—',
     framesDrawn: stats?.framesDrawn ?? '—',
     lateFrames: stats?.lateFrames ?? '—',
+    longestFrameGap: ms(stats?.longestFrameGapMs),
+    longFrameGaps: stats?.width ? stats.longFrameGaps : '—',
     frameWait: ms(stats?.frameWaitMaxMs),
     audioAhead: stats?.audioAheadMs == null ? '—' : `${ms(stats.audioAheadMs)} · ${stats.audioOutput}`,
   };

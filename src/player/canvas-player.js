@@ -4,6 +4,7 @@ import { PlaybackProgress } from './playback-progress.js';
 
 const rangeCacheBytes = 16 * 1024 * 1024;
 const timelineUpdateIntervalMs = 250;
+const longFrameGapMs = 250;
 const videoDecoderErrors = new Set(['NotSupportedError', 'OperationError', 'EncodingError']);
 
 // Video always renders to canvas. The audio output supplies the playback clock.
@@ -56,6 +57,7 @@ export class CanvasPlayer {
     const hardwareAcceleration = options.useBrowserDecoderDefault ? 'no-preference' : 'prefer-hardware';
     const metrics = this.metrics = {
       openedAt: performance.now(), firstFrameMs: null, frameWaitMaxMs: null,
+      lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0,
       framesDrawn: 0, lateFrames: 0, width: 0, height: 0, audioEnd: null, audioOutput: null,
       hardwareAcceleration,
     };
@@ -224,15 +226,18 @@ export class CanvasPlayer {
           metrics.framesDrawn++;
           metrics.width = frame.canvas.width;
           metrics.height = frame.canvas.height;
-          if (metrics.firstFrameMs === null) {
-            metrics.firstFrameMs = performance.now() - metrics.openedAt;
-            this.onFirstFrame();
-          }
         } else {
           metrics.lateFrames++;
         }
-        this.position = time;
         const now = performance.now();
+        if (!late) {
+          this.recordFrameGap(now);
+          if (metrics.firstFrameMs === null) {
+            metrics.firstFrameMs = now - metrics.openedAt;
+            this.onFirstFrame();
+          }
+        }
+        this.position = time;
         if (options.adaptOnLateFrames && progress.recordFrame(now, late && !globalThis.document?.hidden)) {
           throw Object.assign(new Error('Video could not keep up with the playback clock.'), {
             code: 'PLAYBACK_MEDIA_STALLED',
@@ -287,9 +292,28 @@ export class CanvasPlayer {
     }
     return audioEnd;
   }
-  getDiagnostics() {
+  recordFrameGap(now, closing = false) {
+    const metrics = this.metrics;
+    if (!metrics) return;
+    if (globalThis.document?.hidden) {
+      metrics.lastDrawAt = null;
+      return;
+    }
+    if (metrics.lastDrawAt != null) {
+      const gap = now - metrics.lastDrawAt;
+      if (!closing || gap >= longFrameGapMs) {
+        metrics.longestFrameGapMs = Math.max(metrics.longestFrameGapMs ?? 0, gap);
+        if (gap >= longFrameGapMs) metrics.longFrameGaps++;
+      }
+    }
+    metrics.lastDrawAt = closing ? null : now;
+  }
+  getDiagnostics(now = performance.now()) {
     if (!this.metrics) return null;
-    const { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioEnd, audioOutput, hardwareAcceleration } = this.metrics;
+    const { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioEnd, audioOutput, hardwareAcceleration,
+      lastDrawAt, longestFrameGapMs, longFrameGaps } = this.metrics;
+    const currentGap = this.playing && !globalThis.document?.hidden && lastDrawAt != null ? now - lastDrawAt : 0;
+    const gapInProgress = currentGap >= longFrameGapMs;
     let audioAheadMs = null;
     if (this.audio && audioEnd !== null) {
       audioAheadMs = Math.max(0, (audioEnd - this.audio.currentTime) * 1000);
@@ -303,7 +327,9 @@ export class CanvasPlayer {
         }
       }
     }
-    return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioAheadMs, audioOutput, hardwareAcceleration };
+    return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioAheadMs, audioOutput, hardwareAcceleration,
+      longestFrameGapMs: gapInProgress ? Math.max(longestFrameGapMs ?? 0, currentGap) : longestFrameGapMs,
+      longFrameGaps: longFrameGaps + Number(gapInProgress) };
   }
   async waitForClock(clock, target, generation) {
     while (generation === this.generation) {
@@ -314,6 +340,7 @@ export class CanvasPlayer {
   }
   fail(error, generation) {
     if (generation !== this.generation) return;
+    if (this.playing) this.recordFrameGap(performance.now(), true);
     ++this.generation;
     this.playing = false;
     const fallback = this.options?.skipFrom;
@@ -331,6 +358,7 @@ export class CanvasPlayer {
   }
   async pause() {
     if (!this.url) return;
+    if (this.playing) this.recordFrameGap(performance.now(), true);
     ++this.generation;
     this.playing = false;
     this.paused = true;
@@ -390,6 +418,7 @@ export class CanvasPlayer {
     node.disconnect();
   }
   async stop({ keepAudio = false } = {}) {
+    if (this.playing) this.recordFrameGap(performance.now(), true);
     ++this.generation;
     this.playing = false;
     this.paused = this.ended = false;
