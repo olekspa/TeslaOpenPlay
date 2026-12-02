@@ -34,6 +34,8 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   const latestRequested = Promise.withResolvers();
   const posterRequested = Promise.withResolvers();
   const posterClosed = Promise.withResolvers();
+  const searchRequested = Promise.withResolvers();
+  const searchClosed = Promise.withResolvers();
   let holdPoster = false;
   const libraryId = 'a'.repeat(32);
   const movieId = 'b'.repeat(32);
@@ -84,6 +86,12 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
     if (req.url.startsWith('/Items/Latest?')) {
       latestRequested.resolve();
       return res.end('[]');
+    }
+    if (req.url.startsWith('/Users/user1/Items?')) {
+      assert.equal(new URL(req.url, 'http://localhost').searchParams.get('SearchTerm'), 'fixture title');
+      res.once('close', searchClosed.resolve);
+      searchRequested.resolve();
+      return;
     }
     if(req.url.startsWith('/Items?')) {
       const query = new URL(req.url,'http://localhost').searchParams;
@@ -209,6 +217,14 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   await canceledPoster;
   await posterClosed.promise;
   holdPoster = false;
+  const searchAbort = new AbortController();
+  const canceledSearch = assert.rejects(fetch(base + '/api/jellyfin/search?q=fixture+title', {
+    headers: { cookie }, signal: searchAbort.signal,
+  }), { name: 'AbortError' });
+  await searchRequested.promise;
+  searchAbort.abort();
+  await canceledSearch;
+  await searchClosed.promise;
   const info=await (await fetch(base+'/api/jellyfin/playback/abcdef12',{headers:{cookie}})).json(); assert.ok(!info.streamUrl.includes('test-secret'));
   const stream=await fetch(base+info.streamUrl+'&static=false&mediaSourceId=override',{headers:{cookie,range:'bytes=0-2'}}); assert.equal(stream.status,206); assert.equal(await stream.text(),'abc'); assert.equal(seenRange,'bytes=0-2'); assert.match(seenAuth,/test-secret/);
   assert.equal(seenMediaQuery.get('static'),'true');

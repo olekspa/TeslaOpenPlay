@@ -222,6 +222,8 @@ function showAuth(user) {
   $('#library').hidden = !user;
   if (!user) {
     catalogueRequest?.abort();
+    catalogueRequest = undefined;
+    resumeCatalogue = undefined;
     catalogueLoaded = false;
     cataloguePath = [];
     $('#jf-catalogue').replaceChildren();
@@ -419,7 +421,13 @@ document.querySelectorAll('nav button').forEach(button => button.addEventListene
     b.setAttribute('aria-pressed', String(b === button));
   });
   for (const id of ['jellyfin', 'youtube']) $('#' + id).hidden = id !== button.dataset.tab;
-  if (button.dataset.tab === 'jellyfin' && !$('#library').hidden && !catalogueLoaded) void browseJellyfin([]);
+  if (button.dataset.tab === 'youtube') {
+    catalogueRequest?.abort();
+    catalogueRequest = undefined;
+  } else if (!$('#library').hidden && !catalogueRequest) {
+    if (resumeCatalogue) void browseJellyfin(...resumeCatalogue);
+    else if (!catalogueLoaded) void browseJellyfin([]);
+  }
   window.scrollTo(0, 0);
 }));
 $('#login').addEventListener('submit', async e => { e.preventDefault(); const form=e.currentTarget; const data=new FormData(form); try { await api('/api/jellyfin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:data.get('username'),password:data.get('password')})}); form.reset(); quickConnectRequest++; $('#quick-connect-status').hidden=true; message(''); showAuth(true); } catch(err) { form.elements.password.value=''; message(err.message); } });
@@ -475,6 +483,7 @@ $('#logout').onclick = async () => {
   }
 };
 let catalogueRequest;
+let resumeCatalogue;
 let catalogueLoaded = false;
 let cataloguePath = [];
 let catalogueOffset = null;
@@ -720,11 +729,13 @@ function jellyfinShelf(title, items, path, className = '') {
 async function browseJellyfin(path, start = 0, search = '') {
   catalogueRequest?.abort();
   const request = catalogueRequest = new AbortController();
+  resumeCatalogue = [path, start, search];
   const parent = path.at(-1);
   const status = $('#jf-status');
   const content = $('#jf-catalogue');
   const more = $('#jf-more');
   if (!start) {
+    catalogueLoaded = false;
     content.replaceChildren();
     cataloguePath = path;
     catalogueOffset = null;
@@ -757,6 +768,11 @@ async function browseJellyfin(path, start = 0, search = '') {
     if (request.signal.aborted) return;
     status.textContent = error.message;
     more.hidden = catalogueOffset === null;
+  } finally {
+    if (catalogueRequest === request) {
+      catalogueRequest = undefined;
+      resumeCatalogue = undefined;
+    }
   }
 }
 

@@ -376,7 +376,11 @@ async function route(req, res) {
     const term = (url.searchParams.get('q') || '').trim();
     if (!term) return send(res, 200, { items: [] });
     const query = new URLSearchParams({ SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Episode', Limit: '30', EnableUserData: 'false' });
-    const data = await requestJson(`${jellyfinBase}/Users/${encodeURIComponent(session.userId)}/Items?${query}`, { headers: { 'Authorization': authHeader(session) } });
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    const data = await requestJson(`${jellyfinBase}/Users/${encodeURIComponent(session.userId)}/Items?${query}`, {
+      headers: { Authorization: authHeader(session) }, signal: controller.signal,
+    });
     return send(res, 200, { items: data.Items || [] });
   }
   if (url.pathname.startsWith('/api/jellyfin/playback/')) {
