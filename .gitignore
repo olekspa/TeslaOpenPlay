@@ -14,6 +14,7 @@
 !/vite.config.js
 !/server.mjs
 !/jellyfin-hls.mjs
+!/jellyfin-sessions.mjs
 !/youtube.mjs
 !/extractor-command.mjs
 !/src/
@@ -34,5 +35,6 @@ __pycache__/
 *.pem
 *.key
 *.log
+*openplay-jellyfin-sessions.json*
 /test/fixtures/*
 !/test/fixtures/audio-delayed.mp4

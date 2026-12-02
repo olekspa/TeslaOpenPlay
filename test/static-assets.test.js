@@ -60,7 +60,7 @@ test('static asset encoding is negotiated end to end through both authenticated 
   // Remove the fixture after the origin and both gateways have exited.
   try {
     await t.test('serve fixture variants and preserve their wire representation', async t => {
-      for (const file of ['server.mjs', 'youtube.mjs', 'extractor-command.mjs', 'jellyfin-hls.mjs']) {
+      for (const file of ['server.mjs', 'youtube.mjs', 'extractor-command.mjs', 'jellyfin-hls.mjs', 'jellyfin-sessions.mjs']) {
         await copyFile(new URL(`../${file}`, import.meta.url), path.join(root, file));
       }
       const name = 'fixture-ABCDEFGH.js';

@@ -1,5 +1,6 @@
 import { searchYouTube, getYouTubeStreams, getSponsors, proxyYouTube } from './youtube.mjs';
 import { createJellyfinHls, jellyfinHlsRoute, jellyfinQuality, rewriteJellyfinPlaylist } from './jellyfin-hls.mjs';
+import { hashSessionId, openSessionStore } from './jellyfin-sessions.mjs';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { open, stat } from 'node:fs/promises';
@@ -21,7 +22,10 @@ const capturePort = Number(process.env.OPENPLAY_CAPTURE_PORT || 8790);
 if (localCapture && (host !== '127.0.0.1' || !Number.isInteger(capturePort) || capturePort < 1 || capturePort > 65535)) {
   throw new Error('Local capture requires an IPv4 loopback listener and valid adapter port.');
 }
-const sessions = new Map();
+const maxSessions = 64;
+const sessionStore = openSessionStore(process.env.OPENPLAY_SESSION_DIRECTORY, jellyfinBase, maxSessions);
+const sessions = sessionStore?.load() ?? new Map();
+let sessionsChanged = Boolean(sessionStore);
 const quickConnect = new Map();
 const quickConnectTTL = 5 * 60 * 1000;
 const maxQuickConnect = 64;
@@ -29,7 +33,6 @@ let startingQuickConnect = 0;
 const sessionIdleMs = 24 * 60 * 60 * 1000;
 const mediaIdleMs = Math.min(30 * 60_000, Math.max(1000, Number(process.env.OPENPLAY_MEDIA_IDLE_MS ?? process.env.OPENPLAY_HLS_IDLE_MS) || 5 * 60_000));
 const directMediaIdleMs = Math.min(300_000, Math.max(1000, Number(process.env.OPENPLAY_DIRECT_IDLE_MS) || 60_000));
-const maxSessions = 64;
 const encodingStops = [];
 const pendingEncodingStops = new Set();
 let activeEncodingStops = 0;
@@ -68,7 +71,8 @@ function send(res, status, data, extraHeaders = {}) {
 }
 
 function sessionId(req) {
-  return req.headers.cookie?.match(/(?:^|;\s*)media_session=([A-Za-z0-9_-]{43})(?=;|$)/)?.[1];
+  const id = req.headers.cookie?.match(/(?:^|;\s*)media_session=([A-Za-z0-9_-]{43})(?=;|$)/)?.[1];
+  return id && hashSessionId(id);
 }
 
 function sameOriginRequest(req) {
@@ -115,15 +119,32 @@ function sessionFor(req) {
   sessions.delete(id);
   session.expires = Date.now() + sessionIdleMs;
   sessions.set(id, session);
+  sessionsChanged = true;
   return session;
+}
+
+function saveSessions(next) {
+  sessionStore?.save(next);
+  sessionsChanged = false;
 }
 
 function signIn(req, res, auth, deviceId) {
   if (res.destroyed || shuttingDown) return;
-  revokeSession(sessionId(req));
-  while (sessions.size >= maxSessions) revokeSession(sessions.keys().next().value);
   const id = randomBytes(32).toString('base64url');
-  sessions.set(id, { token: auth.AccessToken, deviceId, userId: auth.User.Id, username: auth.User.Name, media: new Map(), expires: Date.now() + sessionIdleMs });
+  const key = hashSessionId(id);
+  const replaced = sessionId(req);
+  const session = { token: auth.AccessToken, deviceId, userId: auth.User.Id, username: auth.User.Name, media: new Map(), expires: Date.now() + sessionIdleMs };
+  const next = new Map(sessions);
+  next.delete(replaced);
+  const evicted = next.size >= maxSessions ? next.keys().next().value : undefined;
+  next.delete(evicted);
+  next.set(key, session);
+  try { saveSessions(next); }
+  catch { return send(res, 503, { error: 'OpenPlay could not save the Jellyfin sign-in.' }); }
+  revokeSession(replaced);
+  revokeSession(evicted);
+  sessions.set(key, session);
+  sessionsChanged = false;
   return send(res, 200, { user: { id: auth.User.Id, name: auth.User.Name } }, { 'set-cookie': `media_session=${id}; Path=/; HttpOnly; SameSite=Strict${cookieSecure ? '; Secure' : ''}` });
 }
 
@@ -136,6 +157,7 @@ function revokeSession(id) {
   const session = sessions.get(id);
   if (!session) return;
   sessions.delete(id);
+  sessionsChanged = true;
   session.revoked = true;
   for (const key of session.media.keys()) void releaseMedia(session, key).catch(() => {});
 }
@@ -190,6 +212,14 @@ const sessionSweep = setInterval(() => {
   }
   expireEntries(quickConnect);
 }, Math.min(60_000, Math.max(1000, mediaIdleMs / 4))).unref();
+
+function checkpointSessions() {
+  if (!sessionsChanged) return;
+  try { saveSessions(sessions); }
+  catch { console.warn('OpenPlay could not checkpoint Jellyfin sign-ins.'); }
+}
+
+const sessionCheckpoint = sessionStore && setInterval(checkpointSessions, 5 * 60_000).unref();
 
 function catalogueCards(session, items) {
   session.catalogue ??= new Map();
@@ -351,7 +381,14 @@ async function route(req, res) {
   }
   if (url.pathname === '/api/jellyfin/logout' && req.method === 'POST') {
     const id = sessionId(req);
-    revokeSession(id);
+    if (sessions.has(id)) {
+      const next = new Map(sessions);
+      next.delete(id);
+      try { saveSessions(next); }
+      catch { return send(res, 503, { error: 'OpenPlay could not save the Jellyfin sign-out.' }); }
+      revokeSession(id);
+      sessionsChanged = false;
+    }
     return send(res, 200, { ok: true }, { 'set-cookie': `media_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${cookieSecure ? '; Secure' : ''}` });
   }
   if (url.pathname === '/api/jellyfin/release' && req.method === 'POST') {
@@ -742,7 +779,9 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(sessionSweep);
+  clearInterval(sessionCheckpoint);
   server.close();
+  checkpointSessions();
   for (const id of sessions.keys()) revokeSession(id);
   server.closeAllConnections();
   // Leave time for the runtime's termination deadline after aborting media reads.
