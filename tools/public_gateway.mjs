@@ -2,6 +2,7 @@
 import http from 'node:http';
 import { pipeline } from 'node:stream';
 import https from 'node:https';
+import { X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isIPv4 } from 'node:net';
 
@@ -107,9 +108,27 @@ function handle(req, res) {
   }
   req.pipe(upstream);
 }
-const server = lanHost ? https.createServer({
-  cert: readFileSync(process.env.OPENPLAY_LAN_TLS_CERT),
-  key: readFileSync(process.env.OPENPLAY_LAN_TLS_KEY),
-  minVersion: 'TLSv1.2',
-}, handle) : http.createServer(handle);
+function lanCredentials() {
+  const cert = readFileSync(process.env.OPENPLAY_LAN_TLS_CERT);
+  const key = readFileSync(process.env.OPENPLAY_LAN_TLS_KEY);
+  const leaf = new X509Certificate(cert);
+  const now = Date.now();
+  if (!leaf.checkHost(new URL(`https://${lanHost}`).hostname) ||
+      now < Date.parse(leaf.validFrom) || now >= Date.parse(leaf.validTo)) {
+    throw new Error('The LAN TLS certificate must cover the configured DNS name and be currently valid.');
+  }
+  return { cert, key, minVersion: 'TLSv1.2' };
+}
+
+const server = lanHost ? https.createServer(lanCredentials(), handle) : http.createServer(handle);
+if (lanHost && process.platform !== 'win32') {
+  process.on('SIGHUP', () => {
+    try {
+      server.setSecureContext(lanCredentials());
+      console.log('LAN HTTPS certificate reloaded');
+    } catch {
+      console.error('LAN HTTPS certificate reload failed. Keeping the current certificate.');
+    }
+  });
+}
 server.listen(listenPort, bindAddress, () => console.log(lanHost ? 'LAN HTTPS gateway listening' : 'Public route guard listening on loopback'));

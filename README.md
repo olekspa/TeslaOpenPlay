@@ -100,7 +100,9 @@ OPENPLAY_APP_PORT=8787 \
 node tools/public_gateway.mjs
 ```
 
-Open the matching HTTPS URL on the car's Wi-Fi and enter the displayed PIN. It expires after ten minutes or five incorrect attempts. Keep the TLS key and pairing directory private, and start the app with `COOKIE_SECURE=true`. Use a separate pairing directory if you also operate a public proxy. Prefer a dedicated hostname so the LAN DNS record applies only to OpenPlay. A Tailscale HTTPS certificate for a dedicated machine name also works with a local DNS record for that name. Restart the LAN gateway after renewing its TLS files. [Tailscale certificate documentation](https://tailscale.com/docs/how-to/set-up-https-certificates)
+Open the matching HTTPS URL on the car's Wi-Fi and enter the displayed PIN. It expires after ten minutes or five incorrect attempts. Keep the TLS key and pairing directory private, and start the app with `COOKIE_SECURE=true`. Use a separate pairing directory if you also operate a public proxy. Prefer a dedicated hostname so the LAN DNS record applies only to OpenPlay. A Tailscale HTTPS certificate for a dedicated machine name also works with a local DNS record for that name. [Tailscale certificate documentation](https://tailscale.com/docs/how-to/set-up-https-certificates)
+
+On Unix, send `SIGHUP` to the LAN gateway process after replacing both TLS files. New connections use the renewed certificate and existing connections stay open. A failed reload leaves the previous certificate active and logs a warning. On Windows, restart the LAN gateway after renewal.
 
 If an eligible YouTube or Jellyfin stream stops delivering media or repeatedly misses frame deadlines after playback begins, OpenPlay can try 480p bandwidth saver once from the current position. Your saved preference still applies to the next video you choose.
 

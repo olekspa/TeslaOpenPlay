@@ -3,7 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -33,9 +33,13 @@ test('LAN HTTPS pairs once, isolates its cookie, and preserves same-origin app c
     const cert = path.join(dir, 'fixture.crt');
     const key = path.join(dir, 'fixture.key');
     const dns = 'openplay.example.test';
-    const generated = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-      '-subj', '/CN=' + dns, '-addext', 'subjectAltName=DNS:' + dns, '-keyout', key, '-out', cert], { timeout: 5000 });
-    assert.equal(generated.status, 0, generated.stderr?.toString());
+    function generateCertificate(name, keyPath, certPath) {
+      const generated = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=' + name, '-addext', 'subjectAltName=DNS:' + name,
+        '-keyout', keyPath, '-out', certPath], { timeout: 5000 });
+      assert.equal(generated.status, 0, generated.stderr?.toString());
+    }
+    generateCertificate(dns, key, cert);
     const pin = issuePairingPin(path.join(dir, 'pairing'));
     assert.match(pin, /^\d{5}$/);
     const pinState = JSON.parse(await readFile(path.join(dir, 'pairing', 'pin.json'), 'utf8'));
@@ -66,10 +70,10 @@ test('LAN HTTPS pairs once, isolates its cookie, and preserves same-origin app c
     t.after(async () => { child.kill(); await exited; });
     await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw new Error('LAN gateway exited during startup'); })]);
 
-    const ca = await readFile(cert);
-    function request(url, { method = 'GET', headers = {}, body } = {}) {
+    let certificateAuthority = await readFile(cert);
+    function request(url, { method = 'GET', headers = {}, body, ca = certificateAuthority } = {}) {
       return new Promise((resolve, reject) => {
-        const req = https.request({ hostname: '127.0.0.1', port, path: url, servername: dns, ca, method,
+        const req = https.request({ hostname: '127.0.0.1', port, path: url, servername: dns, ca, method, agent: false,
           headers: { host, ...headers } }, res => {
           const chunks = [];
           res.on('data', chunk => chunks.push(chunk));
@@ -100,6 +104,32 @@ test('LAN HTTPS pairs once, isolates its cookie, and preserves same-origin app c
     assert.equal((await request('/', { headers: { cookie: cookie.replace('-lan=', '=') } })).status, 303);
     assert.equal((await request('/', { headers: { cookie } })).body, 'openplay fixture');
     assert.equal(forwarded.cookie, undefined);
+
+    if (process.platform !== 'win32') {
+      const nextCert = path.join(dir, 'next.crt');
+      const nextKey = path.join(dir, 'next.key');
+      generateCertificate(dns, nextKey, nextCert);
+      await copyFile(nextCert, cert);
+      const rejected = once(child.stderr, 'data', { signal: AbortSignal.timeout(3000) });
+      assert.equal(child.kill('SIGHUP'), true);
+      assert.match(String((await rejected)[0]), /reload failed/);
+      assert.equal((await request('/', { headers: { cookie } })).status, 200);
+
+      await copyFile(nextKey, key);
+      const reloaded = once(child.stdout, 'data', { signal: AbortSignal.timeout(3000) });
+      assert.equal(child.kill('SIGHUP'), true);
+      assert.match(String((await reloaded)[0]), /certificate reloaded/);
+      certificateAuthority = await readFile(nextCert);
+      assert.equal((await request('/', { headers: { cookie } })).status, 200);
+
+      generateCertificate('wrong.example.test', nextKey, nextCert);
+      await copyFile(nextCert, cert);
+      await copyFile(nextKey, key);
+      const wrongName = once(child.stderr, 'data', { signal: AbortSignal.timeout(3000) });
+      assert.equal(child.kill('SIGHUP'), true);
+      assert.match(String((await wrongName)[0]), /reload failed/);
+      assert.equal((await request('/', { headers: { cookie } })).status, 200);
+    }
     const control = requestOrigin => request('/capture/stop', { method: 'POST', headers: {
       origin: requestOrigin, cookie, 'content-type': 'application/json',
     }, body: '{}' });
