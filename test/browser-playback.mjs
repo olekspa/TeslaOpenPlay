@@ -48,7 +48,10 @@ try {
     await pairIfNeeded(page);
     await checkDecoderOverlap(page);
     await page.close();
-    await checkDecoderRecovery(await context.newPage());
+    const decoderPage = await context.newPage();
+    await checkDecoderRecovery(decoderPage);
+    await decoderPage.close();
+    await checkArtworkScheduling(await context.newPage());
   } finally {
     await context.close();
   }
@@ -61,6 +64,46 @@ try {
     } finally {
       if (directory) await rm(directory, { recursive: true, force: true });
     }
+  }
+}
+
+async function checkArtworkScheduling(page) {
+  await page.setViewportSize({ width: 1280, height: 1800 });
+  const items = Array.from({ length: 8 }, (_, index) => ({
+    id: index.toString(16).padStart(32, 'a'), name: 'Artwork fixture ' + index, type: 'Movie', image: true,
+  }));
+  const release = Promise.withResolvers();
+  const image = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  let requests = 0;
+  await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: { libraries: [], items } }));
+  await page.route('**/api/jellyfin/playback/*', route => route.fulfill({
+    json: { streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720 },
+  }));
+  await page.route('**/api/jellyfin/poster/*', async route => {
+    requests++;
+    await release.promise;
+    await route.fulfill({ contentType: 'image/gif', body: image });
+  });
+  try {
+    await page.goto(app.href);
+    await page.locator('nav [data-tab=jellyfin]').click();
+    await page.waitForFunction(() => document.querySelectorAll('.jf-card img[src]').length >= 4);
+    assert.equal(await page.locator('.jf-card img').count(), 8);
+    assert.equal(await page.locator('.jf-card img[src]').count(), 4);
+    const priority = await page.locator('.jf-card img[src]').first().evaluate(img => img.fetchPriority);
+    assert.equal(priority, 'low');
+    await page.getByRole('button', { name: 'Artwork fixture 0' }).click();
+    await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'playing');
+    release.resolve();
+    await page.waitForFunction(() => [...document.querySelectorAll('.jf-card img')].filter(img => img.naturalWidth).length === 4);
+    assert.equal(await page.locator('.jf-card img[src]').count(), 4);
+    await page.getByRole('button', { name: 'Back to library' }).press('Space');
+    await page.waitForFunction(() => [...document.querySelectorAll('.jf-card img')].filter(img => img.naturalWidth).length === 8);
+    assert.equal(requests, 8);
+    console.log('Chrome limited artwork to four requests at once and resumed queued images after leaving theater mode.');
+  } finally {
+    release.resolve();
   }
 }
 

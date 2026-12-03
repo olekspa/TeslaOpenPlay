@@ -5,35 +5,82 @@ import { YouTubePlayback } from './player/youtube-playback.js';
 import { fetchJellyfinMedia } from './player/jellyfin-media.js';
 const $ = s => document.querySelector(s);
 const pendingArtwork = new Map();
+const nearbyArtwork = new Set();
+const activeArtwork = new Set();
+let artworkPaused = document.hidden;
 const artworkObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+  if (artworkPaused) return;
   for (const { target, isIntersecting } of entries) {
-    if (!isIntersecting || target.closest('[hidden]')) continue;
-    const load = pendingArtwork.get(target);
-    pendingArtwork.delete(target);
-    artworkObserver.unobserve(target);
-    if (target.isConnected) load?.();
+    if (isIntersecting && pendingArtwork.has(target)) nearbyArtwork.add(target);
+    else nearbyArtwork.delete(target);
   }
+  loadVisibleArtwork();
 }, { rootMargin: '120px 0px' }) : null;
+
+function loadVisibleArtwork() {
+  if (artworkPaused) return;
+  for (const image of nearbyArtwork) {
+    if (activeArtwork.size >= 4) break;
+    nearbyArtwork.delete(image);
+    if (!image.isConnected || image.closest('[hidden], [inert]')) continue;
+    const load = pendingArtwork.get(image);
+    pendingArtwork.delete(image);
+    artworkObserver.unobserve(image);
+    activeArtwork.add(image);
+    const finished = () => {
+      image.removeEventListener('load', finished);
+      image.removeEventListener('error', finished);
+      if (activeArtwork.delete(image)) loadVisibleArtwork();
+    };
+    image.addEventListener('load', finished);
+    image.addEventListener('error', finished);
+    load();
+  }
+}
 
 function loadNearbyArtwork(image, load) {
   image.alt = '';
   image.decoding = 'async';
-  if (!artworkObserver) {
-    image.loading = 'lazy';
+  image.fetchPriority = 'low';
+  if (!artworkObserver) image.loading = 'lazy';
+  if (!artworkObserver && !artworkPaused) {
     load();
     return;
   }
   pendingArtwork.set(image, load);
-  artworkObserver.observe(image);
+  if (!artworkPaused) artworkObserver.observe(image);
+}
+
+function syncArtworkActivity(hidden = document.hidden) {
+  const paused = hidden || document.body.classList.contains('theater-open');
+  if (artworkPaused === paused) return;
+  artworkPaused = paused;
+  if (paused) {
+    artworkObserver?.disconnect();
+    nearbyArtwork.clear();
+    return;
+  }
+  for (const [image, load] of pendingArtwork) {
+    if (!image.isConnected) pendingArtwork.delete(image);
+    else if (artworkObserver) artworkObserver.observe(image);
+    else {
+      pendingArtwork.delete(image);
+      load();
+    }
+  }
 }
 
 function replaceArtworkCards(container, ...children) {
-  if (artworkObserver) {
-    for (const image of container.querySelectorAll('img')) {
-      if (pendingArtwork.delete(image)) artworkObserver.unobserve(image);
+  for (const image of container.querySelectorAll('img')) {
+    nearbyArtwork.delete(image);
+    if (pendingArtwork.delete(image)) artworkObserver?.unobserve(image);
+    if (activeArtwork.delete(image)) {
+      image.removeAttribute('srcset');
+      image.removeAttribute('src');
     }
   }
   container.replaceChildren(...children);
+  loadVisibleArtwork();
 }
 $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="brandmark">◈</span><div><strong>OPENPLAY</strong></div></div><nav aria-label="Media source"><button data-tab="youtube" class="active" aria-pressed="true"><span>▶</span> YouTube</button><button data-tab="jellyfin" aria-pressed="false"><span>◉</span> Jellyfin</button></nav><span class="top-status">Enjoy while parked</span></header>
 <main>
@@ -842,11 +889,18 @@ function suspendPageActivity() {
 }
 
 document.addEventListener('visibilitychange', () => {
+  syncArtworkActivity();
   if (document.hidden) suspendPageActivity();
   else resumeVisibleBrowsing();
 });
-window.addEventListener('pagehide', suspendPageActivity);
-window.addEventListener('pageshow', resumeVisibleBrowsing);
+window.addEventListener('pagehide', () => {
+  syncArtworkActivity(true);
+  suspendPageActivity();
+});
+window.addEventListener('pageshow', () => {
+  syncArtworkActivity();
+  resumeVisibleBrowsing();
+});
 
 function addJellyfinCards(grid, items, path) {
   for (const item of items) {
@@ -1138,6 +1192,7 @@ function setTheaterMode(enabled) {
   for (const element of document.querySelectorAll('.topbar, .library-panel, footer')) {
     element.inert = enabled;
   }
+  syncArtworkActivity();
   $('#theater').textContent = enabled ? 'Back to library' : 'Expand player';
   $('#theater').setAttribute('aria-pressed', String(enabled));
   showTheaterToolbar();
