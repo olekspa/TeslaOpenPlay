@@ -34,17 +34,31 @@ test('the watchdog gives a fresh window after a hidden page or suspended timers'
   assert.equal(progress.check(12000, 0.02, true), null);
 });
 
-test('quality recovery requires sustained late frames and resets after an on-time frame', () => {
+test('quality recovery detects sustained late frames interleaved with on-time frames', () => {
   const progress = new PlaybackProgress(0, 0, 20000);
-  assert.equal(progress.recordFrame(100, true), false);
-  assert.equal(progress.recordFrame(4300, true), false, 'Sparse frames alone do not indicate a deficit');
-  assert.equal(progress.recordFrame(4400, false), false);
-  for (let at = 5000; at < 9000; at += 250) {
-    assert.equal(progress.recordFrame(at, true), false);
+  for (let frame = 0; frame < 40; frame++) {
+    assert.equal(progress.recordFrame(frame * 100, frame % 2 === 0), false);
   }
-  assert.equal(progress.recordFrame(9000, true), true);
-  assert.equal(progress.check(9200, 1, false), null);
-  assert.equal(progress.recordFrame(9250, true), false, 'Background time cannot trigger recovery');
+  assert.equal(progress.recordFrame(4000, false), true);
+});
+
+test('quality recovery ignores a brief drop burst, low sample counts and suspended playback', () => {
+  const progress = new PlaybackProgress(0, 0, 20000);
+  for (let frame = 0; frame < 60; frame++) {
+    assert.equal(progress.recordFrame(frame * 100, frame < 18), false);
+  }
+  for (let at = 6000; at <= 14000; at += 1000) {
+    assert.equal(progress.recordFrame(at, true), false, 'Sparse samples do not justify reducing quality');
+  }
+
+  const suspended = new PlaybackProgress(0, 0, 20000);
+  for (let at = 0; at <= 3000; at += 100) {
+    assert.equal(suspended.recordFrame(at, true), false);
+  }
+  assert.equal(suspended.recordFrame(3100, true, false), false);
+  assert.equal(suspended.recordFrame(4100, true), false, 'Hidden playback clears earlier drops');
+  assert.equal(suspended.check(9000, 1, true), null);
+  assert.equal(suspended.recordFrame(9000, true), false, 'Suspended timers clear earlier drops');
 });
 
 test('paused seeks update the position without opening media, and seeking to the end completes it', async () => {

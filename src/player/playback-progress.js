@@ -1,3 +1,5 @@
+const qualityWindowMs = 2000;
+
 // Check only foreground playback. A delayed timer tick can follow background
 // throttling or system sleep, so give the player a fresh window in that case.
 export class PlaybackProgress {
@@ -6,8 +8,7 @@ export class PlaybackProgress {
     this.lastCheck = this.clockAdvanced = now;
     this.clock = clock;
     this.pending = new Map();
-    this.lateFrameSince = undefined;
-    this.consecutiveLateFrames = 0;
+    this.resetFrameQuality();
   }
 
   check(now, clock, visible) {
@@ -20,7 +21,7 @@ export class PlaybackProgress {
     }
     if (reset) {
       for (const track of this.pending.keys()) this.pending.set(track, now);
-      this.recordFrame(now, false);
+      this.resetFrameQuality();
       return null;
     }
     for (const [track, since] of this.pending) {
@@ -29,17 +30,37 @@ export class PlaybackProgress {
     return now - this.clockAdvanced >= this.timeoutMs ? 'clock' : null;
   }
 
-  recordFrame(now, late) {
-    if (!late) {
-      this.lateFrameSince = undefined;
-      this.consecutiveLateFrames = 0;
+  resetFrameQuality() {
+    this.qualityWindowStarted = undefined;
+    this.lastFrameAt = undefined;
+    this.poorWindows = 0;
+  }
+
+  recordFrame(now, late, visible = true) {
+    if (!visible) {
+      this.resetFrameQuality();
       return false;
     }
-    this.lateFrameSince ??= now;
-    this.consecutiveLateFrames++;
-    // Several seconds of missed presentation deadlines indicate a recurring
-    // throughput or decode deficit. A brief burst should not change quality.
-    return this.consecutiveLateFrames >= 8 && now - this.lateFrameSince >= 4000;
+    if (this.lastFrameAt !== undefined && now - this.lastFrameAt > qualityWindowMs) this.resetFrameQuality();
+    this.lastFrameAt = now;
+
+    let recover = false;
+    if (this.qualityWindowStarted !== undefined && now - this.qualityWindowStarted >= qualityWindowMs) {
+      // Two busy windows distinguish a recurring deficit from a short burst.
+      const poor = this.lateFrames >= 4 && this.lateFrames * 3 >= this.frameCount;
+      this.poorWindows = poor ? this.poorWindows + 1 : 0;
+      recover = this.poorWindows >= 2;
+      this.qualityWindowStarted = undefined;
+    }
+    if (this.qualityWindowStarted === undefined) {
+      if (!late && !this.poorWindows) return false;
+      this.qualityWindowStarted = now;
+      this.frameCount = 0;
+      this.lateFrames = 0;
+    }
+    ++this.frameCount;
+    if (late) ++this.lateFrames;
+    return recover;
   }
 
   async *read(track, first, iterator, onWait) {

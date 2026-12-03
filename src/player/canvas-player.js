@@ -261,7 +261,7 @@ export class CanvasPlayer {
           }
         }
         this.position = time;
-        if (options.adaptOnLateFrames && progress.recordFrame(now, late && !globalThis.document?.hidden)) {
+        if (options.adaptOnLateFrames && progress.recordFrame(now, late, !globalThis.document?.hidden)) {
           throw Object.assign(new Error('Video could not keep up with the playback clock.'), {
             code: 'PLAYBACK_MEDIA_STALLED',
           });
