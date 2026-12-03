@@ -127,6 +127,7 @@ async function checkDecoderOverlap(page) {
   const scripts = new Set();
   const grant = 'a'.repeat(32);
   const releaseRequests = [];
+  const openings = [];
   await page.route('**/api/jellyfin/release', route => {
     releaseRequests.push(route.request().postDataJSON().grant);
     return releaseRequests.length === 1 ?
@@ -144,8 +145,11 @@ async function checkDecoderOverlap(page) {
   const heldLookup = new Promise(resolve => { releaseLookup = resolve; });
   await page.route('**/api/jellyfin/playback/*', async route => {
     await heldLookup;
+    const saver = new URL(route.request().url()).searchParams.get('quality') === '480';
+    openings.push({ saver, releases: releaseRequests.length });
     await route.fulfill({ json: {
-      streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720, grant,
+      streamUrl: `/assets/openplay-check-${saver ? 480 : 720}.m3u8`, duration: 60,
+      sourceIndex: 0, sourceHeight: saver ? 480 : 720, grant,
     } }).catch(() => {});
   });
   try {
@@ -170,6 +174,28 @@ async function checkDecoderOverlap(page) {
     await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'playing');
     assert.deepEqual(releaseRequests, [grant, grant]);
     console.log('Chrome retried Jellyfin cleanup before starting the next playback.');
+    await page.setViewportSize({ width: 390, height: 620 });
+    await page.goto(app.href);
+    await page.locator('#playback-quality').selectOption('720p30');
+    await page.locator('nav [data-tab=jellyfin]').click();
+    await card.click();
+    const lowerQuality = page.getByRole('button', { name: 'Switch to 480p' });
+    await page.waitForFunction(() => Number(document.querySelector('#seek').value) >= 45);
+    const beforeSwitch = Number(await page.locator('#seek').inputValue());
+    assert.ok(await lowerQuality.evaluate(button => {
+      const { height, width, right, top } = button.getBoundingClientRect();
+      const back = document.querySelector('#theater').getBoundingClientRect();
+      return height >= 44 && width >= 44 && right <= innerWidth &&
+        back.right <= innerWidth && back.top === top;
+    }));
+    await lowerQuality.press('Space');
+    await page.waitForFunction(() => document.querySelector('#playback-resolution').textContent === '854 × 480');
+    assert.equal(openings.at(-1).saver, true);
+    assert.equal(openings.at(-1).releases, 3);
+    assert.ok(Number(await page.locator('#seek').inputValue()) >= beforeSwitch - 1);
+    assert.equal(await page.locator('#playback-quality').inputValue(), '720p30');
+    assert.equal(await lowerQuality.isVisible(), false);
+    console.log('Chrome switched Jellyfin playback to 480p from the current position and kept the saved 720p preference.');
   } finally {
     releaseLookup();
   }
@@ -196,6 +222,7 @@ async function checkPlayback(page, { quality, width, height }) {
     const draws = Number(document.querySelector('[data-metric=framesDrawn]').textContent);
     return state === 'playing' && canvas.width === width && canvas.height === height && draws >= 45;
   }, { width, height }, { timeout: 20_000 });
+  assert.equal(await page.getByRole('button', { name: 'Switch to 480p' }).isVisible(), false);
   assert.deepEqual([...new Set(manifests)], [`/assets/openplay-check-${height}.m3u8`]);
   assert.match(await page.locator('[data-metric=audioAhead]').textContent(), /Web Audio/);
   assert.equal(await resolution.textContent(), `${width} × ${height}`);

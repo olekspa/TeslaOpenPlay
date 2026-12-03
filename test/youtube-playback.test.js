@@ -83,6 +83,13 @@ test('bandwidth saver reaches both direct lookup and Firefox fallback', async ()
   assert.ok(calls.some(call => call[0] === 'capture:start' && call[1] === '480p30'));
 });
 
+test('reopening direct YouTube at 480p keeps the requested position', async () => {
+  const { playback, calls } = fixture();
+  await playback.select(first, { quality: '480p30', position: 27.5 });
+  assert.ok(calls.some(call => call[0] === 'resolve' && call[1] === first.id + '?quality=480'));
+  assert.equal(calls.find(call => call[0] === 'begin')[2].startAt, 27.5);
+});
+
 test('separate YouTube audio starts with native browser output', async () => {
   const { playback, calls } = fixture({
     resolve: () => ({ streamUrl: '/video', audioUrl: '/audio', duration: 100 }),

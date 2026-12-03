@@ -111,6 +111,12 @@ let theaterReturnFocus;
 const seekControl = $('#seek');
 const timeLabel = $('#time');
 const resolutionLabel = $('#playback-resolution');
+const lowerQualityButton = document.createElement('button');
+lowerQualityButton.type = 'button';
+lowerQualityButton.className = 'stop quality-action';
+lowerQualityButton.textContent = 'Switch to 480p';
+lowerQualityButton.hidden = true;
+$('#theater').before(lowerQualityButton);
 const screenEmpty = $('#screen-empty');
 const diagnosticsPanel = $('#playback-diagnostics');
 const diagnosticFields = Object.fromEntries([...diagnosticsPanel.querySelectorAll('[data-metric]')]
@@ -160,6 +166,7 @@ const player = new CanvasPlayer($('canvas'), {
       resolutionLabel.hidden = true;
       resolutionLabel.textContent = '';
     }
+    updateQualityControl();
     seekControl.disabled = !player.url || !player.duration || Boolean(player.options?.live);
     if (state === 'loading') {
       reportText.hidden = true;
@@ -179,6 +186,7 @@ const player = new CanvasPlayer($('canvas'), {
   onVideoSize(width, height) {
     resolutionLabel.hidden = false;
     resolutionLabel.textContent = `${width} × ${height}`;
+    updateQualityControl();
   },
   onTime: updateTimeline,
   onError(error) {
@@ -191,6 +199,11 @@ const player = new CanvasPlayer($('canvas'), {
     message('Sponsor skip did not load. Resuming with sponsor skipping off.');
   },
 });
+
+function updateQualityControl() {
+  lowerQualityButton.hidden = playbackState !== 'playing' || resolutionLabel.hidden ||
+    !player.options?.adaptOnLateFrames || player.canvas.height <= 480;
+}
 
 function updateTimeline(time, duration) {
   const live = Boolean(player.options?.live);
@@ -492,6 +505,21 @@ async function playYouTube(item, options) {
     skipSponsors: $('#skip-sponsors').checked, quality: qualitySelect.value, ...options, previousRelease,
   });
 }
+
+lowerQualityButton.onclick = async () => {
+  lowerQualityButton.hidden = true;
+  const position = player.position;
+  try {
+    if (jellyfinItem) {
+      await playJellyfin(jellyfinItem, position, { ...jellyfinResume, bandwidthSaver: true });
+    } else if (youtube.mode === 'direct' && youtube.session) {
+      await playYouTube(youtube.session.item, { quality: '480p30', position, firefox: false });
+    }
+  } catch (error) {
+    updateQualityControl();
+    message(error.message);
+  }
+};
 
 $('#play-firefox').onclick = () => {
   const item = youtube.session?.item;

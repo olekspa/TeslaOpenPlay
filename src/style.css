@@ -471,6 +471,7 @@ body.theater-open .playback-preference { visibility: hidden; }
 .player-toolbar .controls .round { flex: none; }
 .player-toolbar .player-source-controls button { min-height: 44px; }
 .controls .stop { min-height: 44px !important; }
+.controls .quality-action { color: #f1d3ab; border-color: #816f58; }
 
 @keyframes opening-media { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) {
@@ -481,6 +482,7 @@ body.theater-open .playback-preference { visibility: hidden; }
 }
 @media (max-width: 500px) {
   .playback-timeline { gap: 8px; }
+  .player-toolbar .controls .stop { min-width: 44px; padding-inline: 12px; }
   #time { font-size: 12px; }
   #playback-diagnostics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

@@ -110,7 +110,7 @@ export class YouTubePlayback {
         }
         session.deadline = Date.now() + DIRECT_START_MS;
         session.sponsors = skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
-        await this.openDirectOrCapture(session, 0);
+        await this.openDirectOrCapture(session, position);
       } catch (error) {
         await this.reportFailure(session, error);
       }

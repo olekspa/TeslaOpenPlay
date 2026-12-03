@@ -104,6 +104,8 @@ Open the matching HTTPS URL on the car's Wi-Fi and enter the displayed PIN. It e
 
 If an eligible YouTube or Jellyfin stream stops delivering media after playback begins, OpenPlay can try 480p bandwidth saver once from the current position. Your saved preference still applies to the next video you choose.
 
+During eligible Jellyfin or direct YouTube playback above 480p, use **Switch to 480p** in the player controls to reopen the current video near the same position. This leaves your saved quality preference in place for the next video.
+
 ### Optional playback check
 
 To include the check in a Docker image, build and run the `playback-check` target.
