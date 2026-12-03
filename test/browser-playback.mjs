@@ -68,6 +68,7 @@ async function checkDecoderRecovery(page) {
   await page.addInitScript(() => {
     const NativeDecoder = window.VideoDecoder;
     window.injectedDecoderError = null;
+    window.requestedDecoderPreferences = [];
     window.VideoDecoder = class extends NativeDecoder {
       constructor(init) {
         let preference;
@@ -84,17 +85,33 @@ async function checkDecoderRecovery(page) {
 
       configure(config) {
         this.recordPreference(config.hardwareAcceleration);
-        super.configure(config);
+        window.requestedDecoderPreferences.push(config.hardwareAcceleration);
+        // Keep the injected failure independent of GPU availability on the CI host.
+        super.configure({ ...config, hardwareAcceleration: 'no-preference' });
       }
     };
   });
   await page.goto(app.href);
   await page.locator('#playback-quality').selectOption('720p30');
   await page.getByRole('button', { name: 'Run playback check' }).click();
-  await page.waitForFunction(() => window.injectedDecoderError > 0 &&
-    document.querySelector('[data-metric=decoder]').textContent === 'Browser default after decoder error' &&
-    document.querySelector('.player-panel').dataset.state === 'playing' &&
-    Number(document.querySelector('[data-metric=framesDrawn]').textContent) >= 15);
+  try {
+    await page.waitForFunction(() => window.injectedDecoderError > 0 &&
+      document.querySelector('[data-metric=decoder]').textContent === 'Browser default after decoder error' &&
+      document.querySelector('.player-panel').dataset.state === 'playing' &&
+      Number(document.querySelector('[data-metric=framesDrawn]').textContent) >= 15, null, { timeout: 15_000 });
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      requested: window.requestedDecoderPreferences, injectedAt: window.injectedDecoderError,
+      decoder: document.querySelector('[data-metric=decoder]').textContent,
+      frames: document.querySelector('[data-metric=framesDrawn]').textContent,
+      playback: document.querySelector('.player-panel').dataset.state,
+      message: document.querySelector('#message').textContent,
+    }));
+    throw new Error('Decoder recovery did not complete. ' + JSON.stringify(state), { cause: error });
+  }
+  const preferences = await page.evaluate(() => window.requestedDecoderPreferences);
+  assert.ok(preferences.includes('prefer-hardware'));
+  assert.ok(preferences.lastIndexOf('no-preference') > preferences.indexOf('prefer-hardware'));
   const position = Number(await page.locator('#seek').inputValue());
   assert.ok(position >= await page.evaluate(() => window.injectedDecoderError));
   assert.equal(await page.locator('#playback-resolution').textContent(), '1280 × 720');
