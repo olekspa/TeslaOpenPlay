@@ -74,6 +74,7 @@ export class CanvasPlayer {
     const metrics = this.metrics = {
       openedAt: performance.now(), firstFrameMs: null, frameWaitMaxMs: null,
       lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0,
+      drawIntervals: 0, drawElapsedMs: 0,
       framesDrawn: 0, lateFrames: 0, width: 0, height: 0, audioEnd: null, audioOutput: null,
       hardwareAcceleration,
     };
@@ -264,6 +265,7 @@ export class CanvasPlayer {
       const nativeAudioEnd = options.browserAudio && Number.isFinite(audio.duration) ? audio.duration : 0;
       await this.waitForClock(clock, Math.max(base + frameEnd - start, audioEnd ?? 0, nativeAudioEnd), generation);
       if (generation !== this.generation) return;
+      this.recordFrameGap(performance.now(), true);
       ++this.generation;
       this.playing = false;
       this.ended = true;
@@ -326,6 +328,8 @@ export class CanvasPlayer {
     if (metrics.lastDrawAt != null) {
       const gap = now - metrics.lastDrawAt;
       if (!closing || gap >= longFrameGapMs) {
+        metrics.drawElapsedMs += gap;
+        if (!closing) metrics.drawIntervals++;
         metrics.longestFrameGapMs = Math.max(metrics.longestFrameGapMs ?? 0, gap);
         if (gap >= longFrameGapMs) metrics.longFrameGaps++;
       }
@@ -335,9 +339,11 @@ export class CanvasPlayer {
   getDiagnostics(now = performance.now()) {
     if (!this.metrics) return null;
     const { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioEnd, audioOutput, hardwareAcceleration,
-      lastDrawAt, longestFrameGapMs, longFrameGaps } = this.metrics;
+      lastDrawAt, longestFrameGapMs, longFrameGaps, drawElapsedMs, drawIntervals } = this.metrics;
     const currentGap = this.playing && !globalThis.document?.hidden && lastDrawAt != null ? now - lastDrawAt : 0;
     const gapInProgress = currentGap >= longFrameGapMs;
+    const drawWindowMs = drawElapsedMs + (gapInProgress ? currentGap : 0);
+    const drawFps = drawWindowMs >= 1000 ? drawIntervals * 1000 / drawWindowMs : null;
     let audioAheadMs = null;
     if (this.audio && audioEnd !== null) {
       audioAheadMs = Math.max(0, (audioEnd - this.audio.currentTime) * 1000);
@@ -351,7 +357,7 @@ export class CanvasPlayer {
         }
       }
     }
-    return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, width, height, audioAheadMs, audioOutput, hardwareAcceleration,
+    return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, drawWindowMs, drawFps, width, height, audioAheadMs, audioOutput, hardwareAcceleration,
       longestFrameGapMs: gapInProgress ? Math.max(longestFrameGapMs ?? 0, currentGap) : longestFrameGapMs,
       longFrameGaps: longFrameGaps + Number(gapInProgress) };
   }

@@ -346,6 +346,8 @@ async function checkPlayback(page, { quality, width, height }) {
   assert.ok(copied.includes(`Canvas resolution: ${width} × ${height}`));
   assert.ok(copied.includes(`Longest gap between draws: ${gap}`));
   assert.match(copied, /Draw gaps of 250 ms or more: \d+/);
+  assert.match(copied, /Average canvas draw rate: [1-9]\d?\.\d fps/);
+  assert.match(copied, /Measured playback time: [1-9]\d?\.\d s/);
   assert.doesNotMatch(copied, /https?:\/\/|openplay-check-/);
   await page.locator('#stop').press('Space');
   await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'stopped');

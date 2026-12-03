@@ -123,6 +123,8 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <div><dt>Decoder preference</dt><dd data-metric="decoder">—</dd></div>
     <div><dt>Frames drawn</dt><dd data-metric="framesDrawn">—</dd></div>
     <div><dt>Late frames skipped</dt><dd data-metric="lateFrames">—</dd></div>
+    <div><dt>Average canvas draw rate</dt><dd data-metric="drawRate">—</dd></div>
+    <div><dt>Measured playback time</dt><dd data-metric="drawWindow">—</dd></div>
     <div><dt>Longest gap between draws</dt><dd data-metric="longestFrameGap">—</dd></div>
     <div><dt>Draw gaps of 250 ms or more</dt><dd data-metric="longFrameGaps">—</dd></div>
     <div><dt>Longest subsequent frame wait</dt><dd data-metric="frameWait">—</dd></div>
@@ -283,6 +285,8 @@ function renderDiagnostics() {
       stats?.hardwareAcceleration === 'no-preference' ? 'Browser default after decoder error' : '—',
     framesDrawn: stats?.framesDrawn ?? '—',
     lateFrames: stats?.lateFrames ?? '—',
+    drawRate: stats?.drawFps == null ? '—' : `${stats.drawFps.toFixed(1)} fps`,
+    drawWindow: stats?.drawWindowMs > 0 ? `${(stats.drawWindowMs / 1000).toFixed(1)} s` : '—',
     longestFrameGap: ms(stats?.longestFrameGapMs),
     longFrameGaps: stats?.width ? stats.longFrameGaps : '—',
     frameWait: ms(stats?.frameWaitMaxMs),

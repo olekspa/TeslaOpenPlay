@@ -8,6 +8,7 @@ test('playback diagnostics expose timing and scheduled audio, without retaining 
   player.metrics = {
     firstFrameMs: 425, frameWaitMaxMs: 18, framesDrawn: 8, lateFrames: 2,
     lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0,
+    drawElapsedMs: 2000, drawIntervals: 7,
     width: 640, height: 360, audioEnd: 12, audioOutput: 'Web Audio', hardwareAcceleration: 'prefer-hardware',
   };
   player.url = '/media/private';
@@ -16,6 +17,7 @@ test('playback diagnostics expose timing and scheduled audio, without retaining 
   assert.deepEqual(stats, {
     firstFrameMs: 425, frameWaitMaxMs: 18, framesDrawn: 8, lateFrames: 2,
     longestFrameGapMs: null, longFrameGaps: 0,
+    drawWindowMs: 2000, drawFps: 3.5,
     width: 640, height: 360, audioAheadMs: 500, audioOutput: 'Web Audio', hardwareAcceleration: 'prefer-hardware',
   });
   stats.framesDrawn = 0;
@@ -27,7 +29,7 @@ test('playback diagnostics expose timing and scheduled audio, without retaining 
 test('canvas gap diagnostics include an in-progress gap and stop counting when playback stops', async () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
   const now = performance.now();
-  player.metrics = { lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0 };
+  player.metrics = { lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0, drawElapsedMs: 0, drawIntervals: 0 };
   player.url = '/playback-check';
   player.playing = true;
   player.recordFrameGap(now - 900);
@@ -40,6 +42,23 @@ test('canvas gap diagnostics include an in-progress gap and stop counting when p
   const paused = player.getDiagnostics(now + 10000);
   assert.equal(paused.longFrameGaps, 2);
   assert.equal(Math.round(paused.longestFrameGapMs), 517);
+});
+
+test('canvas draw rate includes stalls and freezes when playback stops', () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  player.metrics = { lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0, drawElapsedMs: 0, drawIntervals: 0 };
+  player.playing = true;
+  player.recordFrameGap(0);
+  assert.equal(player.getDiagnostics(750).drawFps, null);
+  for (let frame = 1; frame <= 60; frame++) player.recordFrameGap(frame * 100 / 3);
+  assert.equal(player.getDiagnostics(2000).drawWindowMs, 2000);
+  assert.equal(player.getDiagnostics(2000).drawFps, 30);
+  assert.equal(player.getDiagnostics(3000).drawWindowMs, 3000);
+  assert.equal(player.getDiagnostics(3000).drawFps, 20);
+  player.recordFrameGap(3000, true);
+  player.playing = false;
+  assert.equal(player.getDiagnostics(10_000).drawWindowMs, 3000);
+  assert.equal(player.getDiagnostics(10_000).drawFps, 20);
 });
 
 test('audio is prepared synchronously on selection and released on stop', async t => {
