@@ -28,6 +28,8 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   let playbackCount = 0;
   let playbackDevice;
   const stopped = [];
+  const firstStopStarted = Promise.withResolvers();
+  const failFirstStop = Promise.withResolvers();
   const playId = sequence => String(sequence).padStart(32, '0');
   const slowSegmentStarted = Promise.withResolvers();
   const slowSegmentClosed = Promise.withResolvers();
@@ -56,6 +58,12 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       assert.equal(req.method, 'DELETE');
       assert.match(req.headers.authorization, /test-secret/);
       stopped.push(Object.fromEntries(new URL(req.url, 'http://localhost').searchParams));
+      if (stopped.length === 1) {
+        firstStopStarted.resolve();
+        await failFirstStop.promise;
+        res.writeHead(503);
+        return res.end();
+      }
       res.writeHead(204);
       return res.end();
     }
@@ -268,8 +276,8 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   assert.match(map,/^\/jf\/hls\//);
   assert.match(segment,/^\/jf\/hls\//);
   assert.equal(await (await fetch(base+segment,{headers:{cookie}})).text(),'segment');
-  const release = (grant, headers = {}) => fetch(base+'/api/jellyfin/release', {
-    method:'POST', headers:{'content-type':'application/json', ...headers}, body:JSON.stringify({grant}),
+  const release = (grant, headers = {}, signal) => fetch(base+'/api/jellyfin/release', {
+    method:'POST', headers:{'content-type':'application/json', ...headers}, body:JSON.stringify({grant}), signal,
   });
   assert.notEqual(converted.grant, playId(1));
   assert.equal((await release(converted.grant)).status,401);
@@ -279,15 +287,28 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   assert.deepEqual(stopped,[]);
   const inFlight = fetch(base+slowSegment,{headers:{cookie},signal:AbortSignal.timeout(5000)});
   await slowSegmentStarted.promise;
+  const firstRelease = release(converted.grant, {cookie});
+  try {
+    await firstStopStarted.promise;
+    assert.equal((await inFlight).status, 410);
+    await slowSegmentClosed.promise;
+    assert.equal((await fetch(base+segment, {headers:{cookie}})).status, 404);
+    await assert.rejects(release(converted.grant, {cookie}, AbortSignal.timeout(200)), { name: 'TimeoutError' });
+    assert.equal(stopped.length, 1);
+  } finally {
+    failFirstStop.resolve();
+    const response = await firstRelease;
+    assert.equal(response.status, 502);
+    await response.body.cancel();
+  }
   assert.equal((await release(converted.grant,{cookie})).status,200);
-  assert.equal((await inFlight).status,410);
-  await slowSegmentClosed.promise;
-  assert.deepEqual(stopped,[{deviceId:playbackDevice,playSessionId:playId(1)}]);
+  const encoding = {deviceId:playbackDevice,playSessionId:playId(1)};
+  assert.deepEqual(stopped,[encoding, encoding]);
   assert.equal((await fetch(base+segment,{headers:{cookie} })).status,404);
   assert.equal((await release(converted.grant,{cookie})).status,200);
   assert.equal((await release(info.grant,{cookie})).status,200);
   assert.equal((await fetch(base+info.streamUrl,{headers:{cookie} })).status,404);
-  assert.equal(stopped.length,1);
+  assert.equal(stopped.length,2);
   const opus = await (await fetch(base+'/api/jellyfin/playback/'+transcodeId+'?conversion=opus',{headers:{cookie}})).json();
   assert.equal(opus.serverTranscoding,true);
   assert.equal((await fetch(base+'/jf/Users',{headers:{cookie}})).status,403);

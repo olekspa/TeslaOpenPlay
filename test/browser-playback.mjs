@@ -125,6 +125,14 @@ async function startLanGateway() {
 
 async function checkDecoderOverlap(page) {
   const scripts = new Set();
+  const grant = 'a'.repeat(32);
+  const releaseRequests = [];
+  await page.route('**/api/jellyfin/release', route => {
+    releaseRequests.push(route.request().postDataJSON().grant);
+    return releaseRequests.length === 1 ?
+      route.fulfill({ status: 502, json: { error: 'Jellyfin cleanup was not confirmed.' } }) :
+      route.fulfill({ json: { ok: true } });
+  });
   page.on('request', request => {
     if (request.resourceType() === 'script') scripts.add(request.url());
   });
@@ -137,7 +145,7 @@ async function checkDecoderOverlap(page) {
   await page.route('**/api/jellyfin/playback/*', async route => {
     await heldLookup;
     await route.fulfill({ json: {
-      streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720,
+      streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720, grant,
     } }).catch(() => {});
   });
   try {
@@ -154,6 +162,14 @@ async function checkDecoderOverlap(page) {
     await page.waitForFunction(() => document.querySelector('#playback-resolution').textContent === '1280 × 720',
       null, { timeout: 20_000 });
     console.log('Chrome requested the cold decoder bundle while Jellyfin was still choosing the stream.');
+    await page.locator('#stop').press('Space');
+    await page.getByText('Jellyfin cleanup was not confirmed.', { exact: true }).waitFor({ timeout: 8000 });
+    const retried = page.waitForResponse(response => response.url().endsWith('/api/jellyfin/release') && response.ok());
+    await page.getByRole('button', { name: 'Run playback check' }).click();
+    await retried;
+    await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'playing');
+    assert.deepEqual(releaseRequests, [grant, grant]);
+    console.log('Chrome retried Jellyfin cleanup before starting the next playback.');
   } finally {
     releaseLookup();
   }

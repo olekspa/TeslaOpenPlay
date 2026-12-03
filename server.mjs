@@ -184,20 +184,33 @@ async function stopEncoding(query, authorization) {
 async function releaseMedia(session, key) {
   const grant = session.media.get(key);
   if (!grant) return;
-  session.media.delete(key);
+  if (grant.release) return grant.release;
   grant.controller.abort();
-  if (!grant.started) return;
-  if (!grant.playSessionId) throw new Error('Jellyfin did not supply a playback session ID.');
-  if (encodingStops.length >= 128) throw new Error('The encoding cleanup queue is full.');
+  if (!grant.started) {
+    session.media.delete(key);
+    return;
+  }
+  if (encodingStops.length >= 128) {
+    grant.retryAt = Date.now() + 30_000;
+    throw new Error('The encoding cleanup queue is full.');
+  }
   const query = new URLSearchParams({ deviceId: session.deviceId, playSessionId: grant.playSessionId });
   const pending = new Promise((resolve, reject) => {
     encodingStops.push({ query, authorization: authHeader(session), resolve, reject });
     drainEncodingStops();
   });
-  pendingEncodingStops.add(pending);
-  const remove = () => pendingEncodingStops.delete(pending);
-  void pending.then(remove, remove);
-  return pending;
+  grant.release = pending.then(() => {
+    session.media.delete(key);
+  }, error => {
+    grant.release = undefined;
+    grant.retryAt = Date.now() + 30_000;
+    throw error;
+  });
+  const release = grant.release;
+  pendingEncodingStops.add(release);
+  const remove = () => pendingEncodingStops.delete(release);
+  void release.then(remove, remove);
+  return release;
 }
 
 const sessionSweep = setInterval(() => {
@@ -205,7 +218,9 @@ const sessionSweep = setInterval(() => {
   for (const [id, session] of sessions) {
     if (session.expires <= now) revokeSession(id);
     else for (const [key, grant] of session.media) {
-      if (grant.activeReads === 0 && now - grant.idleSince >= mediaIdleMs) {
+      const expired = grant.controller.signal.aborted ? now >= (grant.retryAt ?? 0) :
+        grant.activeReads === 0 && now - grant.idleSince >= mediaIdleMs;
+      if (!grant.release && expired) {
         void releaseMedia(session, key).catch(() => {});
       }
     }
@@ -509,6 +524,8 @@ async function route(req, res) {
             deviceId: session.deviceId, playSessionId: data.PlaySessionId, quality: limits,
             encodeVideo: Boolean(conversion || bandwidthSaver || !fits(source)),
           });
+          // Jellyfin needs this identity to stop only this stream's encoder.
+          if (!hls.play.playSessionId) hls = undefined;
         } catch {
           if (!direct) continue;
         }
@@ -521,7 +538,12 @@ async function route(req, res) {
         sourceHeight: source.MediaStreams?.find(stream => stream.Type === 'Video')?.Height,
         sourceBitrate: source.Bitrate,
       };
-      if (session.media.size >= 32) void releaseMedia(session, session.media.keys().next().value).catch(() => {});
+      if (session.media.size >= 32) {
+        void releaseMedia(session, session.media.keys().next().value).catch(() => {});
+        if (session.media.size >= 32) {
+          return send(res, 503, { error: 'Waiting for Jellyfin to release an earlier stream. Try again.' }, { 'retry-after': '3' });
+        }
+      }
       const grant = { controller: new AbortController(), activeReads: 0, idleSince: Date.now() };
       if (hls) {
         session.media.set(key, { ...hls.play, ...grant });
@@ -606,7 +628,7 @@ async function route(req, res) {
     if (!['GET', 'HEAD'].includes(req.method) || (!hls && !/^Videos\/[\da-f-]{8,}\/stream$/i.test(upstreamPath))) return send(res, 403, { error: 'Unsupported media request.' });
     const stream = session.media.get(hls?.[1] || url.searchParams.get('play'));
     const streamUrl = hls ? stream?.resources?.get(hls[2]) : stream?.path === '/' + upstreamPath ? stream.url : null;
-    if (!streamUrl) return send(res, 404, { error: 'Open this item again to start its playback session.' });
+    if (!streamUrl || stream.controller.signal.aborted) return send(res, 404, { error: 'Open this item again to start its playback session.' });
     const playlist = hls?.[2].endsWith('.m3u8');
     const headers = { 'Authorization': authHeader(session) };
     for (const key of ['range', 'if-range', 'accept', 'content-type']) if (!playlist && req.headers[key]) headers[key] = req.headers[key];

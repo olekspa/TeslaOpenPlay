@@ -100,6 +100,7 @@ let jellyfinLookup;
 let jellyfinWaitTimer;
 let jellyfinGrant;
 let jellyfinRelease;
+const unreleasedJellyfinGrants = new Set();
 let jellyfinItem;
 let jellyfinResume;
 let jellyfinAuthRevision = 0;
@@ -625,7 +626,7 @@ async function playJellyfin(item, startAt = 0, resume) {
     if (conversion) wait('Requesting ' + conversion.toUpperCase() + ' audio from Jellyfin');
     else if (source) wait('Trying another Jellyfin source');
     try {
-      await jellyfinRelease;
+      await releaseJellyfinGrant();
       if (request !== playbackRequest) return;
       const query = new URLSearchParams({ source });
       if (conversion) query.set('conversion', conversion);
@@ -740,13 +741,25 @@ function cancelJellyfinWait() {
 }
 
 function releaseJellyfinGrant(grant) {
-  if (!grant) return jellyfinRelease ?? Promise.resolve();
-  const release = () => jellyfinPost('release', { grant }, { keepalive: true, signal: AbortSignal.timeout(15_000) });
-  const pending = jellyfinRelease ? jellyfinRelease.then(release, release) : release();
-  jellyfinRelease = pending;
-  const clear = () => { if (jellyfinRelease === pending) jellyfinRelease = undefined; };
-  void pending.then(clear, clear);
-  return pending;
+  if (grant) unreleasedJellyfinGrants.add(grant);
+  if (jellyfinRelease) return jellyfinRelease;
+  if (!unreleasedJellyfinGrants.size) return Promise.resolve();
+  jellyfinRelease = (async () => {
+    try {
+      for (const pendingGrant of unreleasedJellyfinGrants) {
+        try {
+          await jellyfinPost('release', { grant: pendingGrant }, { keepalive: true, signal: AbortSignal.timeout(15_000) });
+        } catch (error) {
+          // Revoking the Jellyfin sign-in also revokes all of its stream grants.
+          if (error.status !== 401 || error.message !== 'Sign in to Jellyfin.') throw error;
+        }
+        unreleasedJellyfinGrants.delete(pendingGrant);
+      }
+    } finally {
+      jellyfinRelease = undefined;
+    }
+  })();
+  return jellyfinRelease;
 }
 
 function releaseJellyfin() {
