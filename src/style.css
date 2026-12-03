@@ -482,7 +482,8 @@ body.theater-open .playback-preference { visibility: hidden; }
 }
 @media (max-width: 500px) {
   .playback-timeline { gap: 8px; }
-  .player-toolbar .controls .stop { min-width: 44px; padding-inline: 12px; }
+  .player-toolbar .controls { gap: 8px; }
+  .player-toolbar .controls .stop { min-width: 44px; padding-inline: 10px; }
   #time { font-size: 12px; }
   #playback-diagnostics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

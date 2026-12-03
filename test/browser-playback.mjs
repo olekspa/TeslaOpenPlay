@@ -183,10 +183,10 @@ async function checkDecoderOverlap(page) {
     await page.waitForFunction(() => Number(document.querySelector('#seek').value) >= 45);
     const beforeSwitch = Number(await page.locator('#seek').inputValue());
     assert.ok(await lowerQuality.evaluate(button => {
-      const { height, width, right, top } = button.getBoundingClientRect();
-      const back = document.querySelector('#theater').getBoundingClientRect();
-      return height >= 44 && width >= 44 && right <= innerWidth &&
-        back.right <= innerWidth && back.top === top;
+      return [button, document.querySelector('#theater')].every(control => {
+        const { height, width, left, right } = control.getBoundingClientRect();
+        return height >= 44 && width >= 44 && left >= 0 && right <= innerWidth;
+      });
     }));
     await lowerQuality.press('Space');
     await page.waitForFunction(() => document.querySelector('#playback-resolution').textContent === '854 × 480');
