@@ -1,5 +1,6 @@
 /** Route guard for an authenticated proxy or an explicitly configured LAN TLS listener. */
 import http from 'node:http';
+import { pipeline } from 'node:stream';
 import https from 'node:https';
 import { readFileSync } from 'node:fs';
 import { isIPv4 } from 'node:net';
@@ -77,14 +78,28 @@ function handle(req, res) {
   if (req.method === 'POST') headers.origin=`http://127.0.0.1:${appPort}`;
   const jellyfinPlayback = jellyfinMedia.test(url.pathname) || url.pathname.startsWith('/api/jellyfin/playback/');
   const upstream = http.request({host:'127.0.0.1',port:appPort,path:url.pathname+url.search,method:req.method,headers,timeout:jellyfinPlayback ? 80000 : 55000}, response => {
+    if (res.destroyed) {
+      response.on('error', () => {});
+      response.resume();
+      return;
+    }
     const resultHeaders = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
     for (const key of ['content-type','content-length','content-range','accept-ranges','etag','last-modified','content-security-policy','cache-control','retry-after','content-encoding','vary']) if(response.headers[key]) resultHeaders[key]=response.headers[key];
     if (jellyfinSession.test(url.pathname) && response.headers['set-cookie']) resultHeaders['set-cookie'] = response.headers['set-cookie'];
-    res.writeHead(response.statusCode || 502, resultHeaders); response.pipe(res);
+    res.writeHead(response.statusCode || 502, resultHeaders);
+    pipeline(response, res, () => {});
   });
   upstream.on('timeout',()=>upstream.destroy());
-  res.on('close',()=>{ if (!res.writableFinished && req.method !== 'POST') upstream.destroy(); });
-  upstream.on('error',()=>{ if (!res.headersSent) deny(res,502); else res.destroy(); });
+  res.on('close', () => {
+    // A fully submitted control request must finish even if the browser leaves.
+    if (!res.writableFinished && (req.method !== 'POST' || !req.complete)) upstream.destroy();
+  });
+  req.on('error', () => upstream.destroy());
+  upstream.on('error', () => {
+    if (res.destroyed) return;
+    if (!res.headersSent) deny(res, 502);
+    else res.destroy();
+  });
   if (req.method === 'POST') {
     let size=0;
     const limit = isControl ? 512 : 16 * 1024;

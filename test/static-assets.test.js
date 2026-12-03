@@ -55,6 +55,38 @@ function readFirstChunk(port, url, headers) {
   });
 }
 
+test('both gateways close an interrupted upstream stream and remain available', { timeout: 10000 }, async t => {
+  const app = http.createServer((req, res) => {
+    if (req.url === '/assets/interrupted.m4s') {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': 8192 });
+      res.write('first part of the segment', () => res.destroy());
+      return;
+    }
+    res.end('ready');
+  }).listen(0, '127.0.0.1');
+  await once(app, 'listening');
+  t.after(() => { app.closeAllConnections(); app.close(); });
+  const appPort = String(app.address().port);
+  const publicHost = 'test.example.ts.net:10000';
+  const tailnetHost = 'test.example.ts.net:8443';
+  const user = 'test@example.invalid';
+  const publicGateway = await start(t, undefined, 'tools/public_gateway.mjs', port => ({
+    OPENPLAY_PUBLIC_HOST: publicHost, OPENPLAY_PUBLIC_GATEWAY_PORT: port, OPENPLAY_APP_PORT: appPort,
+    OPENPLAY_LAN_HOST: '', OPENPLAY_PUBLIC_AUTH_MODE: 'upstream', OPENPLAY_PAIRING_DIRECTORY: '',
+  }));
+  const tailnetGateway = await start(t, undefined, 'tools/tailnet_gateway.mjs', port => ({
+    OPENPLAY_TAILNET_HOST: tailnetHost, OPENPLAY_TAILNET_GATEWAY_PORT: port, OPENPLAY_APP_PORT: appPort,
+    OPENPLAY_TAILNET_LOGIN_SHA256: createHash('sha256').update(user).digest('hex'),
+  }));
+  for (const [port, headers] of [[publicGateway, { host: publicHost }],
+    [tailnetGateway, { host: tailnetHost, 'tailscale-user-login': user }]]) {
+    await assert.rejects(request(port, '/assets/interrupted.m4s', headers), { code: 'ECONNRESET' });
+    const healthy = await request(port, '/', headers);
+    assert.equal(healthy.status, 200);
+    assert.equal(healthy.body.toString(), 'ready');
+  }
+});
+
 test('static asset encoding is negotiated end to end through both authenticated gateways', { timeout: 12000 }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'openplay-static-'));
   // Remove the fixture after the origin and both gateways have exited.

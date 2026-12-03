@@ -1,6 +1,7 @@
 /** Tailnet-only gateway. Trust identity headers only from a local Tailscale Serve proxy.
  * Never place this behind Funnel: public requests have no authenticated identity. */
 import http from 'node:http';
+import { pipeline } from 'node:stream';
 import { createHash, timingSafeEqual } from 'node:crypto';
 
 const host = process.env.OPENPLAY_TAILNET_HOST || '';
@@ -39,14 +40,28 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST') headers.origin=`http://127.0.0.1:${appPort}`;
   const jellyfinPlayback = jellyfinMedia.test(url.pathname) || url.pathname.startsWith('/api/jellyfin/playback/');
   const upstream = http.request({host:'127.0.0.1',port:appPort,path:url.pathname+url.search,method:req.method,headers,timeout:jellyfinPlayback ? 80000 : 55000}, response => {
+    if (res.destroyed) {
+      response.on('error', () => {});
+      response.resume();
+      return;
+    }
     const resultHeaders = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
     for (const key of ['content-type','content-length','content-range','accept-ranges','etag','last-modified','content-security-policy','cache-control','retry-after','content-encoding','vary']) if(response.headers[key]) resultHeaders[key]=response.headers[key];
     if (jellyfinSession.test(url.pathname) && response.headers['set-cookie']) resultHeaders['set-cookie'] = response.headers['set-cookie'];
-    res.writeHead(response.statusCode || 502, resultHeaders); response.pipe(res);
+    res.writeHead(response.statusCode || 502, resultHeaders);
+    pipeline(response, res, () => {});
   });
   upstream.on('timeout',()=>upstream.destroy());
-  res.on('close',()=>{ if (!res.writableFinished && req.method !== 'POST') upstream.destroy(); });
-  upstream.on('error',()=>{ if (!res.headersSent) deny(res,502); else res.destroy(); });
+  res.on('close', () => {
+    // A fully submitted control request must finish even if the browser leaves.
+    if (!res.writableFinished && (req.method !== 'POST' || !req.complete)) upstream.destroy();
+  });
+  req.on('error', () => upstream.destroy());
+  upstream.on('error', () => {
+    if (res.destroyed) return;
+    if (!res.headersSent) deny(res, 502);
+    else res.destroy();
+  });
   if (req.method === 'POST') {
     let size=0;
     const limit = isControl ? 512 : 32 * 1024;
