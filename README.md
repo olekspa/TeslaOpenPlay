@@ -104,6 +104,8 @@ Open the matching HTTPS URL on the car's Wi-Fi and enter the displayed PIN. It e
 
 On Unix, send `SIGHUP` to the LAN gateway process after replacing both TLS files. New connections use the renewed certificate and existing connections stay open. A failed reload leaves the previous certificate active and logs a warning. On Windows, restart the LAN gateway after renewal.
 
+To remove every paired browser from this gateway, run `node tools/issue_pairing_pin.mjs "$pairing" --revoke-all`, then send `SIGHUP` to the Unix LAN gateway or restart the gateway. This also invalidates any unused PIN. Issue a fresh PIN when you are ready to pair again. Creating a PIN on its own keeps existing browser pairings.
+
 If an eligible YouTube or Jellyfin stream stops delivering media or repeatedly misses frame deadlines after playback begins, OpenPlay can try 480p bandwidth saver once from the current position. Your saved preference still applies to the next video you choose.
 
 During eligible Jellyfin or direct YouTube playback above 480p, use **Switch to 480p** in the player controls to reopen the current video near the same position. This leaves your saved quality preference in place for the next video.

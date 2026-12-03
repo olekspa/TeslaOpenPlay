@@ -7,7 +7,7 @@ import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { issuePairingPin } from '../tools/public_pairing.mjs';
+import { issuePairingPin, revokePairing } from '../tools/public_pairing.mjs';
 
 test('the LAN gateway refuses wildcard binds and upstream-only login', () => {
   const env = {
@@ -91,9 +91,9 @@ test('LAN HTTPS pairs once, isolates its cookie, and preserves same-origin app c
     const challenge = form.body.match(/name="challenge" value="([\w-]+)"/)[1];
     const formCookie = form.headers['set-cookie'][0].split(';')[0];
     assert.match(formCookie, /^__Host-openplay-lan-pair=/);
-    const submit = requestOrigin => request('/pair', { method: 'POST', headers: {
+    const submit = (requestOrigin, pairingPin = pin) => request('/pair', { method: 'POST', headers: {
       origin: requestOrigin, cookie: formCookie, 'content-type': 'application/x-www-form-urlencoded',
-    }, body: new URLSearchParams({ pin, challenge }).toString() });
+    }, body: new URLSearchParams({ pin: pairingPin, challenge }).toString() });
     assert.equal((await submit('https://wrong.example.test')).status, 403);
     const paired = await submit(origin);
     assert.equal(paired.status, 303);
@@ -137,4 +137,21 @@ test('LAN HTTPS pairs once, isolates its cookie, and preserves same-origin app c
     assert.equal((await control(origin)).status, 200);
     assert.equal(forwarded.origin, `http://127.0.0.1:${app.address().port}`);
     assert.equal(forwarded.cookie, undefined);
+
+    if (process.platform !== 'win32') {
+      const directory = path.join(dir, 'pairing');
+      issuePairingPin(directory);
+      assert.equal((await request('/', { headers: { cookie } })).status, 200);
+      revokePairing(directory);
+      await assert.rejects(readFile(path.join(directory, 'pin.json')), { code: 'ENOENT' });
+      const reloaded = once(child.stdout, 'data', { signal: AbortSignal.timeout(3000) });
+      assert.equal(child.kill('SIGHUP'), true);
+      assert.match(String((await reloaded)[0]), /pairing key reloaded/);
+      assert.equal((await request('/', { headers: { cookie } })).headers.location, '/pair');
+      const refreshed = await submit(origin, issuePairingPin(directory));
+      assert.equal(refreshed.status, 303);
+      const newCookie = refreshed.headers['set-cookie'][0].split(';')[0];
+      assert.equal((await request('/', { headers: { cookie: newCookie } })).status, 200);
+      assert.equal((await request('/', { headers: { cookie } })).headers.location, '/pair');
+    }
   });

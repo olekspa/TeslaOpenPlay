@@ -129,6 +129,11 @@ if (lanHost && process.platform !== 'win32') {
     } catch {
       console.error('LAN HTTPS certificate reload failed. Keeping the current certificate.');
     }
+    try {
+      if (pairing.reloadKey()) console.log('LAN browser pairing key reloaded');
+    } catch {
+      console.error('LAN browser pairing key reload failed. Keeping the current key.');
+    }
   });
 }
 server.listen(listenPort, bindAddress, () => console.log(lanHost ? 'LAN HTTPS gateway listening' : 'Public route guard listening on loopback'));

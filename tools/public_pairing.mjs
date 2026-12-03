@@ -33,14 +33,20 @@ function sign(key, value) {
   return createHmac('sha256', key).update(value).digest('base64url');
 }
 
-function savePin(file, state) {
+function replacePrivateFile(file, data) {
   const temporary = file + '.next-' + randomBytes(12).toString('hex');
   try {
-    writeFileSync(temporary, JSON.stringify(state), { mode: 0o600, flag: 'wx' });
+    writeFileSync(temporary, data, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, file);
   } finally {
     rmSync(temporary, { force: true });
   }
+}
+
+export function revokePairing(directory) {
+  pairingKey(directory);
+  replacePrivateFile(join(directory, 'session.key'), randomBytes(32));
+  rmSync(join(directory, 'pin.json'), { force: true });
 }
 
 export function issuePairingPin(directory) {
@@ -53,12 +59,13 @@ export function issuePairingPin(directory) {
   }
   const key = pairingKey(directory);
   const pin = String(randomInt(100_000)).padStart(5, '0');
-  savePin(join(directory, 'pin.json'), { digest: sign(key, 'pin:' + pin), expires: Date.now() + 600_000, attempts: 0 });
+  replacePrivateFile(join(directory, 'pin.json'),
+    JSON.stringify({ digest: sign(key, 'pin:' + pin), expires: Date.now() + 600_000, attempts: 0 }));
   return pin;
 }
 
 export function createPairing(directory, origin, { lan = false } = {}) {
-  const key = pairingKey(directory);
+  let key = pairingKey(directory);
   const cookie = lan ? '__Host-openplay-lan' : '__Host-openplay';
   const formCookie = cookie + '-pair';
   const pinFile = join(directory, 'pin.json');
@@ -120,7 +127,7 @@ export function createPairing(directory, origin, { lan = false } = {}) {
       same(sign(key, 'pin:' + pin), pairing.digest);
     const next = matched ? { expires: pairing.expires, used: true, attempts: pairing.attempts }
       : { ...pairing, attempts: pairing.attempts + 1 };
-    savePin(pinFile, next);
+    replacePrivateFile(pinFile, JSON.stringify(next));
     if (!matched) return page(res, 403, 'That PIN did not match.');
     const expires = Math.floor(Date.now() / 1000) + sessionSeconds;
     const value = expires + '.' + randomBytes(18).toString('base64url');
@@ -131,5 +138,12 @@ export function createPairing(directory, origin, { lan = false } = {}) {
     res.end();
   }
 
-  return { paired, page, enter };
+  function reloadKey() {
+    const current = pairingKey(directory);
+    if (timingSafeEqual(key, current)) return false;
+    key = current;
+    return true;
+  }
+
+  return { paired, page, enter, reloadKey };
 }
