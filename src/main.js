@@ -865,7 +865,7 @@ function suspendBackgroundPlayback() {
   if (jellyfinItem) {
     cancelJellyfinWait();
     void pauseJellyfin().catch(() => {});
-  } else if (youtube.session) {
+  } else if (youtube.session || youtube.sourceOwned) {
     youtube.suspendForPageHide();
   } else if (player.playing || playbackState === 'loading') {
     void player.pause();

@@ -283,6 +283,51 @@ test('page exit releases only the established Firefox lease, even when both life
     [['capture:stop', lease, { keepalive: true }]]);
 });
 
+test('a failed background stop keeps the lease and delays the next selection until retry succeeds', async () => {
+  const lease = 'a'.repeat(32);
+  const background = Promise.withResolvers();
+  const retry = Promise.withResolvers();
+  const retrying = Promise.withResolvers();
+  let stops = 0;
+  const { playback, calls } = fixture({ captureLease: lease, captureStop() {
+    if (++stops === 1) return background.promise;
+    retrying.resolve();
+    return retry.promise;
+  } });
+  await playback.select(first, { firefox: true });
+  playback.suspendForPageHide();
+  playback.suspendForPageHide();
+  const next = playback.select(second);
+  assert.equal(stops, 1);
+  background.reject(new Error('Connection dropped'));
+  await retrying.promise;
+  assert.equal(playback.sourceOwned, true);
+  assert.equal(playback.captureLease, lease);
+  assert.ok(!calls.some(call => call[0] === 'resolve'));
+  retry.resolve({ sourcePaused: true });
+  await next;
+  assert.equal(playback.sourceOwned, false);
+  assert.equal(playback.mode, 'direct');
+  assert.deepEqual(calls.filter(call => call[0] === 'capture:stop'), [
+    ['capture:stop', lease, { keepalive: true }], ['capture:stop', lease, undefined],
+  ]);
+});
+
+test('hiding again cancels a selection waiting for a background stop', async () => {
+  const background = Promise.withResolvers();
+  const { playback, calls } = fixture({
+    captureLease: 'a'.repeat(32), captureStop: () => background.promise,
+  });
+  await playback.select(first, { firefox: true });
+  playback.suspendForPageHide();
+  const next = playback.select(second);
+  playback.suspendForPageHide();
+  background.resolve({ sourcePaused: true });
+  await Promise.all([next, playback.pending]);
+  assert.equal(playback.mode, 'idle');
+  assert.ok(!calls.some(call => call[0] === 'resolve'));
+});
+
 test('page exit cancels an opening Firefox source and stops it after its pending command', async () => {
   const started = Promise.withResolvers();
   const finish = Promise.withResolvers();

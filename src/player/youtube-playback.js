@@ -54,18 +54,21 @@ export class YouTubePlayback {
   }
 
   suspendForPageHide() {
+    if (this.mode === 'idle' && this.backgroundRelease) return;
     // A late pagehide request must never stop a newer Firefox selection.
     if (this.mode === 'capture' || this.mode === 'capture-paused') {
       const lease = this.captureLease;
-      this.captureLease = undefined;
       this.session?.controller.abort();
       this.session = null;
-      this.sourceOwned = false;
       this.setMode('idle');
       void this.player.stop();
       if (lease) {
-        const release = this.capture.stop(lease, { keepalive: true }).catch(() => {});
+        const release = this.backgroundRelease = this.releaseSource({ keepalive: true })
+          .catch(() => {})
+          .finally(() => { this.backgroundRelease = undefined; });
         void this.enqueue(() => release);
+      } else {
+        this.sourceOwned = false;
       }
       return;
     }
@@ -85,9 +88,9 @@ export class YouTubePlayback {
     }
   }
 
-  async releaseSource() {
+  async releaseSource(options) {
     if (!this.sourceOwned) return '';
-    const result = await this.capture.stop(this.captureLease);
+    const result = await this.capture.stop(this.captureLease, options);
     this.sourceOwned = result.sourcePaused === false && !result.sourceClosed;
     if (!this.sourceOwned) this.captureLease = undefined;
     if (result.sourceClosed) return 'Capture stopped and the source page was closed.';

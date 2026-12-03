@@ -46,7 +46,7 @@ The container includes direct YouTube and Jellyfin playback support, serves a pr
 
 Starting a different source in the same OpenPlay tab stops the current player and waits for Jellyfin or Firefox cleanup before opening the next stream. If the server cannot confirm cleanup, OpenPlay reports it before opening another source.
 
-Pause releases Jellyfin's stream and any active transcode. Play opens a fresh stream at the current position. When the browser hides OpenPlay, active playback also pauses. For established Firefox capture, OpenPlay requests a stop using the lease for that selection. The adapter ignores stale leases and still stops an abandoned capture when its media lease expires.
+Pause releases Jellyfin's stream and any active transcode. Play opens a fresh stream at the current position. When the browser hides OpenPlay, active playback also pauses. For established Firefox capture, OpenPlay requests a stop using the lease for that selection. If a background stop fails and the browser returns, the next selection waits while OpenPlay retries that same lease. The adapter ignores stale leases and still stops an abandoned capture when its media lease expires.
 
 - **YouTube** uses yt-dlp for search and stream negotiation. Direct playback selects compatible media, proxies byte ranges through short-lived same-origin URLs, and can use SponsorBlock as a source of skip intervals. Upstream restrictions can prevent playback for individual titles.
 
