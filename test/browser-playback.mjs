@@ -1,9 +1,26 @@
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, X509Certificate } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { issuePairingPin } from '../tools/public_pairing.mjs';
 
-const app = new URL(process.argv[2] || 'http://127.0.0.1:8787');
-const browser = await chromium.launch({ channel: 'chrome' });
+const upstream = new URL(process.argv[2] || 'http://127.0.0.1:8787');
+const pairedLan = process.argv[3] === '--paired-lan';
+const directory = pairedLan ? await mkdtemp(path.join(os.tmpdir(), 'openplay-browser-lan-')) : undefined;
+let app = upstream;
+let gateway;
+let browser;
 try {
+  if (pairedLan) {
+    gateway = await startLanGateway();
+    app = gateway.origin;
+  }
+  browser = await chromium.launch({ channel: 'chrome', args: gateway?.browserArgs });
   console.log(`Testing with Google Chrome ${browser.version()}.`);
   for (const sample of [
     { quality: '720p30', width: 1280, height: 720, viewport: { width: 1280, height: 720 } },
@@ -18,19 +35,92 @@ try {
           value: { writeText: () => Promise.reject(new Error('Clipboard unavailable in smoke test.')) },
         });
       });
-      await checkPlayback(await context.newPage(), sample);
+      const page = await context.newPage();
+      await pairIfNeeded(page);
+      await checkPlayback(page, sample);
     } finally {
       await context.close();
     }
   }
   const context = await browser.newContext();
   try {
-    await checkDecoderOverlap(await context.newPage());
+    const page = await context.newPage();
+    await pairIfNeeded(page);
+    await checkDecoderOverlap(page);
   } finally {
     await context.close();
   }
 } finally {
-  await browser.close();
+  try {
+    await browser?.close();
+  } finally {
+    try {
+      await gateway?.close();
+    } finally {
+      if (directory) await rm(directory, { recursive: true, force: true });
+    }
+  }
+}
+
+async function pairIfNeeded(page) {
+  if (!gateway) return;
+  await page.goto(app.href);
+  assert.equal(page.url(), new URL('/pair', app).href);
+  assert.equal(await page.evaluate(() => isSecureContext), true);
+  const pin = issuePairingPin(gateway.pairing);
+  await page.getByLabel('Pairing PIN').fill(pin);
+  await Promise.all([
+    page.waitForURL(app.href, { timeout: 10_000 }),
+    page.getByRole('button', { name: 'Pair this browser' }).click(),
+  ]);
+  const cookie = (await page.context().cookies(app.href)).find(entry => entry.name === '__Host-openplay-lan');
+  assert.ok(cookie?.secure && cookie.httpOnly);
+}
+
+async function startLanGateway() {
+  assert.equal(upstream.hostname, '127.0.0.1', 'The paired smoke test requires a loopback app.');
+  const dns = 'openplay.example.test';
+  const cert = path.join(directory, 'fixture.crt');
+  const key = path.join(directory, 'fixture.key');
+  const pairing = path.join(directory, 'pairing');
+  const openssl = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=' + dns, '-addext', 'subjectAltName=DNS:' + dns, '-keyout', key, '-out', cert],
+  { encoding: 'utf8', timeout: 5000 });
+  if (openssl.error) throw openssl.error;
+  assert.equal(openssl.status, 0, openssl.stderr);
+  const publicKey = new X509Certificate(await readFile(cert)).publicKey.export({ type: 'spki', format: 'der' });
+  const fingerprint = createHash('sha256').update(publicKey).digest('base64');
+  issuePairingPin(pairing);
+
+  const reserve = net.createServer().listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const { port } = reserve.address();
+  await new Promise((resolve, reject) => reserve.close(error => error ? reject(error) : resolve()));
+  const host = `${dns}:${port}`;
+  const child = spawn(process.execPath, ['tools/public_gateway.mjs'], {
+    env: { ...process.env, OPENPLAY_PUBLIC_AUTH_MODE: '', OPENPLAY_LAN_HOST: host, OPENPLAY_LAN_BIND: '127.0.0.1',
+      OPENPLAY_LAN_TLS_CERT: cert, OPENPLAY_LAN_TLS_KEY: key, OPENPLAY_PAIRING_DIRECTORY: pairing,
+      OPENPLAY_APP_PORT: upstream.port || '80' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const exited = new Promise(resolve => child.once('close', resolve));
+  const close = async () => { child.kill(); await exited; };
+  try {
+    await once(child, 'spawn');
+    const [message] = await Promise.race([
+      once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) }),
+      exited.then(() => { throw new Error('LAN gateway exited during startup'); }),
+    ]);
+    assert.match(message.toString(), /LAN HTTPS gateway listening/);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return { origin: new URL(`https://${host}`), pairing, close, browserArgs: [
+    `--host-resolver-rules=MAP ${dns} 127.0.0.1`,
+    // Trust only the disposable certificate key in this Chrome process.
+    `--ignore-certificate-errors-spki-list=${fingerprint}`,
+  ] };
 }
 
 async function checkDecoderOverlap(page) {

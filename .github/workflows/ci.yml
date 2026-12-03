@@ -74,3 +74,4 @@ jobs:
             test -s "$RUNNER_TEMP/$name.m4s"
           done
           npm run test:browser -- "http://$endpoint"
+          npm run test:browser -- "http://$endpoint" --paired-lan
