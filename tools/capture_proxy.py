@@ -17,6 +17,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -34,12 +35,15 @@ PREFIX = HOP + 'docker exec --user 1000:1000 '
 CONTAINER = 'openplay-browser-gpu'
 ORIGINS = {'http://127.0.0.1:5173'}
 CONTROL_LOCK = threading.Lock()
+CONTROL_ACTIVITY = threading.Lock()
 CAPTURE_LOCK = threading.Lock()
 STOPPING = threading.Event()
 capture_process = None
 capture_run_id = None
 capture_quality = None
 capture_lease = None
+capture_controls_pending = 0
+library_cancel = None
 YOUTUBE_PAGES = {'home', 'subscriptions', 'history', 'watch-later', 'liked', 'search'}
 
 
@@ -49,35 +53,71 @@ class AdapterStopping(Exception):
 
 @contextmanager
 def capture_controls():
-    with CONTROL_LOCK:
-        if STOPPING.is_set():
-            raise AdapterStopping()
-        yield
+    global capture_controls_pending
+    with CONTROL_ACTIVITY:
+        capture_controls_pending += 1
+        if library_cancel is not None:
+            library_cancel.set()
+    try:
+        with CONTROL_LOCK:
+            if STOPPING.is_set():
+                raise AdapterStopping()
+            yield
+    finally:
+        with CONTROL_ACTIVITY:
+            capture_controls_pending -= 1
+
+
+def read_youtube_library(view, query, cancel):
+    script = pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_text(encoding='utf-8')
+    command = ['docker', 'exec', '-i', '--user', '1000:1000', CONTAINER,
+               'timeout', '-k', '3', '28', 'python3', '-c', script, '--interruptible', view, query]
+    with tempfile.TemporaryFile() as output, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL, bufsize=0) as process:
+        deadline = time.monotonic() + 35
+        try:
+            while process.poll() is None:
+                if cancel.wait(0.1) or STOPPING.is_set():
+                    try:
+                        process.stdin.write(b'\n')
+                    except BrokenPipeError:
+                        pass
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                    raise BlockingIOError('Firefox playback took priority. Open the library again to refresh it.')
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired('Firefox library', 35)
+            output.seek(0)
+            payload = output.read(90_001)
+            if process.returncode or len(payload) > 90_000:
+                raise OSError('Could not read the signed-in YouTube browser')
+            return json.loads(payload)
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def youtube_library(view, query):
     """Read a separate tab without interrupting an active Firefox capture."""
+    global library_cancel
     if not VM_LOCAL:
         raise ValueError('Signed-in browsing requires the adapter on the capture host')
     if view not in YOUTUBE_PAGES or len(query) > 180 or (view == 'search') != bool(query):
         raise ValueError('Invalid YouTube library request')
-    if not CONTROL_LOCK.acquire(blocking=False):
-        raise BlockingIOError('Firefox is busy. Try again in a moment.')
+    with CONTROL_ACTIVITY:
+        if capture_controls_pending or not CONTROL_LOCK.acquire(blocking=False):
+            raise BlockingIOError('Firefox is busy. Try again in a moment.')
+        cancel = library_cancel = threading.Event()
     try:
         if STOPPING.is_set():
             raise BlockingIOError('Firefox capture is shutting down.')
         with CAPTURE_LOCK:
             if capture_process is not None and capture_process.poll() is None:
                 raise BlockingIOError('Stop Firefox capture before opening your YouTube library')
-        script = pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_bytes()
-        result = subprocess.run(
-            ['docker', 'exec', '-i', '--user', '1000:1000', CONTAINER, 'python3', '-', view, query],
-            input=script, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=28)
-        if result.returncode or len(result.stdout) > 90_000:
-            raise OSError('Could not read the signed-in YouTube browser')
-        return json.loads(result.stdout)
+        return read_youtube_library(view, query, cancel)
     finally:
-        CONTROL_LOCK.release()
+        with CONTROL_ACTIVITY:
+            library_cancel = None
+            CONTROL_LOCK.release()
 
 
 class MediaReader:

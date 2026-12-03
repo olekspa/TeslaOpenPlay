@@ -1,6 +1,7 @@
 """Read structured cards from the signed-in Firefox session inside VM100."""
 import json
 import re
+import select
 import socket
 import sys
 import time
@@ -142,20 +143,26 @@ def ensure_fullscreen(browser, video_id):
         browser.call('WebDriver:DeleteSession')
 
 
-def read_page(browser, page, query):
+def read_page(browser, page, query, interruptible=False):
+    def check_cancel():
+        if interruptible and select.select([sys.stdin], [], [], 0)[0]:
+            raise InterruptedError('Firefox library read was interrupted for playback')
+
     url = 'https://www.youtube.com' + PAGES[page]
     if page == 'search':
         url += '?' + urlencode({'search_query': query})
     browser.call('WebDriver:NewSession', capabilities={'alwaysMatch': {'pageLoadStrategy': 'eager'}})
-    initial = browser.call('WebDriver:GetWindowHandle')['value']
     scratch = None
     try:
+        check_cancel()
+        initial = browser.call('WebDriver:GetWindowHandle')['value']
         scratch = browser.call('WebDriver:NewWindow', type='tab')['handle']
         browser.call('WebDriver:SwitchToWindow', handle=scratch)
         browser.call('WebDriver:SetTimeouts', pageLoad=8000, script=3000)
         browser.call('WebDriver:Navigate', url=url)
         deadline = time.monotonic() + 5
         while True:
+            check_cancel()
             result = browser.script(READ_PAGE)
             if result['signedOut'] or (result['signedIn'] and result['items']) or time.monotonic() >= deadline:
                 break
@@ -163,8 +170,10 @@ def read_page(browser, page, query):
         if not result['signedIn']:
             return {'signedIn': False, 'items': []}
         if page == 'home':
+            check_cancel()
             browser.script('document.querySelector("#avatar-btn, ytd-masthead #buttons yt-avatar-shape, ytd-masthead button[aria-label=\'Account menu\']")?.click(); return null;')
             for _ in range(8):
+                check_cancel()
                 name = browser.script(ACCOUNT)
                 if name:
                     result['account'] = name
@@ -193,13 +202,18 @@ def main():
         with socket.create_connection(('127.0.0.1', 2828), timeout=5) as connection:
             print('fullscreen' if ensure_fullscreen(Marionette(connection), video_id) else 'unavailable')
         return
-    if len(sys.argv) not in (2, 3) or sys.argv[1] not in PAGES:
+    args = sys.argv[1:]
+    interruptible = args[:1] == ['--interruptible']
+    if interruptible:
+        args = args[1:]
+    if len(args) not in (1, 2) or args[0] not in PAGES:
         raise ValueError('Invalid YouTube page')
-    query = sys.argv[2] if len(sys.argv) == 3 else ''
-    if len(query) > 180 or (sys.argv[1] == 'search') != bool(query):
+    page = args[0]
+    query = args[1] if len(args) == 2 else ''
+    if len(query) > 180 or (page == 'search') != bool(query):
         raise ValueError('Invalid YouTube search')
     with socket.create_connection(('127.0.0.1', 2828), timeout=11) as connection:
-        print(json.dumps(read_page(Marionette(connection), sys.argv[1], query), ensure_ascii=True))
+        print(json.dumps(read_page(Marionette(connection), page, query, interruptible), ensure_ascii=True))
 
 
 if __name__ == '__main__':

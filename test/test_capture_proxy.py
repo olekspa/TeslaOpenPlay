@@ -1,4 +1,5 @@
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import runpy
@@ -20,6 +21,58 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 class CaptureControlTests(unittest.TestCase):
+    def test_playback_cancels_browsing_and_waits_for_tab_cleanup(self):
+        reading = threading.Event()
+        canceled = threading.Event()
+        finish_cleanup = threading.Event()
+        controlling = threading.Event()
+
+        def read_library(_view, _query, cancel):
+            reading.set()
+            self.assertTrue(cancel.wait(3))
+            canceled.set()
+            self.assertTrue(finish_cleanup.wait(3))
+            raise BlockingIOError('Browsing interrupted for playback')
+
+        def control():
+            with module.capture_controls():
+                controlling.set()
+
+        with patch.object(module, 'VM_LOCAL', True), patch.object(module, 'read_youtube_library', side_effect=read_library):
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                browse = workers.submit(module.youtube_library, 'home', '')
+                try:
+                    self.assertTrue(reading.wait(3))
+                    playback = workers.submit(control)
+                    self.assertTrue(canceled.wait(3))
+                    self.assertFalse(controlling.is_set())
+                    with self.assertRaises(BlockingIOError):
+                        module.youtube_library('subscriptions', '')
+                finally:
+                    finish_cleanup.set()
+                with self.assertRaises(BlockingIOError):
+                    browse.result(timeout=3)
+                playback.result(timeout=3)
+                self.assertTrue(controlling.is_set())
+
+    def test_interrupted_browsing_closes_scratch_tab_before_releasing_session(self):
+        feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
+        commands = []
+
+        def call(command, **_kwargs):
+            commands.append(command)
+            return {'value': 'original', 'handle': 'scratch'}
+
+        def ready(readers, _writers, _errors, _timeout):
+            return (readers if 'WebDriver:Navigate' in commands else [], [], [])
+
+        browser = Mock(call=call)
+        with patch.object(feed['select'], 'select', side_effect=ready):
+            with self.assertRaises(InterruptedError):
+                feed['read_page'](browser, 'home', '', interruptible=True)
+        self.assertEqual(commands[-4:], ['WebDriver:SwitchToWindow', 'WebDriver:CloseWindow',
+                                        'WebDriver:SwitchToWindow', 'WebDriver:DeleteSession'])
+
     def test_open_uses_only_validated_video_id(self):
         commands = module.control_commands('open', 'abcdefghijk')
         self.assertEqual(len(commands), 7)
