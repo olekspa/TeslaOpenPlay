@@ -107,12 +107,58 @@ class CaptureControlTests(unittest.TestCase):
             start.assert_called_once_with('360p15', 'abcdefghijk')
 
     def test_fullscreen_check_sends_the_helper_to_container_stdin(self):
-        with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'fullscreen\n')) as run:
+        result = dict(state='fullscreen', seen=['can-enter', 'fullscreen'], clicks=2, errors=0, ms=2900)
+        with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(result).encode())) as run:
             module.require_video_fullscreen('abcdefghijk')
             command = shlex.split(run.call_args.args[0][-1])
             self.assertIn('-i', command)
             self.assertEqual(command[-4:], ['python3', '-', 'capture-fullscreen', 'abcdefghijk'])
             self.assertIn(b'VIDEO_PRESENTATION', run.call_args.kwargs['input'])
+
+    def test_fullscreen_retries_ignored_click_and_waits_for_stable_playback(self):
+        feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
+        clock = 0.0
+        browser = Mock()
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def state(*_args):
+            if clock < 17:
+                return 'ad-playing'
+            if clock < 19:
+                return 'can-enter'
+            return 'fullscreen'
+
+        browser.script.side_effect = state
+        browser.call.return_value = {'value': {'element-6066-11e4-a52e-4f735466cecf': 'button'}}
+        with patch.object(feed['time'], 'monotonic', side_effect=lambda: clock), patch.object(feed['time'], 'sleep', side_effect=sleep):
+            result = feed['ensure_fullscreen'](browser, 'abcdefghijk')
+        clicks = [call for call in browser.call.call_args_list if call.args[0] == 'WebDriver:ElementClick']
+        self.assertEqual(len(clicks), 2)
+        self.assertEqual(result['seen'], ['ad-playing', 'can-enter', 'fullscreen'])
+        self.assertEqual(result['state'], 'fullscreen')
+        self.assertGreaterEqual(result['ms'], 19600)
+        self.assertEqual(browser.call.call_args.args[0], 'WebDriver:DeleteSession')
+
+    def test_fullscreen_ignores_wrong_video_and_reports_timeout_reason(self):
+        feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
+        clock = 0.0
+        browser = Mock()
+        browser.script.return_value = 'source-mismatch'
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        with patch.object(feed['time'], 'monotonic', side_effect=lambda: clock), patch.object(feed['time'], 'sleep', side_effect=sleep):
+            result = feed['ensure_fullscreen'](browser, 'abcdefghijk')
+        self.assertEqual(result['clicks'], 0)
+        response = Mock(returncode=0, stdout=json.dumps(result).encode())
+        with patch.object(module.subprocess, 'run', return_value=response):
+            with self.assertRaisesRegex(module.VideoPresentationError, '^source-mismatch$'):
+                module.require_video_fullscreen('abcdefghijk')
 
     def test_resume_position_is_bounded_and_quoted_in_the_navigation_command(self):
         url = 'https://www.youtube.com/watch?v=abcdefghijk&t=42'

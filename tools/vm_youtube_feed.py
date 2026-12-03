@@ -63,20 +63,26 @@ return name?.textContent?.trim().slice(0, 120) || '';
 VIDEO_PRESENTATION = r"""
 const url = new URL(location.href);
 if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
-    url.searchParams.get('v') !== arguments[0]) return 'waiting';
+    url.searchParams.get('v') !== arguments[0]) return 'source-mismatch';
 const player = document.querySelector('#movie_player');
 const video = player?.querySelector('video');
-if (!video || video.readyState < 2 || video.paused || video.ended ||
-    player.classList.contains('ad-showing')) return 'waiting';
+if (!video) return 'no-video';
+if (player.classList.contains('ad-showing')) return 'ad-playing';
+if (video.ended) return 'video-ended';
+if (video.paused) return 'video-paused';
+if (video.readyState < 2) return 'video-buffering';
+if (!document.hasFocus()) return 'page-unfocused';
 const full = document.fullscreenElement;
-const box = player.getBoundingClientRect();
-const picture = video.getBoundingClientRect();
-if (full?.contains(video) && document.hasFocus() &&
-    innerWidth >= screen.width - 2 && innerHeight >= screen.height - 2 &&
+if (full) {
+  if (!full.contains(video)) return 'wrong-fullscreen-element';
+  const box = player.getBoundingClientRect();
+  const picture = video.getBoundingClientRect();
+  return innerWidth >= screen.width - 2 && innerHeight >= screen.height - 2 &&
     box.left <= 2 && box.top <= 2 && box.right >= innerWidth - 2 && box.bottom >= innerHeight - 2 &&
-    picture.width > 0 && picture.height > 0) return 'fullscreen';
-if (full) return 'waiting';
-return player.querySelector('button.ytp-fullscreen-button') ? 'can-enter' : 'waiting';
+    picture.width > 0 && picture.height > 0 ? 'fullscreen' : 'fullscreen-geometry';
+}
+if (!document.fullscreenEnabled) return 'fullscreen-disabled';
+return player.querySelector('button.ytp-fullscreen-button') ? 'can-enter' : 'no-fullscreen-button';
 """
 
 
@@ -116,29 +122,46 @@ class Marionette:
 
 def ensure_fullscreen(browser, video_id):
     browser.call('WebDriver:NewSession', capabilities={})
+    started = time.monotonic()
+    state = 'not-checked'
+    seen = []
+    clicks = errors = 0
     try:
         browser.call('WebDriver:SetTimeouts', implicit=0, script=2000)
-        deadline = time.monotonic() + 8
-        clicked = False
+        deadline = started + 16
+        next_click = started
         stable_since = None
         while time.monotonic() < deadline:
             state = browser.script(VIDEO_PRESENTATION, video_id)
+            now = time.monotonic()
+            if state == 'ad-playing':
+                deadline = started + 33
+            if state not in seen:
+                seen.append(state)
             if state == 'fullscreen':
-                stable_since = stable_since or time.monotonic()
-                if time.monotonic() - stable_since >= 0.6:
-                    return True
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= 0.6:
+                    break
             else:
                 stable_since = None
-            if state == 'can-enter' and not clicked:
+            # A successful WebDriver click does not mean YouTube entered fullscreen.
+            # Retry only after a fresh probe confirms the expected video is still windowed.
+            if state == 'can-enter' and clicks < 3 and now >= next_click:
+                clicks += 1
                 try:
                     element = browser.call('WebDriver:FindElement', using='css selector',
                                            value='#movie_player button.ytp-fullscreen-button')
                     browser.call('WebDriver:ElementClick', id=element['value']['element-6066-11e4-a52e-4f735466cecf'])
-                    clicked = True
                 except (KeyError, RuntimeError):
-                    pass
+                    errors += 1
+                next_click = time.monotonic() + 1.5
             time.sleep(0.25)
-        return False
+        else:
+            if state == 'fullscreen':
+                state = 'fullscreen-unstable'
+        return {'state': state, 'seen': seen, 'clicks': clicks, 'errors': errors,
+                'ms': round((time.monotonic() - started) * 1000)}
     finally:
         browser.call('WebDriver:DeleteSession')
 
@@ -200,7 +223,7 @@ def main():
         if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
             raise ValueError('Invalid YouTube video ID')
         with socket.create_connection(('127.0.0.1', 2828), timeout=5) as connection:
-            print('fullscreen' if ensure_fullscreen(Marionette(connection), video_id) else 'unavailable')
+            print(json.dumps(ensure_fullscreen(Marionette(connection), video_id), separators=(',', ':')))
         return
     args = sys.argv[1:]
     interruptible = args[:1] == ['--interruptible']

@@ -220,6 +220,18 @@ class VideoPresentationError(OSError):
     """Firefox could not confirm video-only capture."""
 
 
+FULLSCREEN_STATES = {
+    'not-checked', 'source-mismatch', 'no-video', 'ad-playing', 'video-ended', 'video-paused',
+    'video-buffering', 'page-unfocused', 'wrong-fullscreen-element', 'fullscreen-geometry',
+    'fullscreen-disabled', 'can-enter', 'no-fullscreen-button', 'fullscreen', 'fullscreen-unstable',
+}
+FULLSCREEN_MESSAGES = {
+    'ad-playing': 'A YouTube ad did not finish before Firefox capture timed out. Try the title again.',
+    'video-buffering': 'Firefox is still buffering the video. Try again shortly.',
+    'video-paused': 'The video paused in Firefox before capture could begin. Try the title again.',
+}
+
+
 def require_video_fullscreen(video_id):
     if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
         raise ValueError('Invalid YouTube video ID')
@@ -227,11 +239,28 @@ def require_video_fullscreen(video_id):
     command = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - capture-fullscreen ' + video_id
     try:
         result = subprocess.run(SSH + [command], input=script, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=14)
+                                stderr=subprocess.DEVNULL, timeout=39)
     except subprocess.TimeoutExpired as error:
-        raise VideoPresentationError() from error
-    if result.returncode or result.stdout.strip() != b'fullscreen':
-        raise VideoPresentationError()
+        raise VideoPresentationError('helper-timeout') from error
+    except OSError as error:
+        raise VideoPresentationError('helper-unreachable') from error
+    if result.returncode:
+        raise VideoPresentationError('helper-failed')
+    try:
+        info = json.loads(result.stdout)
+        state, seen = info['state'], info['seen']
+        clicks, errors, elapsed = info['clicks'], info['errors'], info['ms']
+        if (state not in FULLSCREEN_STATES or not isinstance(seen, list)
+                or len(seen) > len(FULLSCREEN_STATES) or any(value not in FULLSCREEN_STATES for value in seen)
+                or any(type(value) is not int for value in (clicks, errors, elapsed))
+                or not 0 <= errors <= clicks <= 3 or not 0 <= elapsed <= 39000):
+            raise ValueError('Invalid fullscreen result')
+    except (ValueError, TypeError, KeyError) as error:
+        raise VideoPresentationError('invalid-helper-response') from error
+    print(f'Firefox fullscreen state={state} seen={",".join(seen)} clicks={clicks} '
+          f'click_errors={errors} elapsed_ms={elapsed}', flush=True)
+    if state != 'fullscreen':
+        raise VideoPresentationError(state)
 
 
 def start_capture(quality=None, video_id=None):
@@ -529,9 +558,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(400); return
         except AdapterStopping:
             self.json_error(503, 'Firefox capture is shutting down.'); return
-        except VideoPresentationError:
-            print('Firefox capture declined because fullscreen video was not confirmed.', flush=True)
-            self.json_error(409, 'Firefox could not confirm fullscreen video. Capture was not started. Try the title again.'); return
+        except VideoPresentationError as error:
+            reason = str(error) or 'unconfirmed'
+            print(f'Firefox capture declined: fullscreen reason={reason}.', flush=True)
+            message = FULLSCREEN_MESSAGES.get(reason,
+                'Firefox could not enter fullscreen. Capture was not started. Try the title again.')
+            self.json_error(409, message); return
         except (OSError, subprocess.TimeoutExpired) as error:
             if str(error) == 'Another capture is running':
                 self.json_error(409, 'Another capture is finishing. Please try again shortly.'); return
