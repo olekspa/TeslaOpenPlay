@@ -47,6 +47,8 @@ try {
     const page = await context.newPage();
     await pairIfNeeded(page);
     await checkDecoderOverlap(page);
+    await page.close();
+    await checkDecoderRecovery(await context.newPage());
   } finally {
     await context.close();
   }
@@ -60,6 +62,45 @@ try {
       if (directory) await rm(directory, { recursive: true, force: true });
     }
   }
+}
+
+async function checkDecoderRecovery(page) {
+  await page.addInitScript(() => {
+    const NativeDecoder = window.VideoDecoder;
+    window.injectedDecoderError = null;
+    window.VideoDecoder = class extends NativeDecoder {
+      constructor(init) {
+        let preference;
+        super({ ...init, output(frame) {
+          init.output(frame);
+          const draws = Number(document.querySelector('[data-metric=framesDrawn]')?.textContent);
+          if (preference === 'prefer-hardware' && window.injectedDecoderError === null && draws >= 45) {
+            window.injectedDecoderError = Number(document.querySelector('#seek').value);
+            init.error(new DOMException('Simulated video decoder failure during playback.', 'EncodingError'));
+          }
+        } });
+        this.recordPreference = value => { preference = value; };
+      }
+
+      configure(config) {
+        this.recordPreference(config.hardwareAcceleration);
+        super.configure(config);
+      }
+    };
+  });
+  await page.goto(app.href);
+  await page.locator('#playback-quality').selectOption('720p30');
+  await page.getByRole('button', { name: 'Run playback check' }).click();
+  await page.waitForFunction(() => window.injectedDecoderError > 0 &&
+    document.querySelector('[data-metric=decoder]').textContent === 'Browser default after decoder error' &&
+    document.querySelector('.player-panel').dataset.state === 'playing' &&
+    Number(document.querySelector('[data-metric=framesDrawn]').textContent) >= 15);
+  const position = Number(await page.locator('#seek').inputValue());
+  assert.ok(position >= await page.evaluate(() => window.injectedDecoderError));
+  assert.equal(await page.locator('#playback-resolution').textContent(), '1280 × 720');
+  await page.locator('#stop').press('Space');
+  await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'stopped');
+  console.log('Chrome resumed 720p at the current position after a simulated decoder failure during playback.');
 }
 
 async function pairIfNeeded(page) {

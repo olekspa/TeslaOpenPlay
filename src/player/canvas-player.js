@@ -98,6 +98,8 @@ export class CanvasPlayer {
       if (this.stopLoadingWatch === stopLoading) this.stopLoadingWatch = null;
     };
     let stopWatch;
+    let videoReadError;
+    const trackVideoError = error => { videoReadError = error; };
     try {
       options.onPlaybackStage?.('opening');
       // Construct/resume synchronously from the caller's gesture as far as possible.
@@ -150,23 +152,8 @@ export class CanvasPlayer {
       const sink = new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration } });
       const frames = sink.canvases(videoOrigin + start);
       const audioBuffers = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
-      let videoStartupError;
-      const firstFrame = frames.next().catch(error => { videoStartupError = error; throw error; });
-      let first, firstAudio;
-      try {
-        [first, firstAudio] = await Promise.all([firstFrame, audioBuffers?.next()]);
-      } catch (error) {
-        if (generation !== this.generation || hardwareAcceleration !== 'prefer-hardware' ||
-            error !== videoStartupError || !videoDecoderErrors.has(error?.name)) throw error;
-        const remaining = startupMs - (performance.now() - metrics.openedAt);
-        if (remaining <= 0) throw error;
-        this.retainAudio();
-        if (this.browserAudio) {
-          this.preparedBrowserAudio = this.browserAudio;
-          this.browserAudio = null;
-        }
-        return this.play(url, { ...options, startAt: start, startupMs: remaining, useBrowserDecoderDefault: true });
-      }
+      const firstFrame = frames.next().catch(error => { trackVideoError(error); throw error; });
+      const [first, firstAudio] = await Promise.all([firstFrame, audioBuffers?.next()]);
       if (generation !== this.generation) return;
       if (first.done) throw new Error('No video frames could be decoded.');
       if (track && firstAudio.done && start === 0) throw new Error('No audio could be decoded at this position.');
@@ -219,7 +206,7 @@ export class CanvasPlayer {
       let nextTimelineUpdate = 0;
       for await (const frame of progress.read('video', first.value, frames, wait => {
         metrics.frameWaitMaxMs = Math.max(metrics.frameWaitMaxMs ?? 0, wait);
-      })) {
+      }, trackVideoError)) {
         if (generation !== this.generation) break;
         const time = Math.max(0, frame.timestamp - videoOrigin);
         await this.waitForClock(clock, base + time - start - 0.02, generation);
@@ -284,7 +271,21 @@ export class CanvasPlayer {
       this.position = this.duration || frameEnd;
       this.onTime(this.position, this.duration);
       this.onState('ended');
-    } catch (e) { this.fail(e, generation); } finally {
+    } catch (error) {
+      if (generation === this.generation && hardwareAcceleration === 'prefer-hardware' &&
+          error === videoReadError && videoDecoderErrors.has(error?.name)) {
+        const remaining = this.playing ? undefined : startupMs - (performance.now() - metrics.openedAt);
+        if (remaining === undefined || remaining > 0) {
+          this.retainAudio();
+          if (this.browserAudio) {
+            this.preparedBrowserAudio = this.browserAudio;
+            this.browserAudio = null;
+          }
+          return this.play(url, { ...this.options, startAt: this.position, startupMs: remaining, useBrowserDecoderDefault: true });
+        }
+      }
+      this.fail(error, generation);
+    } finally {
       stopLoading();
       stopWatch?.();
     }

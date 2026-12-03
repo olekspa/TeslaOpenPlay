@@ -63,13 +63,19 @@ export class PlaybackProgress {
     return recover;
   }
 
-  async *read(track, first, iterator, onWait) {
+  async *read(track, first, iterator, onWait, onReadError) {
     try {
       yield first;
       while (true) {
         const before = performance.now();
         this.pending.set(track, before);
-        const next = await iterator.next();
+        let next;
+        try {
+          next = await iterator.next();
+        } catch (error) {
+          onReadError?.(error);
+          throw error;
+        }
         this.pending.delete(track);
         if (next.done) return;
         onWait?.(performance.now() - before);

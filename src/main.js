@@ -233,7 +233,7 @@ function renderDiagnostics() {
     firstFrame: ms(stats?.firstFrameMs),
     resolution: stats?.width ? `${stats.width} × ${stats.height}` : '—',
     decoder: stats?.hardwareAcceleration === 'prefer-hardware' ? 'Hardware requested' :
-      stats?.hardwareAcceleration === 'no-preference' ? 'Browser default' : '—',
+      stats?.hardwareAcceleration === 'no-preference' ? 'Browser default after decoder error' : '—',
     framesDrawn: stats?.framesDrawn ?? '—',
     lateFrames: stats?.lateFrames ?? '—',
     longestFrameGap: ms(stats?.longestFrameGapMs),
