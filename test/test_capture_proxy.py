@@ -160,6 +160,64 @@ class CaptureControlTests(unittest.TestCase):
             with self.assertRaisesRegex(module.VideoPresentationError, '^source-mismatch$'):
                 module.require_video_fullscreen('abcdefghijk')
 
+    def test_idle_source_yields_to_playback_and_pending_controls(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        with patch.object(module, 'source_video_id', 'abcdefghijk'), \
+                patch.object(module, 'source_idle_at', 100), patch.object(module, 'source_resume_at', None), \
+                patch.object(module, 'capture_process', proc), patch.object(module, 'capture_controls_pending', 1), \
+                patch.object(module, 'unload_idle_video', return_value=42) as unload:
+            module.check_idle_source(101)
+            self.assertEqual(module.source_idle_at, 100)
+            module.capture_controls_pending = 0
+            module.check_idle_source(102)
+            self.assertEqual(module.source_idle_at, 222)
+            proc.poll.return_value = 0
+            module.check_idle_source(221)
+            unload.assert_not_called()
+            module.check_idle_source(222)
+            unload.assert_called_once_with('abcdefghijk')
+            self.assertEqual(module.source_resume_at, 42)
+            self.assertIsNone(module.source_idle_at)
+            module.check_idle_source(500)
+            unload.assert_called_once()
+
+    def test_unload_checks_current_page_and_confirms_blank(self):
+        feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
+        browser = Mock()
+        browser.script.return_value = None
+        self.assertIsNone(feed['unload_video'](browser, 'abcdefghijk'))
+        self.assertNotIn('WebDriver:GetCurrentURL', [call.args[0] for call in browser.call.call_args_list])
+
+        browser.reset_mock()
+        browser.script.return_value = 0
+        browser.call.return_value = {'value': 'about:blank'}
+        self.assertEqual(feed['unload_video'](browser, 'abcdefghijk'), 0)
+        self.assertIn('WebDriver:GetCurrentURL', [call.args[0] for call in browser.call.call_args_list])
+        self.assertEqual(browser.call.call_args.args[0], 'WebDriver:DeleteSession')
+
+    def test_play_reopens_an_unloaded_source_at_its_bookmark(self):
+        server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        request = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/control',
+            data=b'{"action":"play","videoId":"abcdefghijk"}',
+            headers={'Origin':'http://127.0.0.1:5173','Content-Type':'application/json'})
+        with patch.object(module, 'source_video_id', 'abcdefghijk'), \
+                patch.object(module, 'source_resume_at', 42), patch.object(module, 'source_idle_at', None), \
+                patch.object(module, 'wait_for_blank_title') as blank, patch.object(module, 'open_source') as reopen, \
+                patch.object(module, 'ensure_source_playing', return_value=True) as play, \
+                patch.object(module, 'confirm_source_position', return_value=True) as position:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                self.assertTrue(json.load(response)['positionConfirmed'])
+            blank.assert_called_once_with(timeout=1)
+            reopen.assert_called_once_with('abcdefghijk', 42)
+            play.assert_called_once_with('abcdefghijk')
+            position.assert_called_once_with('abcdefghijk', 42)
+            self.assertIsNone(module.source_resume_at)
+            self.assertIsNotNone(module.source_idle_at)
+
     def test_resume_position_is_bounded_and_quoted_in_the_navigation_command(self):
         url = 'https://www.youtube.com/watch?v=abcdefghijk&t=42'
         with patch.object(module, 'HOP', ''):

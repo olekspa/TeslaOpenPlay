@@ -86,6 +86,21 @@ return player.querySelector('button.ytp-fullscreen-button') ? 'can-enter' : 'no-
 """
 
 
+UNLOAD_VIDEO = r"""
+const url = new URL(location.href);
+if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
+    url.searchParams.get('v') !== arguments[0]) return null;
+const player = document.querySelector('#movie_player');
+const video = player?.querySelector('video');
+if (!video) return null;
+const seconds = !player.classList.contains('ad-showing') && !video.ended &&
+  Number.isFinite(video.currentTime) ? Math.max(0, Math.floor(video.currentTime)) : 0;
+video.pause();
+setTimeout(() => location.replace('about:blank'), 0);
+return seconds;
+"""
+
+
 class Marionette:
     def __init__(self, connection):
         self.connection = connection
@@ -166,6 +181,22 @@ def ensure_fullscreen(browser, video_id):
         browser.call('WebDriver:DeleteSession')
 
 
+def unload_video(browser, video_id):
+    browser.call('WebDriver:NewSession', capabilities={})
+    try:
+        browser.call('WebDriver:SetTimeouts', script=2000)
+        seconds = browser.script(UNLOAD_VIDEO, video_id)
+        if seconds is None:
+            return None
+        for _ in range(15):
+            if browser.call('WebDriver:GetCurrentURL')['value'] == 'about:blank':
+                return seconds
+            time.sleep(0.2)
+        raise RuntimeError('Firefox did not unload the idle video')
+    finally:
+        browser.call('WebDriver:DeleteSession')
+
+
 def read_page(browser, page, query, interruptible=False):
     def check_cancel():
         if interruptible and select.select([sys.stdin], [], [], 0)[0]:
@@ -218,12 +249,15 @@ def read_page(browser, page, query, interruptible=False):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == 'capture-fullscreen':
-        video_id = sys.argv[2]
+    if len(sys.argv) == 3 and sys.argv[1] in ('capture-fullscreen', 'unload-video'):
+        action, video_id = sys.argv[1:]
         if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
             raise ValueError('Invalid YouTube video ID')
         with socket.create_connection(('127.0.0.1', 2828), timeout=5) as connection:
-            print(json.dumps(ensure_fullscreen(Marionette(connection), video_id), separators=(',', ':')))
+            browser = Marionette(connection)
+            result = (ensure_fullscreen(browser, video_id) if action == 'capture-fullscreen'
+                      else unload_video(browser, video_id))
+            print(json.dumps(result, separators=(',', ':')))
         return
     args = sys.argv[1:]
     interruptible = args[:1] == ['--interruptible']

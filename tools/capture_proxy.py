@@ -42,6 +42,10 @@ capture_process = None
 capture_run_id = None
 capture_quality = None
 capture_lease = None
+source_video_id = None
+source_idle_at = None
+source_resume_at = None
+SOURCE_IDLE_SECONDS = 120
 capture_controls_pending = 0
 library_cancel = None
 YOUTUBE_PAGES = {'home', 'subscriptions', 'history', 'watch-later', 'liked', 'search'}
@@ -336,6 +340,61 @@ def capture_status():
         return 'ready' if playlist_ready(capture_run_id) else 'starting'
 
 
+def remember_source(video_id):
+    global source_video_id, source_idle_at, source_resume_at
+    source_video_id = video_id
+    source_idle_at = time.monotonic() + SOURCE_IDLE_SECONDS
+    source_resume_at = None
+
+
+def unload_idle_video(video_id):
+    script = pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_bytes()
+    command = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - unload-video ' + video_id
+    result = subprocess.run(SSH + [command], input=script, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=12)
+    if result.returncode:
+        raise OSError('Firefox idle unload failed')
+    position = json.loads(result.stdout)
+    if position is not None and (type(position) is not int or position < 0):
+        raise ValueError('Invalid Firefox resume position')
+    return position
+
+
+def check_idle_source(now):
+    global source_video_id, source_idle_at, source_resume_at
+    # Yield to user controls and the signed-in library instead of canceling them.
+    with CONTROL_ACTIVITY:
+        if capture_controls_pending or not CONTROL_LOCK.acquire(blocking=False):
+            return
+    try:
+        if STOPPING.is_set() or source_idle_at is None:
+            return
+        with CAPTURE_LOCK:
+            if capture_process is not None and capture_process.poll() is None:
+                source_idle_at = now + SOURCE_IDLE_SECONDS
+                return
+        if now < source_idle_at:
+            return
+        try:
+            source_resume_at = unload_idle_video(source_video_id)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            source_idle_at = now + SOURCE_IDLE_SECONDS
+            print('Firefox idle video could not be unloaded. Cleanup will retry.', flush=True)
+            return
+        source_idle_at = None
+        if source_resume_at is None:
+            source_video_id = None
+        else:
+            print('Firefox unloaded the idle OpenPlay video and saved its resume position.', flush=True)
+    finally:
+        CONTROL_LOCK.release()
+
+
+def watch_idle_source():
+    while not STOPPING.wait(2):
+        check_idle_source(time.monotonic())
+
+
 def pause_source():
     """Pause Firefox, or close its active source tab if no pause can be confirmed."""
     script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
@@ -421,6 +480,20 @@ def control_commands(action, video_id=None, start_at=0):
     return [xdotool+'key '+key]
 
 
+def open_source(video_id, start_at, title=None):
+    for index, command in enumerate(control_commands('open', video_id, start_at)):
+        result = subprocess.run(SSH + [command], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=15)
+        if result.returncode:
+            raise OSError('Browser control failed')
+        if index in (0, 1, 4):
+            time.sleep(0.6 if index == 0 else 0.2)
+        if index == 3:
+            wait_for_blank_title()
+    if title is not None:
+        wait_for_source_title(title)
+
+
 def confirm_source_position(video_id, start_at):
     """Confirm a matching MPRIS session reached the requested position."""
     script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
@@ -502,6 +575,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     video_id = body.get('videoId')
                     require_video_fullscreen(video_id)
                     start_capture(body.get('quality'), video_id)
+                    remember_source(video_id)
                     capture_lease = secrets.token_hex(16)
                     response['lease'] = capture_lease
                     print('Firefox capture started with fullscreen video confirmed.', flush=True)
@@ -526,34 +600,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             # The encoder stop succeeded even if Firefox has no
                             # active MPRIS session or cannot be reached.
                             response['sourcePaused'] = False
+                        if source_video_id is not None and source_resume_at is None:
+                            remember_source(source_video_id)
             else:
                 action = body.get('action')
                 start_at = body.get('startAt', 0)
                 if 'startAt' in body and (action not in ('open', 'play') or type(start_at) is not int
                                           or not 0 <= start_at <= 604800):
                     raise ValueError('Invalid playback position')
-                commands = [] if action == 'play' else control_commands(action, body.get('videoId'), start_at)
-                if body.get('action') == 'open' and 'title' in body:
-                    normalize_source_title(body['title'])
+                video_id = body.get('videoId')
+                title = body.get('title')
+                if action == 'open' and 'title' in body:
+                    normalize_source_title(title)
+                if action in ('open', 'play'):
+                    if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+                        raise ValueError('Invalid YouTube video ID')
+                else:
+                    commands = control_commands(action)
                 with capture_controls():
                     if action == 'open':
                         capture_lease = None
-                    if action == 'play':
-                        response['sourcePlaying'] = ensure_source_playing(body.get('videoId'))
+                        remember_source(video_id)
+                        open_source(video_id, start_at, title)
+                    elif action == 'play':
+                        if source_video_id == video_id and source_resume_at is not None:
+                            wait_for_blank_title(timeout=1)
+                            start_at = start_at or min(source_resume_at, 604800)
+                            open_source(video_id, start_at)
+                        remember_source(video_id)
+                        response['sourcePlaying'] = ensure_source_playing(video_id)
                         capture_lease = None
                         if start_at and response['sourcePlaying']:
-                            response['positionConfirmed'] = confirm_source_position(body['videoId'], start_at)
-                    for index, command in enumerate(commands):
-                        result = subprocess.run(SSH+[command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-                        if result.returncode:
-                            raise OSError('Browser control failed')
-                        # Firefox needs time to leave fullscreen and focus its URL bar.
-                        if body.get('action') == 'open' and index in (0, 1, 4):
-                            time.sleep(0.6 if index == 0 else 0.2)
-                        if body.get('action') == 'open' and index == 3:
-                            wait_for_blank_title()
-                    if body.get('action') == 'open' and 'title' in body:
-                        wait_for_source_title(body['title'])
+                            response['positionConfirmed'] = confirm_source_position(video_id, start_at)
+                    else:
+                        for command in commands:
+                            result = subprocess.run(SSH + [command], stdout=subprocess.DEVNULL,
+                                                    stderr=subprocess.DEVNULL, timeout=15)
+                            if result.returncode:
+                                raise OSError('Browser control failed')
         except (ValueError, TypeError, json.JSONDecodeError):
             self.send_error(400); return
         except AdapterStopping:
@@ -644,6 +728,7 @@ def serve(port):
         signal.signal(signal.SIGINT, request_shutdown)
         signal.signal(signal.SIGTERM, request_shutdown)
         server.timeout = 0.25
+        threading.Thread(target=watch_idle_source, daemon=True).start()
         while not STOPPING.is_set():
             server.handle_request()
 
