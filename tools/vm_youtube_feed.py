@@ -92,10 +92,9 @@ if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
     url.searchParams.get('v') !== arguments[0]) return null;
 const player = document.querySelector('#movie_player');
 const video = player?.querySelector('video');
-if (!video) return null;
-const seconds = !player.classList.contains('ad-showing') && !video.ended &&
+const seconds = video && !player.classList.contains('ad-showing') && !video.ended &&
   Number.isFinite(video.currentTime) ? Math.max(0, Math.floor(video.currentTime)) : 0;
-video.pause();
+video?.pause();
 setTimeout(() => location.replace('about:blank'), 0);
 return seconds;
 """
