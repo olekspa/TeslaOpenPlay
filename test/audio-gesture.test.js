@@ -166,6 +166,61 @@ test('Stop releases the startup watchdog while audio resume is still pending', a
   await opening;
 });
 
+test('Web Audio requests the media session and restores it on pause and stop', async t => {
+  let type = 'ambient';
+  const changes = [];
+  const session = {
+    get type() { return type; },
+    set type(value) { changes.push(value); type = value; },
+  };
+  t.mock.getter(globalThis, 'navigator', () => ({ audioSession: session }));
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  const open = () => {
+    let finishResume;
+    player.preparedAudio = {
+      state: 'suspended',
+      resume() {
+        assert.equal(session.type, 'playback');
+        return new Promise(resolve => { finishResume = resolve; });
+      },
+      close: async () => {},
+    };
+    return [player.play('/video'), () => finishResume()];
+  };
+  const [first, finishFirst] = open();
+  await player.pause();
+  assert.equal(session.type, 'ambient');
+  const [second, finishSecond] = open();
+  finishFirst();
+  await first;
+  assert.equal(session.type, 'playback');
+  await player.stop();
+  finishSecond();
+  await second;
+  assert.deepEqual(changes, ['playback', 'ambient', 'playback', 'ambient']);
+});
+
+test('Web Audio still starts if the browser refuses the media session request', async t => {
+  t.mock.getter(globalThis, 'navigator', () => ({
+    audioSession: {
+      get type() { return 'auto'; },
+      set type(_value) { throw new Error('Unavailable'); },
+    },
+  }));
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  let finishResume;
+  player.preparedAudio = {
+    state: 'suspended',
+    resume: () => new Promise(resolve => { finishResume = resolve; }),
+    close: async () => {},
+  };
+  const opening = player.play('/video');
+  assert.equal(typeof finishResume, 'function');
+  await player.stop();
+  finishResume();
+  await opening;
+});
+
 test('native audio errors retry Web Audio at the last canvas position', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
   player.url = '/video';

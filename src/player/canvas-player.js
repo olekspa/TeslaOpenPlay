@@ -111,6 +111,17 @@ export class CanvasPlayer {
         audio = this.browserAudio.audio;
         audio.pause();
       } else {
+        // WebKit can route Web Audio as ambient sound, which follows iPhone Silent Mode.
+        try {
+          const session = globalThis.navigator?.audioSession;
+          const previous = session?.type;
+          if (previous && previous !== 'playback') {
+            session.type = 'playback';
+            this.audioSessionOverride = { session, previous };
+          }
+        } catch {
+          // The browser's default routing still works if this optional API is unavailable.
+        }
         audio = this.audio = this.preparedAudio || new AudioContext();
         this.preparedAudio = null;
         await audio.resume();
@@ -473,6 +484,15 @@ export class CanvasPlayer {
     }
     for (const input of this.inputs.splice(0)) input.dispose();
     if (audio && audio.state !== 'closed') audio.close().catch(() => {});
+    const override = this.audioSessionOverride;
+    this.audioSessionOverride = null;
+    if (override) {
+      try {
+        if (override.session.type === 'playback') override.session.type = override.previous;
+      } catch {
+        // Some clients become unavailable while the page is being dismissed.
+      }
+    }
   }
 }
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
