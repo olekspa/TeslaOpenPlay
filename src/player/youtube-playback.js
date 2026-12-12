@@ -99,7 +99,7 @@ export class YouTubePlayback {
 
   select(item, { firefox = false, position = 0, skipSponsors = true, quality = '720p30', previousRelease } = {}) {
     if (!/^[\w-]{11}$/.test(item.id || '')) throw new Error('Invalid YouTube video identifier.');
-    const session = { item, quality, controller: new AbortController(), started: false, refreshed: false };
+    const session = { item, quality, skipSponsors, controller: new AbortController(), started: false, refreshed: false };
     const ready = Promise.allSettled([this.replace(session, true, { requireIdle: true }), previousRelease]);
     return this.enqueue(async () => {
       try {
@@ -112,12 +112,16 @@ export class YouTubePlayback {
           return;
         }
         session.deadline = Date.now() + DIRECT_START_MS;
-        session.sponsors = skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
+        session.sponsors = session.skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
         await this.openDirectOrCapture(session, position);
       } catch (error) {
         await this.reportFailure(session, error);
       }
     });
+  }
+
+  disableSponsorSkips() {
+    if (this.session) this.session.skipSponsors = false;
   }
 
   async loadSponsors(session) {
@@ -139,7 +143,9 @@ export class YouTubePlayback {
         session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
       const qualityQuery = session.quality === '480p30' ? '?quality=480' : '';
       const media = await this.api('/api/youtube/streams/' + session.item.id + qualityQuery, { signal });
-      const sponsors = await session.sponsors;
+      const segments = await session.sponsors;
+      // Opting out while a lookup is pending also applies to automatic retries.
+      const sponsors = session.skipSponsors ? segments : [];
       if (this.session !== session) return;
       const startupMs = session.deadline - Date.now();
       if (startupMs <= 0) throw new Error('Direct playback took too long to start.');

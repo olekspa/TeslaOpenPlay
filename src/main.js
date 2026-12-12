@@ -114,7 +114,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <div id="yt-results" class="yt-grid" aria-busy="false"><p class="yt-empty">Search YouTube to find a video.</p></div>
   </section>
 </section>
-<section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p id="jf-signin-hint" role="status">Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" placeholder="Search movies and episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
+<section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p id="jf-signin-hint" role="status">Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" placeholder="Movies or episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
 <section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="playback-timeline"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek video" disabled><span id="time">0:00 / 0:00</span><span id="playback-resolution" role="status" title="Video resolution" hidden></span></div><div class="controls"><button id="toggle" class="round" aria-label="Play or pause">▶</button><button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
   <summary>Playback diagnostics</summary>
   <dl>
@@ -245,6 +245,7 @@ const player = new CanvasPlayer($('canvas'), {
   onSkip: message,
   onSkipFailure() {
     $('#skip-sponsors').checked = false;
+    youtube.disableSponsorSkips();
     message('Sponsor skip did not load. Resuming with sponsor skipping off.');
   },
 });
@@ -347,6 +348,11 @@ function showAuth(user) {
     resumeCatalogue = undefined;
     catalogueLoaded = false;
     cataloguePath = [];
+    catalogueSearch = '';
+    catalogueOffset = null;
+    $('#jf-search').reset();
+    $('#jf-status').textContent = '';
+    $('#jf-catalogue').setAttribute('aria-busy', 'false');
     replaceArtworkCards($('#jf-catalogue'));
   } else if (!$('#jellyfin').hidden && !catalogueLoaded) {
     void browseJellyfin([]);
@@ -659,12 +665,16 @@ let resumeCatalogue;
 let catalogueLoaded = false;
 let cataloguePath = [];
 let catalogueOffset = null;
+let catalogueSearch = '';
+let jellyfinRetryPosition = 0;
 
 async function playJellyfin(item, startAt = 0, resume) {
   requireBrowserPlayback(window);
   const previousRelease = leaveJellyfin();
   jellyfinItem = item;
   jellyfinResume = resume;
+  // A failed lookup has no player URL. Avoid reusing the last title's clock.
+  jellyfinRetryPosition = startAt;
   setTheaterMode(true);
   const request = ++playbackRequest;
   const controller = jellyfinLookup = new AbortController();
@@ -676,10 +686,11 @@ async function playJellyfin(item, startAt = 0, resume) {
   let attempts = 0;
   let phase = '';
   $('#title').textContent = item.name;
-  wait('Asking Jellyfin for sources');
   player.preparePlayback();
   try {
-    await Promise.all([previousRelease, youtube.replace(null, true, { requireIdle: true })]);
+    const stopped = youtube.replace(null, true, { requireIdle: true });
+    wait('Asking Jellyfin for sources');
+    await Promise.all([previousRelease, stopped]);
     await open(resume?.conversion, resume?.source, resume?.alternateSource);
   } catch (error) {
     if (request !== playbackRequest) return;
@@ -690,6 +701,7 @@ async function playJellyfin(item, startAt = 0, resume) {
 
   function wait(detail) {
     phase = detail;
+    screenEmpty.querySelector('strong').textContent = 'Opening video…';
     message(item.name + ' · ' + detail + '…');
     const elapsed = $('#playback-elapsed');
     elapsed.hidden = false;
@@ -702,6 +714,7 @@ async function playJellyfin(item, startAt = 0, resume) {
   async function open(conversion, source = 0, alternateSource = null, position = startAt) {
     if (request !== playbackRequest) return;
     attempts++;
+    jellyfinRetryPosition = position;
     if (conversion) wait('Requesting ' + conversion.toUpperCase() + ' audio from Jellyfin');
     else if (source) wait('Trying another Jellyfin source');
     try {
@@ -796,6 +809,7 @@ async function playJellyfin(item, startAt = 0, resume) {
       if (attempts < 4 && tryAnother(alternateSource)) return;
       player.discardPreparedAudio();
       message(phase + ' · ' + error.message);
+      screenEmpty.querySelector('strong').textContent = 'Press Play to retry';
     }
 
     function tryAnother(nextSource) {
@@ -906,6 +920,12 @@ window.addEventListener('pageshow', () => {
   resumeVisibleBrowsing();
 });
 
+const artworkIcons = {
+  folder: '<svg viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>',
+  episode: '<svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M8 21h8m-6-13 5 3-5 3Z"/></svg>',
+  movie: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4m10 0h4M3 16h4m10 0h4M3 12h18"/></svg>',
+};
+
 function addJellyfinCards(grid, items, path) {
   for (const item of items) {
     const card = document.createElement('button');
@@ -913,14 +933,24 @@ function addJellyfinCards(grid, items, path) {
     card.className = 'jf-card';
     const label = document.createElement('strong');
     label.textContent = item.name;
+    const artwork = document.createElement('span');
+    artwork.className = 'jf-artwork';
+    artwork.setAttribute('aria-hidden', 'true');
+    const symbol = item.folder ? 'folder' : item.type === 'Episode' ? 'episode' : 'movie';
+    artwork.innerHTML = artworkIcons[symbol];
+    card.append(artwork);
     if (item.image) {
       const image = document.createElement('img');
       image.onerror = () => image.remove();
-      card.append(image);
+      artwork.append(image);
       loadNearbyArtwork(image, () => { image.src = '/api/jellyfin/poster/' + encodeURIComponent(item.id); });
     }
     card.append(label);
-    const detail = item.type === 'Episode' && Number.isInteger(item.episode) ? 'Episode ' + item.episode : item.year;
+    let episode = '';
+    if (Number.isInteger(item.episode)) {
+      episode = Number.isInteger(item.season) ? 'S' + item.season + ' E' + item.episode : 'Episode ' + item.episode;
+    }
+    const detail = item.type === 'Episode' ? [item.series, episode].filter(Boolean).join(' · ') : item.year;
     if (detail) {
       const meta = document.createElement('small');
       meta.textContent = detail;
@@ -957,14 +987,16 @@ async function browseJellyfin(path, start = 0, search = '') {
     catalogueLoaded = false;
     replaceArtworkCards(content);
     cataloguePath = path;
+    catalogueSearch = search;
     catalogueOffset = null;
     $('#jf-catalogue-nav').hidden = !parent && !search;
     $('#jf-back').hidden = !parent || path.length === 1;
   }
   more.hidden = true;
+  content.setAttribute('aria-busy', 'true');
   status.textContent = search ? 'Searching…' : 'Loading catalogue…';
   try {
-    const route = search ? 'search?' + new URLSearchParams({ q: search }) :
+    const route = search ? 'search?' + new URLSearchParams({ q: search, start }) :
       'catalogue' + (parent ? '?' + new URLSearchParams({ parent: parent.id, start }) : '');
     const data = await api('/api/jellyfin/' + route, { signal: request.signal });
     if (request.signal.aborted) return;
@@ -973,8 +1005,12 @@ async function browseJellyfin(path, start = 0, search = '') {
       content.append(jellyfinShelf('Libraries', data.libraries, [], 'jf-libraries'));
       if (data.items.length) content.append(jellyfinShelf('Recently added', data.items, []));
     } else if (search) {
-      const items = data.items.map(item => ({ id: item.Id, name: item.Name, type: item.Type, episode: item.IndexNumber, year: item.ProductionYear }));
-      content.append(jellyfinShelf('Search results', items, []));
+      const items = data.items.map(item => ({
+        id: item.Id, name: item.Name, type: item.Type, episode: item.IndexNumber,
+        year: item.ProductionYear, image: item.image, series: item.SeriesName, season: item.ParentIndexNumber,
+      }));
+      if (start) addJellyfinCards(content.querySelector('.jf-grid'), items, []);
+      else content.append(jellyfinShelf('Results for “' + search + '”', items, []));
     } else if (start) {
       addJellyfinCards(content.querySelector('.jf-grid'), data.items, path);
     } else {
@@ -982,13 +1018,14 @@ async function browseJellyfin(path, start = 0, search = '') {
     }
     catalogueOffset = data.next ?? null;
     more.hidden = catalogueOffset === null;
-    status.textContent = (data.libraries || data.items).length ? '' : search ? 'No matching titles.' : 'Nothing to show here.';
+    status.textContent = (data.libraries?.length || data.items.length || start) ? '' : search ? 'No matching titles.' : 'Nothing to show here.';
   } catch (error) {
     if (request.signal.aborted) return;
     status.textContent = error.message;
     more.hidden = catalogueOffset === null;
   } finally {
     if (catalogueRequest === request) {
+      content.setAttribute('aria-busy', 'false');
       catalogueRequest = undefined;
       resumeCatalogue = undefined;
     }
@@ -997,7 +1034,7 @@ async function browseJellyfin(path, start = 0, search = '') {
 
 $('#jf-back').onclick = () => browseJellyfin(cataloguePath.slice(0, -1));
 $('#jf-home').onclick = () => { $('#jf-search').reset(); return browseJellyfin([]); };
-$('#jf-more').onclick = () => browseJellyfin(cataloguePath, catalogueOffset);
+$('#jf-more').onclick = () => browseJellyfin(cataloguePath, catalogueOffset, catalogueSearch);
 $('#jf-search').onsubmit = event => {
   event.preventDefault();
   const search = String(new FormData(event.currentTarget).get('q') || '').trim();
@@ -1110,12 +1147,13 @@ $('#toggle').onclick = async () => {
     await youtube.toggleCapture();
     return;
   }
+  if (jellyfinItem && !jellyfinGrant) {
+    const position = player.url ? player.position : jellyfinRetryPosition;
+    return player.ended ? playJellyfin(jellyfinItem) : playJellyfin(jellyfinItem, position, jellyfinResume);
+  }
   if (!player.url) {
     message('Select a video to begin.');
     return;
-  }
-  if (jellyfinItem && !jellyfinGrant) {
-    return player.ended ? playJellyfin(jellyfinItem) : playJellyfin(jellyfinItem, player.position, jellyfinResume);
   }
   if (jellyfinItem && player.playing) {
     const request = playbackRequest;
@@ -1146,7 +1184,10 @@ $('#switch-audio').onclick = () => {
   void player.switchAudioOutput();
 };
 $('#skip-sponsors').onchange = event => {
-  if (!event.target.checked && youtube.session) player.disableSponsorSkips();
+  if (!event.target.checked && youtube.session) {
+    youtube.disableSponsorSkips();
+    player.disableSponsorSkips();
+  }
 };
 seekControl.addEventListener('pointerdown', event => {
   if (event.isPrimary && event.button === 0 && !seekControl.disabled) scrubbing = true;
@@ -1175,7 +1216,7 @@ seekControl.onchange = event => {
   if (jellyfinWaitTimer) return;
   if (player.duration <= 0) return;
   const position = player.duration * Number(event.target.value) / 1000;
-  if (jellyfinItem && !jellyfinGrant && !player.paused && position < player.duration) void playJellyfin(jellyfinItem, position);
+  if (jellyfinItem && !jellyfinGrant && !player.paused && position < player.duration) void playJellyfin(jellyfinItem, position, jellyfinResume);
   else void player.seek(position);
 };
 function showTheaterToolbar() {

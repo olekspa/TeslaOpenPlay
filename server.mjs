@@ -247,6 +247,7 @@ function catalogueCards(session, items) {
     return {
       id: item.Id, name: item.Name || 'Untitled', folder, image: Boolean(imageTag), type: item.Type,
       year: item.ProductionYear, episode: item.IndexNumber,
+      ...(item.Type === 'Episode' ? { series: item.SeriesName, season: item.ParentIndexNumber } : {}),
     };
   });
 }
@@ -276,6 +277,9 @@ async function jellyfinCatalogue(req, res, url) {
   }
   const folder = session.catalogue?.get(parent);
   if (!folder?.folder) return send(res, 404, { error: 'Open the Jellyfin library again to browse this folder.' });
+  // Keep a folder in the bounded cache while its children are paged in.
+  session.catalogue.delete(parent);
+  session.catalogue.set(parent, folder);
   const query = new URLSearchParams({
     userId: session.userId, parentId: parent, startIndex: start, limit: String(cataloguePageSize),
     includeItemTypes: catalogueTypes, sortBy: ['Series', 'Season'].includes(folder.type) ? 'IndexNumber,SortName' : 'SortName',
@@ -448,13 +452,27 @@ async function route(req, res) {
     if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     const term = (url.searchParams.get('q') || '').trim();
     if (!term) return send(res, 200, { items: [] });
-    const query = new URLSearchParams({ SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Episode', Limit: '30', EnableUserData: 'false' });
+    const start = url.searchParams.get('start') ?? '0';
+    if (!/^\d{1,7}$/.test(start)) return send(res, 400, { error: 'Invalid search offset.' });
+    const query = new URLSearchParams({
+      SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Episode',
+      StartIndex: start, Limit: '30', EnableUserData: 'false',
+    });
     const controller = new AbortController();
     res.once('close', () => controller.abort());
     const data = await requestJson(`${jellyfinBase}/Users/${encodeURIComponent(session.userId)}/Items?${query}`, {
       headers: { Authorization: authHeader(session) }, signal: controller.signal,
     });
-    return send(res, 200, { items: data.Items || [] });
+    // Retain the field names used by already-open clients. Never forward the
+    // complete upstream DTO (media sources, provider IDs or server paths).
+    const results = data.Items || [];
+    const next = Number(start) + results.length;
+    const items = catalogueCards(session, results).map(card => ({
+      Id: card.id, Name: card.name, Type: card.type, IndexNumber: card.episode,
+      ProductionYear: card.year, SeriesName: card.series, ParentIndexNumber: card.season,
+      image: card.image,
+    }));
+    return send(res, 200, { items, next: results.length && next < data.TotalRecordCount ? next : null });
   }
   if (url.pathname.startsWith('/api/jellyfin/playback/')) {
     const session = sessionFor(req);

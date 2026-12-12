@@ -51,6 +51,22 @@ test('direct playback is selected even when capture is available', async () => {
   assert.equal(calls.at(-1)[2].browserAudio, false);
 });
 
+test('disabling sponsor skips during a lookup survives a stream refresh', async () => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const { playback, calls } = fixture({ resolve() { started.resolve(); return pending.promise; } });
+  const selection = playback.select(first);
+  await started.promise;
+  playback.disableSponsorSkips();
+  pending.resolve({ streamUrl: '/media/fixture', duration: 100 });
+  await selection;
+  assert.deepEqual(calls.at(-1)[2].sponsors, []);
+  playback.markFrame();
+  assert.equal(playback.handlePlayerError(rejected()), true);
+  await playback.pending;
+  assert.deepEqual(calls.filter(([action]) => action === 'begin').map(call => call[2].sponsors), [[], []]);
+});
+
 test('YouTube cancels a superseded selection and waits for the previous activity to release', async () => {
   const { playback, calls } = fixture();
   const cleanup = Promise.withResolvers();

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createJellyfinHls } from '../jellyfin-hls.mjs';
+import { createJellyfinHls, rewriteJellyfinPlaylist } from '../jellyfin-hls.mjs';
 
 test('Jellyfin HLS accepts either UUID spelling and retains item and origin containment', () => {
   const base = 'https://jellyfin.example.test';
@@ -18,6 +18,20 @@ test('Jellyfin HLS accepts either UUID spelling and retains item and origin cont
   });
   assert.throws(() => createJellyfinHls(base, id, key, '/videos/' + 'a'.repeat(32) + '/master.m3u8'), /unsupported/);
   assert.throws(() => createJellyfinHls(base, id, key, 'https://other.example.test' + prefix + 'master.m3u8'), /unsupported/);
+});
+
+test('playlist resources replace mixed-case identity and drop tokens without losing repeated options', async () => {
+  const id = 'a'.repeat(32);
+  const path = '/videos/' + id + '/main.m3u8';
+  const { play } = createJellyfinHls('https://example.test', id, 'b'.repeat(32), path, {
+    deviceId: 'fixture', playSessionId: id,
+  });
+  const body = '#EXTM3U\npart.m4s?A=1&API_KEY=private&DEVICEID=old&A=2&Access_Token=private&PlaySessionId=old\n';
+  const result = await rewriteJellyfinPlaylist(new Response(body), 'https://example.test' + path, play);
+  const key = result.trim().split('/').at(-1);
+  const target = new URL(play.resources.get(key));
+  assert.deepEqual([...target.searchParams], [['A', '1'], ['A', '2'], ['DeviceId', 'fixture'], ['PlaySessionId', id]]);
+  assert.doesNotMatch(result, /private|old/);
 });
 
 test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000 }, async t => {
@@ -100,7 +114,17 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       return res.end('[]');
     }
     if (req.url.startsWith('/Users/user1/Items?')) {
-      assert.equal(new URL(req.url, 'http://localhost').searchParams.get('SearchTerm'), 'fixture title');
+      const params = new URL(req.url, 'http://localhost').searchParams;
+      if (params.get('SearchTerm') === 'episode') {
+        assert.equal(params.get('Limit'), '30');
+        const first = params.get('StartIndex') === '0';
+        return res.end(JSON.stringify({ TotalRecordCount: 2, Items: [{
+          Id: first ? movieId : smallId, Name: 'Pilot', Type: 'Episode', SeriesName: 'Fixture',
+          IndexNumber: 1, ParentIndexNumber: 2, ImageTags: { Primary: 'tag' },
+          Path: 'private', MediaSources: [{ Path: 'private' }],
+        }] }));
+      }
+      assert.equal(params.get('SearchTerm'), 'fixture title');
       res.once('close', searchClosed.resolve);
       searchRequested.resolve();
       return;
@@ -109,6 +133,11 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       const query = new URL(req.url,'http://localhost').searchParams;
       assert.equal(query.get('parentId'),libraryId);
       assert.equal(query.get('userId'),'user1');
+      if (Number(query.get('startIndex')) >= 12) {
+        return res.end(JSON.stringify({ TotalRecordCount: 600, Items: Array.from({ length: 12 }, (_, index) => ({
+          Id: String(Number(query.get('startIndex')) + index).padStart(32, '0'), Name: 'Movie', Type: 'Movie',
+        })) }));
+      }
       const firstPage = query.get('startIndex') === '0';
       return res.end(JSON.stringify({Items:[{Id:movieId,Name:'Test Movie',Type:'Movie',ImageTags:{Primary:'tag'}}],TotalRecordCount:firstPage ? 2 : 1}));
     }
@@ -229,6 +258,21 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   await canceledPoster;
   await posterClosed.promise;
   holdPoster = false;
+  const search = base + '/api/jellyfin/search?q=episode';
+  assert.equal((await fetch(search)).status, 401);
+  assert.equal((await fetch(search + '&start=-1', { headers: { cookie } })).status, 400);
+  const first = await (await fetch(search, { headers: { cookie } })).json();
+  assert.deepEqual(first, { next: 1, items: [{
+    Id: movieId, Name: 'Pilot', Type: 'Episode', SeriesName: 'Fixture', ParentIndexNumber: 2, IndexNumber: 1, image: true,
+  }] });
+  const last = await (await fetch(search + '&start=1', { headers: { cookie } })).json();
+  assert.equal(last.next, null);
+  assert.equal(last.items[0].Id, smallId);
+  for (let start = 12; start <= 540; start += 12) {
+    const page = await fetch(folder + '&start=' + start, { headers: { cookie } });
+    assert.equal(page.status, 200);
+    assert.equal((await page.json()).next, start + 12);
+  }
   const searchAbort = new AbortController();
   const canceledSearch = assert.rejects(fetch(base + '/api/jellyfin/search?q=fixture+title', {
     headers: { cookie }, signal: searchAbort.signal,

@@ -165,8 +165,11 @@ export async function getSponsors(id, signal) {
   const response = await fetch(`${sponsorBase}/api/skipSegments?${q}`, {
     signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
-  if (response.status === 404) return [];
-  if (!response.ok) throw new Error('SponsorBlock is unavailable.');
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    if (response.status === 404) return [];
+    throw new Error('SponsorBlock is unavailable.');
+  }
   const data = await response.json();
   return data.filter(s => s.actionType === 'skip' && Array.isArray(s.segment) && s.segment.length === 2 && s.segment.every(Number.isFinite) && s.segment[0] >= 0 && s.segment[1] > s.segment[0]).map(s => ({segment:s.segment,category:s.category,actionType:'skip'}));
 }

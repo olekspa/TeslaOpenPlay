@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { hash } from 'node:crypto';
 
 export const jellyfinHlsRoute = /^\/jf\/hls\/([\w-]{32})\/([\w-]{24}\.(?:m3u8|mp4|m4s|ts))$/;
 const mediaResource = /^[\w/-]+\.(?:m3u8|mp4|m4s|ts)$/;
@@ -27,18 +27,20 @@ function hlsUrl(value, base, { root, itemId }) {
       canonicalId(pathItem) !== itemId || !mediaResource.test(resource)) {
     throw new Error('Jellyfin supplied an unsupported playlist URL.');
   }
-  for (const name of [...target.searchParams.keys()]) {
-    if (/^(?:api_key|access_token)$/i.test(name)) target.searchParams.delete(name);
-  }
   target.hash = '';
   return target;
 }
 
+// Editing URL.searchParams serializes the entire query on each mutation.
+// Rebuild once per segment, preserving repeated unrelated parameters.
 function setQuery(target, values) {
-  for (const name of [...target.searchParams.keys()]) {
-    if (Object.keys(values).some(key => key.toLowerCase() === name.toLowerCase())) target.searchParams.delete(name);
+  const params = new URLSearchParams();
+  const replaced = new Set(['api_key', 'access_token', ...Object.keys(values).map(key => key.toLowerCase())]);
+  for (const [name, value] of target.searchParams) {
+    if (!replaced.has(name.toLowerCase())) params.append(name, value);
   }
-  for (const [name, value] of Object.entries(values)) target.searchParams.set(name, value);
+  for (const [name, value] of Object.entries(values)) params.append(name, value);
+  target.search = params.toString();
 }
 
 function cappedBitrate(url, key, limit) {
@@ -50,7 +52,7 @@ function cappedBitrate(url, key, limit) {
 function register(play, target) {
   setQuery(target, play.identity);
   const extension = target.pathname.split('.').at(-1);
-  const resource = createHash('sha256').update(target.href).digest('base64url').slice(0, 24) + '.' + extension;
+  const resource = hash('sha256', target.href, 'base64url').slice(0, 24) + '.' + extension;
   if (!play.resources.has(resource) && play.resources.size >= 14500) throw new Error('Jellyfin playlist has too many segments.');
   play.resources.set(resource, target.href);
   return '/jf/hls/' + play.key + '/' + resource;

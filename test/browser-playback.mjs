@@ -52,6 +52,7 @@ try {
     await checkDecoderRecovery(decoderPage);
     await decoderPage.close();
     await checkArtworkScheduling(await context.newPage());
+    await checkLibraryRecovery(await context.newPage());
   } finally {
     await context.close();
   }
@@ -65,6 +66,55 @@ try {
       if (directory) await rm(directory, { recursive: true, force: true });
     }
   }
+}
+
+async function checkLibraryRecovery(page) {
+  page.setDefaultTimeout(8000);
+  await page.setViewportSize({ width: 390, height: 620 });
+  const offsets = [];
+  let lookups = 0;
+  await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: {
+    libraries: [], items: [{ id: 'a'.repeat(32), name: 'Recently added movie', type: 'Movie' }],
+  } }));
+  await page.route('**/api/jellyfin/search?*', route => {
+    const query = new URL(route.request().url()).searchParams;
+    offsets.push([query.get('q'), query.get('start')]);
+    const first = query.get('start') === '0';
+    return route.fulfill({ json: { next: first ? 1 : null, items: [{
+      Id: (first ? 'a' : 'b').repeat(32), Name: first ? 'Pilot' : 'Finale', Type: 'Episode',
+      SeriesName: 'Example', IndexNumber: first ? 1 : 2, ParentIndexNumber: 2, image: first,
+    }] } });
+  });
+  await page.route('**/api/jellyfin/poster/*', route => route.fulfill({ status: 404 }));
+  await page.route('**/api/jellyfin/playback/*', route => ++lookups === 1
+    ? route.fulfill({ status: 502, json: { error: 'Temporary lookup failure' } })
+    : route.fulfill({ json: {
+      streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720,
+    } }));
+  await page.goto(app.href);
+  await page.locator('nav [data-tab=jellyfin]').click();
+  await page.getByText('Recently added movie').waitFor();
+  assert.equal(await page.locator('#jf-status').textContent(), '');
+  await page.getByLabel('Search Jellyfin').fill('two words');
+  const poster = page.waitForResponse(response => response.url().includes('/api/jellyfin/poster/'));
+  await page.locator('#jf-search button').click();
+  await poster;
+  await page.locator('#jf-more').click();
+  await page.getByText('Finale').waitFor();
+  assert.deepEqual(offsets, [['two words', '0'], ['two words', '1']]);
+  assert.equal(await page.locator('.jf-card').count(), 2);
+  assert.equal(await page.locator('#jf-more').isVisible(), false);
+  assert.equal(await page.locator('.jf-card small').first().textContent(), 'Example · S2 E1');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.getByText('Pilot').click();
+  await page.getByText(/Temporary lookup failure/).waitFor();
+  await page.locator('#toggle').press('Space');
+  await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'playing');
+  assert.equal(lookups, 2);
+  await page.locator('#stop').press('Space');
+  await page.close();
+  console.log('Chrome paged Jellyfin search, handled missing art and retried a failed lookup with Play.');
 }
 
 async function checkArtworkScheduling(page) {
