@@ -78,7 +78,9 @@ export class YouTubePlayback {
       void this.stop().catch(error => { if (!this.session) this.message(error.message); });
       return;
     }
-    if (this.mode === 'direct' && this.session?.started && this.player.playing) {
+    // A seek or decoder retry can be opening again after the first frame.
+    // Pause that generation too, or it can start audio in the background.
+    if (this.mode === 'direct' && this.session?.started && !this.player.paused && !this.player.ended) {
       void this.player.pause();
     } else if (this.mode === 'starting' || (this.mode === 'direct' && !this.session?.started)) {
       this.session?.controller.abort();
@@ -99,7 +101,7 @@ export class YouTubePlayback {
 
   select(item, { firefox = false, position = 0, skipSponsors = true, quality = '720p30', previousRelease } = {}) {
     if (!/^[\w-]{11}$/.test(item.id || '')) throw new Error('Invalid YouTube video identifier.');
-    const session = { item, quality, skipSponsors, controller: new AbortController(), started: false, refreshed: false };
+    const session = { item, quality, skipSponsors, firefox, position, controller: new AbortController(), started: false, refreshed: false };
     const ready = Promise.allSettled([this.replace(session, true, { requireIdle: true }), previousRelease]);
     return this.enqueue(async () => {
       try {
@@ -243,7 +245,7 @@ export class YouTubePlayback {
     const source = await this.capture.play(session.item.id, position);
     if (this.session !== session) return;
     this.message('Waiting for Firefox to present the video…');
-    this.captureLease = await this.capture.start(session.item.id, session.controller.signal, session.quality);
+    await this.startCapture(session);
     if (this.session !== session) return;
     this.setMode('capture');
     this.begin(session.item.title, '/capture/index.m3u8', { live: true });
@@ -251,6 +253,13 @@ export class YouTubePlayback {
       ? 'Switched to Firefox and resumed near your playback position.'
       : 'Switched to Firefox. The resume position could not be confirmed.');
     else if (session.fellBack) this.message('Playing via Firefox capture.');
+  }
+
+  async startCapture(session) {
+    // Retain the lease even if polling fails or is cancelled during startup.
+    const { signal } = session.controller;
+    this.captureLease = await this.capture.start(session.item.id, signal, session.quality);
+    if (this.session === session) await this.capture.waitUntilReady?.(signal);
   }
 
   toggleCapture() {
@@ -280,7 +289,7 @@ export class YouTubePlayback {
         this.sourceOwned = true;
         await this.capture.play(session.item.id, 0);
         if (this.session !== session) return;
-        this.captureLease = await this.capture.start(session.item.id, session.controller.signal, session.quality);
+        await this.startCapture(session);
         if (this.session !== session) return;
         this.setMode('capture');
         this.begin(session.item.title, '/capture/index.m3u8', { live: true });
@@ -299,6 +308,7 @@ export class YouTubePlayback {
 
   async reportFailure(session, error) {
     if (this.session !== session) return;
+    if (session.started) session.position = this.player.position;
     await this.player.stop();
     let warning;
     try {

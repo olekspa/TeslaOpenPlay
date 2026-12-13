@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import https from 'node:https';
+import { Readable, Writable } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -31,8 +32,10 @@ if '--flat-playlist' in sys.argv:
 elif sys.argv[-1].endswith(${JSON.stringify(splitId)}):
     print(${JSON.stringify(JSON.stringify(split))})
 else:
-    print(${JSON.stringify(JSON.stringify(result))})
+    print(Path(__file__).with_name('formats.json').read_text(encoding='utf-8'))
 `);
+  const setFormats = formats => writeFile(path.join(dir, 'formats.json'), JSON.stringify({ ...result, formats }));
+  await setFormats(result.formats);
   Object.assign(process.env, {
     PYTHONPATH: dir, YTDLP_PYTHON: process.platform === 'win32' ? 'python' : 'python3',
     YOUTUBE_BROWSER_CONTAINER: '', YOUTUBE_FIREFOX_PROFILE: '',
@@ -59,7 +62,7 @@ else:
     };
     return request;
   });
-  const { searchYouTube, getYouTubeStreams } = await import('../youtube.mjs');
+  const { searchYouTube, getYouTubeStreams, proxyYouTube } = await import('../youtube.mjs');
   const viewer = new AbortController();
   const first = getYouTubeStreams('abcdefghijk', viewer.signal);
   const abandoned = assert.rejects(first, { name: 'AbortError' });
@@ -120,5 +123,50 @@ else:
     assert.equal(media.audioUrl, null);
     assert.equal(cancelled, true);
     assert.deepEqual(requested, ['/video', '/audio', '/fixture']);
+  });
+
+  await t.test('prefer a numbered original AAC track over a default mux or higher bitrate dub', async () => {
+    const original = { ...split.formats[1], format_id: '140-2', language_preference: 10, abr: 96 };
+    const dub = { ...split.formats[2], language_preference: 5, abr: 192 };
+    const requested = [];
+    respond = (name, _signal, send) => { requested.push(name); send(206); };
+    await setFormats([result.formats[0], split.formats[0], dub, original]);
+    const stream = await getYouTubeStreams('abcdefghijk');
+    assert.ok(stream.audioUrl);
+    assert.deepEqual(requested.sort(), ['/audio', '/video']);
+    requested.length = 0;
+    respond = (name, _signal, send) => { requested.push(name); send(name === '/audio' ? 403 : 206); };
+    await assert.rejects(getYouTubeStreams('abcdefghijk'), /refused/);
+    assert.deepEqual(requested.sort(), ['/audio', '/video']);
+    requested.length = 0;
+    await setFormats([result.formats[0], split.formats[0], dub, { ...original, ext: 'webm', acodec: 'opus' }]);
+    await assert.rejects(getYouTubeStreams('abcdefghijk'), /refused/);
+    assert.deepEqual(requested, []);
+  });
+
+  await t.test('long playback extends a media grant only for successful GETs', async sub => {
+    await setFormats(result.formats);
+    let now = Date.now();
+    sub.mock.method(Date, 'now', () => now);
+    respond = (_name, _signal, send) => send(206);
+    const { streamUrl } = await getYouTubeStreams('abcdefghijk');
+    let upstreamStatus = 206;
+    probes.mock.mockImplementation((_url, _options, callback) => ({
+      setTimeout() {}, on() {},
+      end() { callback(Object.assign(Readable.from(['abc']), { statusCode: upstreamStatus, headers: {} })); },
+    }));
+    const read = async (minutes, method = 'GET') => {
+      now += minutes * 60_000;
+      const response = new Writable({ write(_chunk, _enc, done) { done(); } });
+      response.writeHead = status => { response.status = status; };
+      await proxyYouTube({ method, headers: {} }, response, streamUrl.split('/').at(-1));
+      return response.status;
+    };
+    assert.equal(await read(40), 206);
+    assert.equal(await read(40), 206);
+    assert.equal(await read(40, 'HEAD'), 206);
+    upstreamStatus = 403;
+    assert.equal(await read(2), 403);
+    assert.equal(await read(4), 404);
   });
 });

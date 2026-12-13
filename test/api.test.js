@@ -60,6 +60,11 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   const smallId = 'e'.repeat(32);
   const largeId = 'f'.repeat(32);
   const highBitrateId = '1'.repeat(32);
+  const manyId = '2'.repeat(32), excessiveId = '3'.repeat(32);
+  const slowLookup = '4'.repeat(32);
+  let waiting = 0;
+  const bothPending = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
   const limitedSources = new Map([
     [saverId, { width: 1280, height: 720, bitrate: 3_000_000, saver: true }],
     [smallId, { width: 854, height: 480, bitrate: 950_000, saver: true }],
@@ -113,8 +118,19 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       latestRequested.resolve();
       return res.end('[]');
     }
-    if (req.url.startsWith('/Users/user1/Items?')) {
+    if (req.url.startsWith('/UserItems/Resume?')) {
       const params = new URL(req.url, 'http://localhost').searchParams;
+      assert.equal(params.get('userId'), 'user1');
+      assert.equal(params.get('mediaTypes'), 'Video');
+      assert.equal(params.get('enableUserData'), 'true');
+      const resume = { Id: largeId, Name: 'In progress', Type: 'Movie', RunTimeTicks: 120_000_000,
+        UserData: { PlaybackPositionTicks: 52_000_000, Key: 'private' }, Path: 'private' };
+      return res.end(JSON.stringify({ Items: [resume, { ...resume, Id: saverId, RunTimeTicks: 42 },
+        { ...resume, Id: smallId, UserData: null }, { ...resume, Id: movieId, Type: 'Series' }] }));
+    }
+    if (req.url.startsWith('/Items?') && req.url.includes('SearchTerm=')) {
+      const params = new URL(req.url, 'http://localhost').searchParams;
+      assert.equal(params.get('userId'), 'user1');
       if (params.get('SearchTerm') === 'episode') {
         assert.equal(params.get('Limit'), '30');
         const first = params.get('StartIndex') === '0';
@@ -154,6 +170,16 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       return res.end('fixture');
     }
     const sourceId = req.url.split('/')[2];
+    if (sourceId === slowLookup) {
+      if (++waiting === 2) bothPending.resolve();
+      await unblock.promise;
+      return res.end(JSON.stringify({ MediaSources: [] }));
+    }
+    if (sourceId === manyId || sourceId === excessiveId) {
+      const sources = Array(1012).fill({ Path: 'private'.repeat(sourceId === manyId ? 760 : 2000) });
+      sources.push({ Id: 'usable', SupportsDirectPlay: true });
+      return res.end(JSON.stringify({ MediaSources: sources }));
+    }
     const sourceFixture = limitedSources.get(sourceId);
     if (sourceFixture && req.url.endsWith('/PlaybackInfo?UserId=user1')) {
       const chunks = [];
@@ -241,6 +267,8 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   const home = await (await fetch(catalogue,{headers:{cookie}})).json();
   assert.equal(home.libraries[0].folder,true);
   assert.equal(home.libraries[0].name,'Movies');
+  assert.deepEqual(home.continuing, [{ id: largeId, name: 'In progress', type: 'Movie',
+    folder: false, image: false, resumeAt: 5.2, duration: 12 }]);
   const children = await (await fetch(folder,{headers:{cookie}})).json();
   assert.equal(children.next,1);
   assert.equal(children.items[0].name,'Test Movie');
@@ -261,6 +289,7 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   const search = base + '/api/jellyfin/search?q=episode';
   assert.equal((await fetch(search)).status, 401);
   assert.equal((await fetch(search + '&start=-1', { headers: { cookie } })).status, 400);
+  assert.equal((await fetch(search + 'x'.repeat(180), { headers: { cookie } })).status, 400);
   const first = await (await fetch(search, { headers: { cookie } })).json();
   assert.deepEqual(first, { next: 1, items: [{
     Id: movieId, Name: 'Pilot', Type: 'Episode', SeriesName: 'Fixture', ParentIndexNumber: 2, IndexNumber: 1, image: true,
@@ -281,6 +310,26 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   searchAbort.abort();
   await canceledSearch;
   await searchClosed.promise;
+  const lookup = (id, method = 'GET') => fetch(base + '/api/jellyfin/playback/' + id, { method, headers: { cookie } });
+  assert.equal((await lookup(manyId, 'HEAD')).status, 405);
+  const blocked = [lookup(slowLookup), lookup(slowLookup)];
+  try {
+    await bothPending.promise;
+    const busy = await lookup(manyId);
+    assert.equal(busy.status, 503);
+    assert.equal(busy.headers.get('retry-after'), '3');
+  } finally {
+    unblock.resolve();
+    await Promise.all(blocked);
+  }
+  const excessive = await lookup(excessiveId);
+  assert.equal(excessive.status, 502);
+  assert.match((await excessive.json()).error, /too much source data/);
+  const many = await (await lookup(manyId)).json();
+  assert.equal(many.sourceIndex, 1012);
+  const reopened = await (await lookup(manyId + '?source=' + many.sourceIndex)).json();
+  assert.equal(reopened.sourceIndex, many.sourceIndex);
+  assert.doesNotMatch(JSON.stringify(many), /private/);
   const info=await (await fetch(base+'/api/jellyfin/playback/abcdef12',{headers:{cookie}})).json(); assert.ok(!info.streamUrl.includes('test-secret'));
   const stream=await fetch(base+info.streamUrl+'&static=false&mediaSourceId=override',{headers:{cookie,range:'bytes=0-2'}}); assert.equal(stream.status,206); assert.equal(await stream.text(),'abc'); assert.equal(seenRange,'bytes=0-2'); assert.match(seenAuth,/test-secret/);
   assert.equal(seenMediaQuery.get('static'),'true');

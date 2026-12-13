@@ -18,12 +18,28 @@ test('playback diagnostics expose timing and scheduled audio, without retaining 
     firstFrameMs: 425, frameWaitMaxMs: 18, framesDrawn: 8, lateFrames: 2,
     longestFrameGapMs: null, longFrameGaps: 0,
     drawWindowMs: 2000, drawFps: 3.5,
+    requests: 0, failedRequests: 0, headerWaitMaxMs: null,
     width: 640, height: 360, audioAheadMs: 500, audioOutput: 'Web Audio', hardwareAcceleration: 'prefer-hardware',
   });
   stats.framesDrawn = 0;
   player.audio = null;
   assert.equal(player.getDiagnostics().framesDrawn, 8);
   assert.equal(player.getDiagnostics().audioAheadMs, null);
+});
+
+test('seeking into an audio buffer aligns the trimmed sample with the video clock', async () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  const starts = [];
+  player.metrics = {};
+  player.audio = { currentTime: 10, createBufferSource: () => ({
+    connect() {}, start(when, offset) { starts.push([when, offset]); },
+  }) };
+  const end = await player.scheduleAudio([
+    { timestamp: 4.875, buffer: { duration: .25 } },
+    { timestamp: 5.125, buffer: { duration: .25 } },
+  ], 0, 5, 10.5, player.generation);
+  assert.deepEqual(starts, [[10.5, .125], [10.625, 0]]);
+  assert.equal(end, 10.875);
 });
 
 test('canvas gap diagnostics include an in-progress gap and stop counting when playback stops', async () => {

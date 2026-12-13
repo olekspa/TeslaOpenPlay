@@ -74,7 +74,7 @@ export class CanvasPlayer {
     const metrics = this.metrics = {
       openedAt: performance.now(), firstFrameMs: null, frameWaitMaxMs: null,
       lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0,
-      drawIntervals: 0, drawElapsedMs: 0,
+      drawIntervals: 0, drawElapsedMs: 0, requests: 0, failedRequests: 0, headerWaitMaxMs: null,
       framesDrawn: 0, lateFrames: 0, width: 0, height: 0, audioEnd: null, audioOutput: null,
       hardwareAcceleration,
     };
@@ -131,7 +131,23 @@ export class CanvasPlayer {
       if (generation !== this.generation) return;
       const retry = (attempt, error) => !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE', 'JELLYFIN_AUTH_REQUIRED'].includes(error?.code) &&
         attempt < (options.live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;
-      const sourceOptions = { getRetryDelay: retry, fetchFn: options.fetchFn, maxCacheSize: rangeCacheBytes };
+      // Measure only requests made by the decoder, without buffering the
+      // response or retaining request URLs, headers, or media contents.
+      const fetchMedia = options.fetchFn || globalThis.fetch;
+      const fetchFn = async (input, init) => {
+        const before = performance.now();
+        metrics.requests++;
+        try {
+          const response = await fetchMedia(input, init);
+          metrics.headerWaitMaxMs = Math.max(metrics.headerWaitMaxMs ?? 0, performance.now() - before);
+          if (!response.ok) metrics.failedRequests++;
+          return response;
+        } catch (error) {
+          if (error?.name !== 'AbortError' && !init?.signal?.aborted) metrics.failedRequests++;
+          throw error;
+        }
+      };
+      const sourceOptions = { getRetryDelay: retry, fetchFn, maxCacheSize: rangeCacheBytes };
       const input = new Input({ formats: options.live ? HLS_FORMATS : ALL_FORMATS, source: new UrlSource(url, sourceOptions) });
       this.inputs.push(input);
       const video = await input.getPrimaryVideoTrack();
@@ -280,6 +296,7 @@ export class CanvasPlayer {
       ++this.generation;
       this.playing = false;
       this.ended = true;
+      this.discardPreparedAudio();
       this.cleanup();
       this.position = this.duration || frameEnd;
       this.onTime(this.position, this.duration);
@@ -322,7 +339,9 @@ export class CanvasPlayer {
       this.nodes.add(node);
       node.onended = () => this.releaseAudioNode(node);
       node.connect(this.audio.destination);
-      const begin = Math.max(when, this.audio.currentTime);
+      // A buffer that straddles a seek must begin on the new playback
+      // clock, even when its original timestamp predates the seek.
+      const begin = Math.max(base, when, this.audio.currentTime);
       node.start(begin, offset);
       audioEnd = Math.max(audioEnd, begin + item.buffer.duration - offset);
       this.metrics.audioEnd = audioEnd;
@@ -369,6 +388,8 @@ export class CanvasPlayer {
       }
     }
     return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, drawWindowMs, drawFps, width, height, audioAheadMs, audioOutput, hardwareAcceleration,
+      requests: this.metrics.requests ?? 0, failedRequests: this.metrics.failedRequests ?? 0,
+      headerWaitMaxMs: this.metrics.headerWaitMaxMs ?? null,
       longestFrameGapMs: gapInProgress ? Math.max(longestFrameGapMs ?? 0, currentGap) : longestFrameGapMs,
       longFrameGaps: longFrameGaps + Number(gapInProgress) };
   }

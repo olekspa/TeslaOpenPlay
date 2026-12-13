@@ -201,6 +201,16 @@ test('a failed automatic downgrade preserves direct mode without starting captur
   assert.ok(!calls.some(call => call[0] === 'capture:open'));
 });
 
+test('a failed Firefox readiness check releases the newly issued lease rather than a later capture', async () => {
+  const { playback, calls } = fixture({ captureLease: 'new-lease' });
+  playback.capture.waitUntilReady = async () => { throw new Error('Status unavailable'); };
+  await playback.select(first, { firefox: true });
+  assert.equal(playback.mode, 'failed');
+  assert.deepEqual(calls.at(-1), ['capture:stop', 'new-lease', undefined]);
+  assert.equal(playback.sourceOwned, false);
+  assert.ok(!calls.some(call => call[0] === 'begin'));
+});
+
 test('Stop waits for a late capture start and cleans up without starting the canvas', async () => {
   const started = Promise.withResolvers();
   const finish = Promise.withResolvers();
@@ -256,6 +266,18 @@ test('page exit pauses direct playback and leaves the started session resumable'
   assert.equal(playback.session, session);
   assert.equal(session.controller.signal.aborted, false);
   assert.equal(calls.at(-1)[0], 'player:pause');
+});
+
+test('hiding during a seek pauses an already started direct session before it can restart audio', async () => {
+  const { playback, player, calls } = fixture();
+  await playback.select(first);
+  playback.markFrame();
+  player.playing = false;
+  playback.suspendForPageHide();
+  assert.equal(calls.at(-1)[0], 'player:pause');
+  player.paused = true;
+  playback.suspendForPageHide();
+  assert.equal(calls.filter(call => call[0] === 'player:pause').length, 1);
 });
 
 test('page exit cancels a pending direct lookup', async () => {

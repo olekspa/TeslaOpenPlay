@@ -142,6 +142,17 @@ class CaptureControlTests(unittest.TestCase):
         self.assertGreaterEqual(result['ms'], 19600)
         self.assertEqual(browser.call.call_args.args[0], 'WebDriver:DeleteSession')
 
+    def test_original_audio_switch_is_requested_once_before_stability_check(self):
+        feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
+        browser = Mock()
+        browser.script.side_effect = lambda _code, _id, switched: 'fullscreen' if switched else 'audio-switch-requested'
+        with patch.object(feed['time'], 'monotonic', side_effect=iter(range(12))), patch.object(feed['time'], 'sleep'):
+            result = feed['ensure_fullscreen'](browser, 'abcdefghijk')
+        self.assertEqual(result['seen'], ['audio-switch-requested', 'fullscreen'])
+        self.assertEqual(result['state'], 'fullscreen')
+        with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(result).encode())):
+            module.require_video_fullscreen('abcdefghijk')
+
     def test_fullscreen_ignores_wrong_video_and_reports_timeout_reason(self):
         feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
         clock = 0.0

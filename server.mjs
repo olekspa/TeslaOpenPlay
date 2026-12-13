@@ -38,6 +38,12 @@ const pendingEncodingStops = new Set();
 let activeEncodingStops = 0;
 let shuttingDown = false;
 const maxBodyBytes = 32 * 1024;
+// Multi-source providers can return hundreds of tracks in one PlaybackInfo
+// response. Bound both the decoded size and concurrent lookups, separately
+// from the media reads needed to keep an already playing title running.
+const maxPlaybackInfoBytes = 12 * 1024 * 1024;
+const maxPlaybackLookups = 2;
+let playbackLookups = 0;
 const cataloguePageSize = 12;
 const jellyfinId = /^[a-f0-9]{32}$|^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const catalogueTypes = 'Movie,Series,Season,Episode,BoxSet,Folder,Video';
@@ -87,14 +93,14 @@ function authHeader(session) {
 }
 
 async function requestJson(url, options = {}) {
-  const { timeout = 20_000, signal, ...request } = options;
+  const { timeout = 20_000, signal, limit = 4 * 1024 * 1024, ...request } = options;
   const deadline = AbortSignal.timeout(timeout);
   const response = await fetch(url, { ...request, redirect: 'error', signal: signal ? AbortSignal.any([deadline, signal]) : deadline });
   if (!response.ok) {
     await response.body?.cancel();
     throw Object.assign(new Error(`Upstream returned HTTP ${response.status}`), { status: response.status });
   }
-  return readJson(response.body || [], 4 * 1024 * 1024);
+  return readJson(response.body || [], limit);
 }
 
 async function readJson(req, limit = maxBodyBytes) {
@@ -102,7 +108,7 @@ async function readJson(req, limit = maxBodyBytes) {
   const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw new RangeError('JSON body exceeds its size limit');
+    if (size > limit) throw Object.assign(new RangeError('JSON body exceeds its size limit'), { code: 'JSON_TOO_LARGE' });
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
@@ -236,17 +242,22 @@ function checkpointSessions() {
 
 const sessionCheckpoint = sessionStore && setInterval(checkpointSessions, 5 * 60_000).unref();
 
-function catalogueCards(session, items) {
+function catalogueCards(session, items, includeResume = false) {
   session.catalogue ??= new Map();
-  return (items || []).filter(item => jellyfinId.test(item.Id)).map(item => {
+  return (Array.isArray(items) ? items : []).filter(item => jellyfinId.test(item?.Id)).map(item => {
     const folder = item.IsFolder === true || ['CollectionFolder', 'Series', 'Season', 'BoxSet', 'Folder'].includes(item.Type);
     const imageTag = typeof item.ImageTags?.Primary === 'string' ? item.ImageTags.Primary : '';
     session.catalogue.delete(item.Id);
     while (session.catalogue.size >= 512) session.catalogue.delete(session.catalogue.keys().next().value);
     session.catalogue.set(item.Id, { folder, imageTag, type: item.Type });
+    const ticks = item.UserData?.PlaybackPositionTicks;
+    const duration = item.RunTimeTicks;
+    const resume = includeResume && !folder && Number.isSafeInteger(ticks) && ticks >= 10_000_000 &&
+      Number.isSafeInteger(duration) && duration > ticks;
     return {
       id: item.Id, name: item.Name || 'Untitled', folder, image: Boolean(imageTag), type: item.Type,
       year: item.ProductionYear, episode: item.IndexNumber,
+      ...(resume ? { resumeAt: ticks / 10_000_000, duration: duration / 10_000_000 } : {}),
       ...(item.Type === 'Episode' ? { series: item.SeriesName, season: item.ParentIndexNumber } : {}),
     };
   });
@@ -262,15 +273,22 @@ async function jellyfinCatalogue(req, res, url) {
   const parent = url.searchParams.get('parent');
   const start = url.searchParams.get('start') ?? '0';
   if (parent === null) {
-    const [views, latest] = await Promise.all([
+    const [views, latest, resume] = await Promise.all([
       requestJson(jellyfinBase + '/UserViews?userId=' + user, options),
       requestJson(jellyfinBase + '/Items/Latest?' + new URLSearchParams({
         userId: session.userId, includeItemTypes: 'Movie,Episode,Video', limit: '8', groupItems: 'true',
-      }), options).catch(() => []),
+        enableUserData: 'false', enableImageTypes: 'Primary',
+      }), { ...options, timeout: 4000 }).catch(() => []),
+      requestJson(jellyfinBase + '/UserItems/Resume?' + new URLSearchParams({
+        userId: session.userId, mediaTypes: 'Video', includeItemTypes: 'Movie,Episode,Video',
+        limit: '6', enableUserData: 'true', enableImageTypes: 'Primary', enableTotalRecordCount: 'false',
+      }), { ...options, timeout: 2500 }).catch(() => null),
     ]);
+    if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     const libraries = catalogueCards(session, (views.Items || []).filter(item =>
       [undefined, null, '', 'movies', 'tvshows', 'homevideos', 'boxsets', 'mixed'].includes(item.CollectionType)));
-    return send(res, 200, { libraries, items: catalogueCards(session, latest) });
+    const continuing = catalogueCards(session, resume?.Items, true).filter(card => card.resumeAt);
+    return send(res, 200, { libraries, continuing, items: catalogueCards(session, latest) });
   }
   if (!jellyfinId.test(parent) || !/^\d{1,7}$/.test(start)) {
     return send(res, 400, { error: 'Invalid Jellyfin catalogue request.' });
@@ -283,9 +301,10 @@ async function jellyfinCatalogue(req, res, url) {
   const query = new URLSearchParams({
     userId: session.userId, parentId: parent, startIndex: start, limit: String(cataloguePageSize),
     includeItemTypes: catalogueTypes, sortBy: ['Series', 'Season'].includes(folder.type) ? 'IndexNumber,SortName' : 'SortName',
-    sortOrder: 'Ascending', enableUserData: 'false',
+    sortOrder: 'Ascending', enableUserData: 'false', enableImageTypes: 'Primary',
   });
   const data = await requestJson(jellyfinBase + '/Items?' + query, options);
+  if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
   const items = data.Items || [];
   const next = Number(start) + items.length;
   return send(res, 200, { items: catalogueCards(session, items), next: items.length && next < (data.TotalRecordCount ?? 0) ? next : null });
@@ -452,17 +471,20 @@ async function route(req, res) {
     if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     const term = (url.searchParams.get('q') || '').trim();
     if (!term) return send(res, 200, { items: [] });
+    if (term.length > 180) return send(res, 400, { error: 'Search is limited to 180 characters.' });
     const start = url.searchParams.get('start') ?? '0';
     if (!/^\d{1,7}$/.test(start)) return send(res, 400, { error: 'Invalid search offset.' });
     const query = new URLSearchParams({
-      SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Episode',
+      userId: session.userId, SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Episode',
+      EnableImageTypes: 'Primary',
       StartIndex: start, Limit: '30', EnableUserData: 'false',
     });
     const controller = new AbortController();
     res.once('close', () => controller.abort());
-    const data = await requestJson(`${jellyfinBase}/Users/${encodeURIComponent(session.userId)}/Items?${query}`, {
+    const data = await requestJson(jellyfinBase + '/Items?' + query, {
       headers: { Authorization: authHeader(session) }, signal: controller.signal,
     });
+    if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     // Retain the field names used by already-open clients. Never forward the
     // complete upstream DTO (media sources, provider IDs or server paths).
     const results = data.Items || [];
@@ -475,6 +497,7 @@ async function route(req, res) {
     return send(res, 200, { items, next: results.length && next < data.TotalRecordCount ? next : null });
   }
   if (url.pathname.startsWith('/api/jellyfin/playback/')) {
+    if (req.method !== 'GET') return send(res, 405, { error: 'Use GET to open a stream.' }, { allow: 'GET' });
     const session = sessionFor(req);
     if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     const itemId = url.pathname.split('/').at(-1);
@@ -482,7 +505,7 @@ async function route(req, res) {
     const conversion = url.searchParams.get('conversion');
     if (conversion && !['aac', 'opus'].includes(conversion)) return send(res, 400, { error: 'Invalid Jellyfin conversion.' });
     const firstSource = url.searchParams.get('source') ?? '0';
-    if (!/^\d{1,3}$/.test(firstSource)) return send(res, 400, { error: 'Invalid Jellyfin source.' });
+    if (!/^\d{1,6}$/.test(firstSource)) return send(res, 400, { error: 'Invalid Jellyfin source.' });
     const quality = url.searchParams.get('quality');
     if (quality !== null && quality !== '480') return send(res, 400, { error: 'Invalid playback quality.' });
     const bandwidthSaver = quality === '480';
@@ -506,22 +529,30 @@ async function route(req, res) {
     const force = conversion ? {
       EnableDirectPlay: false, EnableDirectStream: false, AllowVideoStreamCopy: false, AllowAudioStreamCopy: false,
     } : bandwidthSaver ? { EnableDirectStream: false, AllowVideoStreamCopy: false } : {};
+    if (playbackLookups >= maxPlaybackLookups) {
+      return send(res, 503, { error: 'Jellyfin is already looking up other titles. Press Play again shortly.' }, { 'retry-after': '3' });
+    }
     const controller = new AbortController();
     res.once('close', () => controller.abort());
     let data;
+    playbackLookups++;
     try {
       data = await requestJson(`${jellyfinBase}/Items/${encodeURIComponent(itemId)}/PlaybackInfo?UserId=${encodeURIComponent(session.userId)}`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'Authorization': authHeader(session) },
         body: JSON.stringify({ DeviceProfile: profile, MaxStreamingBitrate: bitrate, MaxAudioChannels: 2, ...force }),
-        timeout: 65_000, signal: controller.signal,
+        timeout: 65_000, signal: controller.signal, limit: maxPlaybackInfoBytes,
       });
     } catch (error) {
       if (controller.signal.aborted) return;
+      if (error.code === 'JSON_TOO_LARGE') return send(res, 502, { error: 'Jellyfin returned too much source data. Limit the number of provider results for this title.' });
       if (error.name === 'TimeoutError') return send(res, 504, { error: 'Jellyfin timed out looking up sources. Gelato or AIOStreams may still be searching. Try again.' });
       if ([401, 403].includes(error.status)) return send(res, error.status, { error: 'Jellyfin refused this playback request. Check the account and its playback permissions.' });
       if (error.status === 404) return send(res, 404, { error: 'Jellyfin could not find this title.' });
       return send(res, 502, { error: 'Jellyfin could not finish looking up sources. Check Gelato or AIOStreams if this is an online title.' });
+    } finally {
+      playbackLookups--;
     }
+    if (controller.signal.aborted) return;
     if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     const sources = data.MediaSources || [];
     if (!sources.length) return send(res, 404, { error: 'Jellyfin found no sources for this title. For Gelato titles, check whether AIOStreams can find a stream.' });

@@ -48,6 +48,12 @@ Starting a different source in the same OpenPlay tab stops the current player an
 
 Jellyfin search includes movies and episodes. Use **Load more** to continue the same search. Episode cards show the series, season and episode when available. If a source lookup fails before playback starts, press **Play** to retry the selected title. **Stop** clears the selection.
 
+**Continue watching** reads up to six saved positions from Jellyfin. Pick a card there to resume or pick its regular library or search card to start from the beginning. OpenPlay keeps pause and seek positions in the current player and does not write watch history back to Jellyfin. The library stays available if its optional resume or recently added requests fail.
+
+Use **−10s** and **+10s** in the expanded player, or the left and right arrow keys when the timeline is unfocused. With playback paused you can move to a new position before pressing **Play**. **Back to library** keeps a compact player within reach as you browse. **Expand player** brings back the timeline and diagnostics.
+
+OpenPlay allows two concurrent Jellyfin source lookups and reads up to 12 MiB per lookup. An additional request gets a busy message and can be retried with **Play**. Media ranges and segments for current streams do not use lookup slots. These limits apply to this app only.
+
 Pause releases Jellyfin's stream and any active transcode. Play opens a fresh stream at the current position. When the browser hides OpenPlay, active playback also pauses. For established Firefox capture, OpenPlay requests a stop using the lease for that selection. If a background stop fails and the browser returns, the next selection waits while OpenPlay retries that same lease. The adapter ignores stale leases and still stops an abandoned capture when its media lease expires.
 
 - **YouTube** uses yt-dlp for search and stream negotiation. Direct playback selects compatible media, proxies byte ranges through short-lived same-origin URLs, and can use SponsorBlock as a source of skip intervals. Upstream restrictions can prevent playback for individual titles.
@@ -70,6 +76,10 @@ On Unix, set `OPENPLAY_SESSION_DIRECTORY` to an existing private directory owned
 Production builds include precompressed Brotli and gzip variants of the JavaScript and CSS bundles. Keep the variant files with `dist/` when deploying. The app and included gateways negotiate them through `Accept-Encoding`, with an uncompressed option for older clients.
 
 The decoder bundle loads after you select a video. It can download while the server finds the stream, so the library can stay lightweight while you browse.
+
+Direct YouTube playback prefers explicitly marked original audio, including numbered AAC tracks. If the only identified original is incompatible, the normal Firefox fallback can try the web player. Firefox requests a labelled original when its player exposes the necessary controls. Audio selection is best effort. Successful direct media reads extend OpenPlay's 45-minute idle expiry. Upstream YouTube URLs can still expire independently.
+
+The playback report also includes media request counts, failed requests and the longest time spent waiting for response headers. These cover decoder fetches, excluding native browser audio. A long wait may include server preparation time. It does not measure download speed.
 
 Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
 

@@ -72,6 +72,26 @@ if (video.ended) return 'video-ended';
 if (video.paused) return 'video-paused';
 if (video.readyState < 2) return 'video-buffering';
 if (!document.hasFocus()) return 'page-unfocused';
+// Only change tracks when the player explicitly identifies the original.
+// Continue through the normal fullscreen stability check after the switch.
+if (!arguments[1]) {
+  try {
+    const api = player.wrappedJSObject || player;
+    const isOriginal = track => track?.isOriginal === true ||
+      /\(original\)/i.test(track?.displayName || track?.getLanguageInfo?.()?.name || '');
+    const tracks = api.getAvailableAudioTracks?.();
+    const original = tracks && Array.prototype.find.call(tracks, isOriginal);
+    const current = api.getAudioTrack?.();
+    if (original && current !== original && !isOriginal(current) &&
+        (original.id == null || original.id !== (current?.id ?? current)) &&
+        typeof api.setAudioTrack === 'function') {
+      api.setAudioTrack(original);
+      return 'audio-switch-requested';
+    }
+  } catch {
+    // Player APIs vary across YouTube builds. Capture can still proceed.
+  }
+}
 const full = document.fullscreenElement;
 if (full) {
   if (!full.contains(video)) return 'wrong-fullscreen-element';
@@ -145,8 +165,11 @@ def ensure_fullscreen(browser, video_id):
         deadline = started + 16
         next_click = started
         stable_since = None
+        audio_switch_requested = False
         while time.monotonic() < deadline:
-            state = browser.script(VIDEO_PRESENTATION, video_id)
+            state = browser.script(VIDEO_PRESENTATION, video_id, audio_switch_requested)
+            if state == 'audio-switch-requested':
+                audio_switch_requested = True
             now = time.monotonic()
             if state == 'ad-playing':
                 deadline = started + 33

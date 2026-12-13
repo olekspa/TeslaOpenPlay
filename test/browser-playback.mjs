@@ -53,6 +53,8 @@ try {
     await decoderPage.close();
     await checkArtworkScheduling(await context.newPage());
     await checkLibraryRecovery(await context.newPage());
+    await checkResumeAndDock(await context.newPage());
+    await checkYouTubeRetry(await context.newPage());
   } finally {
     await context.close();
   }
@@ -66,6 +68,102 @@ try {
       if (directory) await rm(directory, { recursive: true, force: true });
     }
   }
+}
+
+async function checkResumeAndDock(page) {
+  page.setDefaultTimeout(10_000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  let loads = 0;
+  let opens = 0;
+  const releases = [];
+  const item = { id: 'c'.repeat(32), name: 'A very long fixture title '.repeat(5), type: 'Movie', resumeAt: 22, duration: 60 };
+  await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue', route => ++loads === 1
+    ? route.fulfill({ status: 502, json: { error: 'Catalogue temporarily unavailable.' } })
+    : route.fulfill({ json: { libraries: [], items: [], continuing: [item] } }));
+  await page.route('**/api/jellyfin/playback/*', route => route.fulfill({ json: {
+    streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720,
+    grant: String(++opens).padStart(32, '0'),
+  } }));
+  await page.route('**/api/jellyfin/release', route => {
+    releases.push(route.request().postDataJSON().grant);
+    return route.fulfill({ json: { ok: true } });
+  });
+  const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+    [...document.querySelectorAll('.controls button, #playback-resolution')].every(element => {
+      const { width, left, right } = element.getBoundingClientRect();
+      return !width || (left >= 0 && right <= innerWidth);
+    }));
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto(app.href);
+  await page.locator('nav [data-tab=jellyfin]').click();
+  await page.getByRole('button', { name: 'Retry' }).click();
+  await page.getByText('Continue watching').waitFor();
+  assert.equal(await page.locator('#jf-status').textContent(), '');
+  assert.equal(await page.locator('.jf-continuing progress').getAttribute('value'), '22');
+  assert.ok(await fits());
+  await page.getByRole('button', { name: /Resume at 0:22/ }).click();
+  await page.locator('#playback-resolution').waitFor();
+  assert.ok(Number(await page.locator('#seek').inputValue()) >= 350);
+  assert.ok(await fits());
+  await page.locator('#toggle').click();
+  await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'paused');
+  const before = Number(await page.locator('#seek').inputValue());
+  await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
+  assert.ok(Number(await page.locator('#seek').inputValue()) >= before + 165);
+  await page.keyboard.press('ArrowLeft');
+  assert.ok(Math.abs(Number(await page.locator('#seek').inputValue()) - before) <= 2);
+  assert.equal(opens, 1, 'paused skips must not start an encoder');
+  await page.locator('#theater').click();
+  for (const width of [320, 390, 720, 1280]) {
+    await page.setViewportSize({ width, height: 640 });
+    assert.ok(await fits(), 'docked player must fit ' + width);
+    assert.equal(await page.locator('#toggle').evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      return rect.top > innerHeight - 120 && rect.bottom <= innerHeight;
+    }), true);
+  }
+  await page.locator('#toggle').click();
+  await page.locator('.theater #playback-resolution').waitFor();
+  assert.equal(opens, 2);
+  assert.equal(releases.length, 1);
+  await page.locator('#stop').click();
+  await page.locator('.player-panel.has-playback').waitFor({ state: 'detached' });
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log('Chrome retried the catalogue, resumed Jellyfin, skipped while paused and used the compact player at four widths.');
+}
+
+async function checkYouTubeRetry(page) {
+  page.setDefaultTimeout(10_000);
+  let requests = 0;
+  await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: { libraries: [], items: [] } }));
+  await page.route('**/api/jellyfin/logout', route => route.fulfill({ json: { ok: true } }));
+  await page.route('**/api/youtube/search?*', route => route.fulfill({ json: {
+    items: [{ id: 'abcdefghijk', title: 'Long fixture', duration: 7384 }],
+  } }));
+  await page.route('https://i.ytimg.com/**', route => route.abort());
+  await page.route('**/api/youtube/streams/*', route => ++requests === 1
+    ? route.fulfill({ status: 503, json: { error: 'Fixture busy' } })
+    : route.fulfill({ json: { streamUrl: '/assets/openplay-check-480.m3u8', height: 480, duration: 60 } }));
+  await page.goto(app.href);
+  await page.getByLabel('Search YouTube').fill('test');
+  await page.locator('#yt-search button').click();
+  await page.getByText('2:03:04').click();
+  await page.getByText('Fixture busy', { exact: true }).waitFor();
+  await page.locator('#toggle').click();
+  await page.locator('#playback-resolution').waitFor();
+  assert.equal(requests, 2);
+  await page.locator('#theater').click();
+  await page.locator('nav [data-tab=jellyfin]').click();
+  await page.locator('#logout').click();
+  await page.locator('#signin').waitFor();
+  assert.equal(await page.locator('.player-panel').getAttribute('data-state'), 'playing');
+  await page.locator('#stop').click();
+  await page.close();
+  console.log('Chrome recovered a failed YouTube lookup with Play and displayed movie-length timestamps.');
 }
 
 async function checkLibraryRecovery(page) {
@@ -394,6 +492,9 @@ async function checkPlayback(page, { quality, width, height }) {
   await report.waitFor();
   const copied = await report.inputValue();
   assert.ok(copied.includes(`Canvas resolution: ${width} × ${height}`));
+  assert.match(copied, /Media requests: [1-9]\d*/);
+  assert.match(copied, /Failed requests: 0/);
+  assert.match(copied, /Longest wait for headers: \d+ ms/);
   assert.ok(copied.includes(`Longest gap between draws: ${gap}`));
   assert.match(copied, /Draw gaps of 250 ms or more: \d+/);
   assert.match(copied, /Average canvas draw rate: [1-9]\d?\.\d fps/);

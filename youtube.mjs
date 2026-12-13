@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 const exec = promisify(execFile);
 const python = process.env.YTDLP_PYTHON || (process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python');
 const entries = new Map();
-const ttl = 45 * 60 * 1000;
+const idleTtl = 45 * 60 * 1000;
 const sponsorBase = process.env.SPONSORBLOCK_BASE || 'https://sponsor.ajay.app';
 const idPattern = /^[\w-]{11}$/;
 const categories = ['sponsor','selfpromo','interaction','intro','outro','preview','filler','music_offtopic'];
@@ -56,7 +56,7 @@ function register(format) {
   for (const [key, value] of entries) if (value.expires < Date.now()) entries.delete(key);
   while (entries.size >= 200) entries.delete(entries.keys().next().value);
   const key = randomBytes(24).toString('base64url');
-  entries.set(key, { url: format.url, expires: Date.now() + ttl });
+  entries.set(key, { url: format.url, expires: Date.now() + idleTtl });
   return `/api/youtube/media/${key}`;
 }
 export async function searchYouTube(query, signal) {
@@ -110,12 +110,24 @@ export async function getYouTubeStreams(id, signal, maxHeight) {
   return withLookupSlot('playback', signal, lookupSignal => resolveYouTubeStreams(id, lookupSignal, maxHeight));
 }
 
+function originalAudio(format) {
+  return format.language_preference === 10 || /\boriginal\b/i.test(format.format_note || '');
+}
+
 async function resolveYouTubeStreams(id, signal, maxHeight) {
   const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
   if (data.is_live || data.live_status === 'is_live') throw new Error('Live streams are not supported yet.');
-  const formats = (data.formats || []).filter(f => f.protocol === 'https' && validStream(f.url));
-  const videos = pickVideoCandidates(formats, maxHeight);
-  const audios = formats.filter(f => f.vcodec === 'none' && f.ext === 'm4a' && /^mp4a\.40\.2/.test(f.acodec || '') && !/-\d+$/.test(f.format_id || '')).sort((a,b) => (b.abr || 0)-(a.abr || 0));
+  const extracted = data.formats || [];
+  // Consider all tracks, including originals only offered in a different codec.
+  const hasOriginal = extracted.some(f => f.acodec && f.acodec !== 'none' && originalAudio(f));
+  const allowed = f => hasOriginal ? originalAudio(f) :
+    f.language_preference !== -10 && !/\b(?:dubbed|descriptive)\b/i.test(f.format_note || '');
+  const formats = extracted.filter(f => f.protocol === 'https' && validStream(f.url));
+  const videos = pickVideoCandidates(formats.filter(f => f.acodec === 'none' || allowed(f)), maxHeight);
+  const audioFormats = formats.filter(f => f.vcodec === 'none' && f.ext === 'm4a' &&
+    /^mp4a\.40\.2(?:\.|$)/.test(f.acodec || '') && allowed(f) &&
+    (hasOriginal || !/-\d+$/.test(f.format_id || '')));
+  const audios = [...new Map(audioFormats.map(f => [f.url, f])).values()].sort((a,b) => (b.abr || 0)-(a.abr || 0));
   if (!videos.length) throw new Error(maxHeight === 480
     ? 'No compatible 480p or lower H.264 stream was found. Try 720p preferred.'
     : 'No compatible H.264 MP4 stream was found for this video.');
@@ -224,5 +236,16 @@ export async function proxyYouTube(req, res, key) {
   for (const h of ['content-type','content-length','content-range','accept-ranges','etag','last-modified']) if (response.headers[h]) headers[h] = response.headers[h];
   res.writeHead(response.statusCode,headers);
   if (req.method === 'HEAD') { response.resume(); return res.end(); }
+  // A long movie should not expire mid-play. Only successful media reads
+  // extend this opaque handle. Never resurrect an evicted entry.
+  const touch = () => {
+    if (entries.get(key) !== entry) return;
+    entry.expires = Date.now() + idleTtl;
+    entries.delete(key);
+    entries.set(key, entry);
+  };
+  const media = response.statusCode === 200 || response.statusCode === 206;
+  if (media) touch();
   await pipeline(response,res);
+  if (media) touch();
 }

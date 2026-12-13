@@ -226,7 +226,7 @@ class VideoPresentationError(OSError):
 
 FULLSCREEN_STATES = {
     'not-checked', 'source-mismatch', 'no-video', 'ad-playing', 'video-ended', 'video-paused',
-    'video-buffering', 'page-unfocused', 'wrong-fullscreen-element', 'fullscreen-geometry',
+    'video-buffering', 'page-unfocused', 'wrong-fullscreen-element', 'fullscreen-geometry', 'audio-switch-requested',
     'fullscreen-disabled', 'can-enter', 'no-fullscreen-button', 'fullscreen', 'fullscreen-unstable',
 }
 FULLSCREEN_MESSAGES = {
