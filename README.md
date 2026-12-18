@@ -133,6 +133,19 @@ If an eligible YouTube or Jellyfin stream stops delivering media or repeatedly m
 
 During eligible Jellyfin or direct YouTube playback above 480p, use **Switch to 480p** in the player controls to reopen the current video near the same position. This leaves your saved quality preference in place for the next video.
 
+### Media development and VM releases
+
+Use the primary checkout for media development. Keep the local Windows game preview in its own worktree on `codex/game-preview`. Check `git worktree list` and `git status -sb` before switching. Preserve local profiles, playback evidence and untracked build products. The Git revision in the running service is available at `/api/health` for managed releases.
+
+Firefox can reuse up to eight successful stream selections for five minutes. Each reuse checks the media tracks and issues new handles. A stale track triggers fresh extraction. Direct client refreshes bypass reuse. The app logs aggregate lookup time, extraction time, probe count and HTTP 403 count. The capture service logs attempts, height and fallback decisions. A retry can mean a usable lower-resolution result or an upstream failure.
+
+The release helper targets an existing Linux OpenPlay installation with the user services, loopback app on port 18787 and a working Node runtime. It packages committed media code and a fresh Vite build. It excludes local profiles, game sources, environment files and the checkout's existing dist and public directories.
+
+1. From a clean checkout run `npm ci`, the relevant tests and `python tools/media_release.py build output/media.zip` with an unused path in an existing directory. Record the printed Git revision and SHA-256.
+2. Transfer the archive and matching helper over authenticated SSH. On the VM run `python3 media_release.py stage media.zip --sha256 HASH` with the original digest. Staging verifies the package without switching services. Existing playback check clips and older static bundles stay available for open tabs.
+3. When idle, run `python3 media_release.py activate media.zip --sha256 HASH`. The helper records the previous release, switches the app and capture service together, and restores the previous overrides on startup or verification failure. Keep the previous directory for rollback.
+4. Run `python3 media_release.py status` and check the actual client route. If needed use `python3 media_release.py rollback PREVIOUS_DIRECTORY_NAME` while idle. Use trusted archives only. A checksum checks integrity and does not establish origin.
+
 ### Optional playback check
 
 To include the check in a Docker image, build and run the `playback-check` target.
