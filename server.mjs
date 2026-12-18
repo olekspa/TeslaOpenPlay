@@ -856,7 +856,7 @@ const server = http.createServer(async (req, res) => {
     }
   } catch (error) {
     if (res.destroyed) return;
-    if (error?.statusCode === 503) return send(res, 503, { error: error.message }, { 'retry-after': '3' });
+    if (error?.statusCode === 503) return send(res, 503, { error: error.message }, { 'retry-after': String(error.retryAfter ?? 3) });
     const message = error instanceof Error ? error.message : 'Unexpected server error';
     if (res.headersSent) { res.destroy(); return; }
     if (error?.status === 401 && /^\/api\/jellyfin\/(catalogue|search)(?:[?]|$)/.test(req.url)) {

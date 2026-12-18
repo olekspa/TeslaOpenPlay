@@ -33,6 +33,13 @@ class RelayTests(unittest.TestCase):
             self.assertEqual(relay.resolve_media('abcdefghijk', '480p30')['height'], 480)
             self.assertTrue(get.call_args.args[0].endswith('?quality=480&reuse=1'))
 
+    def test_relay_cooldown_goes_straight_to_signed_in_fallback(self):
+        error = urllib.error.HTTPError('http://localhost', 503, 'unavailable', {}, None)
+        with patch.object(relay.urllib.request, 'urlopen', side_effect=error) as get:
+            with self.assertRaises(urllib.error.HTTPError):
+                relay.resolve_media('abcdefghijk', None)
+            get.assert_called_once()
+
     def test_reject_unrelated_routes_and_unbounded_reads(self):
         with patch.object(relay.urllib.request, 'urlopen') as request:
             for path, start, end in [

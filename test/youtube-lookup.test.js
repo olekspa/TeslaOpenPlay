@@ -197,6 +197,24 @@ else:
     assert.equal(await count(), coldCount + 4);
   });
 
+  await t.test('only two consecutive complete refusals cool down the same relay selection', async sub => {
+    await setFormats(result.formats);
+    let now = Date.now();
+    sub.mock.method(Date, 'now', () => now);
+    const lookup = (id = 'qwertyuiopa') => getYouTubeStreams(id, undefined, 480, false, true);
+    respond = (_name, _signal, send) => send(403);
+    await assert.rejects(lookup(), /refused/);
+    await assert.rejects(lookup(), /refused/);
+    const before = await readFile(calls, 'utf8');
+    await assert.rejects(lookup(), { statusCode: 503, retryAfter: 45 });
+    assert.equal(await readFile(calls, 'utf8'), before);
+    respond = (_name, _signal, send) => send(206);
+    assert.equal((await lookup('zzzzzzzzzzz')).height, 480);
+    assert.equal((await getYouTubeStreams('qwertyuiopa', undefined, 480)).height, 480);
+    now += 45001;
+    assert.equal((await lookup()).height, 480);
+  });
+
   await t.test('long playback extends a media grant only for successful GETs', async sub => {
     await setFormats(result.formats);
     let now = Date.now();

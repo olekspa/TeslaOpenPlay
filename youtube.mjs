@@ -108,6 +108,8 @@ export function pickVideoCandidates(formats, maxHeight = 1080) {
 // Keep references to existing opaque grants only. A resume must recheck
 // each track, and the viewer always gets independent, newly issued grants.
 const recent = new Map();
+const refusals = new Map();
+const refusalWindow = 45000;
 async function reuseMedia(key, signal, stats) {
   const row = recent.get(key);
   if (!row) return;
@@ -130,6 +132,15 @@ export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false
   return withLookupSlot('playback', signal, async lookupSignal => {
     const key = id + '/' + (maxHeight ?? 1080);
     if (audioOnly || !reuse) return resolveYouTubeStreams(id, lookupSignal, maxHeight, audioOnly);
+    const last = refusals.get(key);
+    const repeated = last && last.until > Date.now();
+    if (repeated && last.twice) {
+      console.info('Firefox media lookup skipped after repeated HTTP 403 responses');
+      throw Object.assign(new Error('Media temporarily unavailable. Use signed-in Firefox.'), {
+        statusCode: 503, retryAfter: Math.ceil((last.until - Date.now()) / 1000),
+      });
+    }
+    refusals.delete(key);
     const start = performance.now();
     const stats = { denied: 0, probes: 0 };
     let outcome = 'failed';
@@ -147,6 +158,14 @@ export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false
         recent.set(key, { media: { ...media }, expires: Date.now() + 300000 });
       }
       return media;
+    } catch (error) {
+      // Keep the normal retry. Only suppress further relay lookups when
+      // every probed track was denied on two successive attempts.
+      if (!lookupSignal.aborted && stats.probes > 0 && stats.denied === stats.probes) {
+        while (refusals.size >= 16) refusals.delete(refusals.keys().next().value);
+        refusals.set(key, { until: Date.now() + refusalWindow, twice: Boolean(repeated) });
+      }
+      throw error;
     } finally {
       console.info('Firefox media lookup', JSON.stringify({ outcome, ...stats, totalMs: Math.round(performance.now() - start) }));
     }
