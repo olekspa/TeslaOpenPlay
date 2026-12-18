@@ -10,6 +10,15 @@ spec.loader.exec_module(release)
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_release_includes_capture_helpers(self):
+        import ast
+        proxy = Path(release.__file__).with_name('capture_proxy.py')
+        helpers = {node.args[0].value for node in ast.walk(ast.parse(proxy.read_bytes()))
+                   if isinstance(node, ast.Call) and getattr(node.func, 'attr', '') == 'with_name'
+                   and isinstance(node.args[0], ast.Constant) and node.args[0].value.endswith('.py')}
+        self.assertIn('vm_youtube_feed.py', helpers)
+        self.assertTrue({'tools/' + name for name in helpers} <= release.FILES)
+
     def test_busy_capture_and_direct_clients_prevent_switch(self):
         with patch.object(release, 'fetch', return_value=b'{"state":"ready"}'), patch.object(release, 'system') as system:
             with self.assertRaisesRegex(RuntimeError, 'Capture is active'):

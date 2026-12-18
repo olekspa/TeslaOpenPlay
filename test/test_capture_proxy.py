@@ -234,6 +234,18 @@ class CaptureControlTests(unittest.TestCase):
             with self.assertRaises((OSError, ValueError)):
                 module.read_packet(io.BytesIO(data))
 
+    def test_end_time_is_stable_and_scoped_to_the_lease(self):
+        with patch.multiple(module, VM_LOCAL=True, capture_lease='lease1', source_video_id='abcdefghijk',
+                            monitor_lease=None, monitor_end=None, monitor_next=0, capture_started_at=10), \
+                patch.object(module.subprocess, 'run') as run, patch.object(module, 'capture_status', return_value='ready'), \
+                patch.object(module.time, 'monotonic', side_effect=[30, 35]):
+            run.return_value.stdout = b'"ended"'
+            module.monitor_capture(30)
+            module.monitor_capture(35)
+            self.assertEqual(module.capture_details()['endedAtCapture'], 20)
+            module.capture_lease = 'lease2'
+            self.assertNotIn('endedAtCapture', module.capture_details())
+
     def test_monitor_retries_only_twice_and_resets_with_new_lease(self):
         with patch.multiple(module, VM_LOCAL=True, capture_lease='lease1', source_video_id='abcdefghijk',
                             monitor_lease=None, monitor_position=0, monitor_retries=0, monitor_next=0), \

@@ -364,6 +364,8 @@ def capture_details():
     status = {'state': capture_status()}
     if lease and lease == capture_lease and status['state'] in ('ready', 'starting'):
         status['tag'] = capture_tag(lease)
+        if monitor_end and monitor_end[0] == lease:
+            status['endedAtCapture'] = monitor_end[1]
         sample = monitor_sample
         if sample and sample[0] == lease:
             status.update(sourceSeconds=sample[1], captureSeconds=sample[2])
@@ -395,13 +397,14 @@ def unload_idle_video(video_id):
     return position
 
 
+monitor_end = None
 monitor_lease = None
 monitor_position = monitor_retries = monitor_next = 0
 
 
 def monitor_capture(now):
     # Caller holds CONTROL_LOCK, but never hold CAPTURE_LOCK over Docker I/O.
-    global monitor_lease, monitor_position, monitor_retries, monitor_next, monitor_sample
+    global monitor_lease, monitor_position, monitor_retries, monitor_next, monitor_sample, monitor_end
     if not VM_LOCAL or not capture_lease or not source_video_id:
         return
     if monitor_lease != capture_lease:
@@ -418,7 +421,11 @@ def monitor_capture(now):
         value = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return
-    if type(value) is int and value >= 0:
+    if value == 'ended':
+        if not monitor_end or monitor_end[0] != monitor_lease:
+            monitor_end = (monitor_lease, round(time.monotonic() - capture_started_at, 2))
+    elif type(value) is int and value >= 0:
+        monitor_end = None
         monitor_position = value
         monitor_sample = (monitor_lease, value, round(time.monotonic() - capture_started_at, 2))
     elif value == 'native-error':

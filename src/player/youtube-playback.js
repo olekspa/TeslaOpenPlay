@@ -90,6 +90,14 @@ export class YouTubePlayback {
         if (samples.length > 32) samples.shift();
       }
     }
+    // The source can end well ahead of the viewer. Let scheduled audio
+    // drain to the observed end before releasing the lease and advancing.
+    if (status?.tag && status.tag === this.capture.tag && !session.item.live && this.player.playing &&
+        Number.isFinite(status.endedAtCapture) && status.endedAtCapture >= 0 &&
+        this.player.consumedCaptureTime?.() >= status.endedAtCapture) {
+      this.player.finishCapture();
+      return;
+    }
     const failure = captureError(status, this.capture.tag);
     if (failure) {
       const position = status.firefoxFailedAt;

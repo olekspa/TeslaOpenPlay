@@ -48,6 +48,10 @@ Starting a different source in the same OpenPlay tab stops the current player an
 
 Jellyfin search includes movies and episodes. Use **Load more** to continue the same search. Episode cards show the series, season and episode when available. If a source lookup fails before playback starts, press **Play** to retry the selected title. **Stop** clears the selection.
 
+**Up next** holds up to 50 items. Use **Play next** to move a video to the front or **+ Queue** to append it. The queue takes priority over the next Jellyfin episode. Automatic episode playback starts enabled and can be switched off in **Up next**. Jellyfin entries last only in this tab and clear on sign-out.
+
+This browser stores YouTube queue entries and the last 40 non-live videos with their resume positions. Anyone using the same browser profile on the same site can see them. Clear the queue and history separately, or turn off history to erase saved positions and stop recording them. A failed offline media read waits up to eight seconds for the network before retrying once. A working LAN stream keeps running even if the browser reports being offline.
+
 **Continue watching** reads up to six saved positions from Jellyfin. Pick a card there to resume or pick its regular library or search card to start from the beginning. OpenPlay keeps pause and seek positions in the current player and does not write watch history back to Jellyfin. The library stays available if its optional resume or recently added requests fail.
 
 Use **−10s** and **+10s** in the expanded player, or the left and right arrow keys when the timeline is unfocused. With playback paused you can move to a new position before pressing **Play**. **Back to library** keeps a compact player within reach as you browse. **Expand player** brings back the timeline and diagnostics.

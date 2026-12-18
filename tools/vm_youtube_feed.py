@@ -388,6 +388,7 @@ const v = p?.querySelector('video');
 if (url.hostname==='127.0.0.1' && /^\/[a-f0-9]{32}\/watch$/.test(url.pathname) &&
     url.searchParams.get('v')===id && v && document.fullscreenElement?.contains(v)) {
   const n=(window.wrappedJSObject||window).nativePlayer;
+  if (v.ended && !v.error && !n?.audio.error) return 'ended';
   return v.error || n?.audio.error ? 'native-error' : Math.floor(v.currentTime);
 }
 if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
@@ -395,6 +396,7 @@ if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
     !document.fullscreenElement?.contains(v) || p.classList.contains('ad-showing')) return null;
 const api = p.wrappedJSObject || p;
 if (api.getVideoData?.()?.video_id !== id) return null;
+if (v.ended && !v.error) return 'ended';
 if (!v.paused && v.readyState >= 2) return Math.floor(v.currentTime);
 const error = p.querySelector('.ytp-error-content-wrap');
 if (retry && !v.ended && v.readyState === 0 && api.getPlayerState?.() === -1 &&

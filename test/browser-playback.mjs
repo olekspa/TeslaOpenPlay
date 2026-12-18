@@ -79,7 +79,7 @@ async function checkResumeAndDock(page) {
   const releases = [];
   const item = { id: 'c'.repeat(32), name: 'A very long fixture title '.repeat(5), type: 'Movie', resumeAt: 22, duration: 60 };
   await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
-  await page.route('**/api/jellyfin/catalogue', route => ++loads === 1
+  await page.route('**/api/jellyfin/catalogue?shelf=libraries', route => ++loads === 1
     ? route.fulfill({ status: 502, json: { error: 'Catalogue temporarily unavailable.' } })
     : route.fulfill({ json: { libraries: [], items: [], continuing: [item] } }));
   await page.route('**/api/jellyfin/playback/*', route => route.fulfill({ json: {
@@ -139,7 +139,7 @@ async function checkYouTubeRetry(page) {
   page.setDefaultTimeout(10_000);
   let requests = 0;
   await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
-  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: { libraries: [], items: [] } }));
+  await page.route('**/api/jellyfin/catalogue?shelf=libraries', route => route.fulfill({ json: { libraries: [], items: [] } }));
   await page.route('**/api/jellyfin/logout', route => route.fulfill({ json: { ok: true } }));
   await page.route('**/api/youtube/search?*', route => route.fulfill({ json: {
     items: [{ id: 'abcdefghijk', title: 'Long fixture', duration: 7384 }],
@@ -172,7 +172,7 @@ async function checkLibraryRecovery(page) {
   const offsets = [];
   let lookups = 0;
   await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
-  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: {
+  await page.route('**/api/jellyfin/catalogue?shelf=libraries', route => route.fulfill({ json: {
     libraries: [], items: [{ id: 'a'.repeat(32), name: 'Recently added movie', type: 'Movie' }],
   } }));
   await page.route('**/api/jellyfin/search?*', route => {
@@ -224,7 +224,7 @@ async function checkArtworkScheduling(page) {
   const image = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
   let requests = 0;
   await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
-  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: { libraries: [], items } }));
+  await page.route('**/api/jellyfin/catalogue?shelf=libraries', route => route.fulfill({ json: { libraries: [], items } }));
   await page.route('**/api/jellyfin/playback/*', route => route.fulfill({
     json: { streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0, sourceHeight: 720 },
   }));
@@ -387,7 +387,7 @@ async function checkDecoderOverlap(page) {
     if (request.resourceType() === 'script') scripts.add(request.url());
   });
   await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
-  await page.route('**/api/jellyfin/catalogue', route => route.fulfill({ json: {
+  await page.route('**/api/jellyfin/catalogue?shelf=libraries', route => route.fulfill({ json: {
     libraries: [], items: [{ id: 'a'.repeat(32), name: 'Cold-start fixture', type: 'Movie' }],
   } }));
   let releaseLookup;

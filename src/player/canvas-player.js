@@ -1,3 +1,4 @@
+import { resilientRead } from './continuity.js';
 import { normalizeSegments, segmentAt } from './sponsors.js';
 import { audioTimelineOrigin } from './timeline.js';
 import { PlaybackProgress } from './playback-progress.js';
@@ -47,6 +48,8 @@ export class CanvasPlayer {
     this.onError = callbacks.onError || (() => {}); this.onSkip = callbacks.onSkip || (() => {}); this.generation = 0;
     this.onSkipFailure = callbacks.onSkipFailure || (() => {});
     this.onFirstFrame = callbacks.onFirstFrame || (() => {});
+    this.onNetwork = callbacks.onNetwork || (() => {});
+    this.keepForNext = callbacks.keepForNext || (() => false);
     this.onVideoSize = callbacks.onVideoSize || (() => {});
     this.inputs = []; this.nodes = new Set(); this.position = 0; this.duration = 0; this.preparedAudio = null;
   }
@@ -160,11 +163,19 @@ export class CanvasPlayer {
       // Measure only requests made by the decoder, without buffering the
       // response or retaining request URLs, headers, or media contents.
       const fetchMedia = options.fetchFn || globalThis.fetch;
+      const reads = this.reads = new AbortController();
+      let waiting = 0;
+      const network = delta => {
+        waiting += delta;
+        if (generation === this.generation) this.onNetwork(waiting > 0);
+      };
       const fetchFn = async (input, init) => {
         const before = performance.now();
         metrics.requests++;
         try {
-          const response = await fetchMedia(input, init);
+          const original = init?.signal ?? input?.signal;
+          const signal = original ? AbortSignal.any([original, reads.signal]) : reads.signal;
+          const response = await resilientRead(fetchMedia, input, init, signal, network);
           metrics.headerWaitMaxMs = Math.max(metrics.headerWaitMaxMs ?? 0, performance.now() - before);
           if (!response.ok) metrics.failedRequests++;
           return response;
@@ -401,11 +412,12 @@ export class CanvasPlayer {
       ++this.generation;
       this.playing = false;
       this.ended = true;
-      this.discardPreparedAudio();
+      if (this.keepForNext()) this.retainAudio();
+      else this.discardPreparedAudio();
       this.cleanup();
       this.position = this.duration || frameEnd;
       this.onTime(this.position, this.duration);
-      this.onState('ended');
+      this.onState('ended', true);
     } catch (error) {
       if (generation === this.generation && hardwareAcceleration === 'prefer-hardware' &&
           error === videoReadError && videoDecoderErrors.has(error?.name)) {
@@ -537,6 +549,16 @@ export class CanvasPlayer {
       : error instanceof Error && /fetching/i.test(error.message)
         ? new Error('The media stream could not be fetched. Try again.') : error);
   }
+  finishCapture() {
+    if (!this.options?.live || !this.playing) return;
+    ++this.generation;
+    this.playing = false;
+    this.ended = true;
+    if (this.keepForNext()) this.retainAudio();
+    else this.discardPreparedAudio();
+    this.cleanup();
+    this.onState('ended', true);
+  }
   consumedCaptureTime() {
     // Video decoding may be catching up after timer throttling. Use the
     // scheduled audio timeline, capped at the last delivered sample.
@@ -620,6 +642,9 @@ export class CanvasPlayer {
     this.onState('stopped');
   }
   cleanup() {
+    this.reads?.abort();
+    this.reads = null;
+    this.onNetwork(false);
     this.stopLoadingWatch?.();
     this.stopPlaybackWatch?.();
     this.stopPlaybackWatch = null;

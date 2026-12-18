@@ -108,6 +108,15 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       });
       return;
     }
+    const anchor = { Id: movieId, Type: 'Episode', SeriesId: libraryId };
+    if (req.url === '/Items/' + movieId + '?userId=user1') return res.end(JSON.stringify(anchor));
+    if (req.url.startsWith('/Shows/' + libraryId + '/Episodes?')) {
+      const query = new URL(req.url, 'http://localhost').searchParams;
+      assert.equal(query.get('startItemId'), movieId);
+      assert.equal(query.get('userId'), 'user1');
+      return res.end(JSON.stringify({ Items: [anchor,
+        { ...anchor, Id: smallId, Name: 'Second', Path: 'private' }] }));
+    }
     if (req.url === '/UserViews?userId=user1') {
       await latestRequested.promise;
       return res.end(JSON.stringify({Items:[
@@ -269,6 +278,18 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   assert.equal(home.libraries[0].name,'Movies');
   assert.deepEqual(home.continuing, [{ id: largeId, name: 'In progress', type: 'Movie',
     folder: false, image: false, resumeAt: 5.2, duration: 12 }]);
+  const shelf = name => fetch(catalogue + '?shelf=' + name, { headers: { cookie } });
+  const libraries = await (await shelf('libraries')).json();
+  assert.deepEqual(libraries.libraries, home.libraries);
+  assert.deepEqual(libraries.continuing, []);
+  assert.deepEqual((await (await shelf('resume')).json()).continuing, home.continuing);
+  assert.equal((await shelf('unknown')).status, 400);
+  const nextUrl = catalogue + '?nextEpisode=' + movieId;
+  assert.equal((await fetch(nextUrl)).status, 401);
+  const { next } = await (await fetch(nextUrl, { headers: { cookie } })).json();
+  assert.equal(next.id, smallId);
+  assert.equal(next.name, 'Second');
+  assert.ok(!JSON.stringify(next).includes('private'));
   const children = await (await fetch(folder,{headers:{cookie}})).json();
   assert.equal(children.next,1);
   assert.equal(children.items[0].name,'Test Movie');

@@ -11,7 +11,9 @@ import { once } from 'node:events';
 // node test/stream-soak.mjs http://127.0.0.1:19879 360 VIDEO_ID "Video title"
 // SOAK_LOCAL_BUILD=1 substitutes dist/index.html and its entry JS only.
 const baseUrl = process.argv[2];
-const duration = Number(process.argv[3] || 360);
+// SOAK_CHECK=1 uses only the installed playback-check clip.
+const check = process.env.SOAK_CHECK === '1';
+const duration = check ? 8 : Number(process.argv[3] || 360);
 const item = {id: process.argv[4], title: process.argv[5]};
 const remote = process.env.SOAK_PUBLIC === '1';
 if (remote) {
@@ -19,9 +21,11 @@ if (remote) {
   assert.equal(new URL(baseUrl).protocol, 'https:');
   assert.ok(!process.env.SOAK_LOCAL_BUILD);
 } else assert.match(baseUrl, /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/);
-assert.ok(Number.isInteger(duration) && duration >= 90 && duration <= 7200);
-assert.match(item.id, /^[A-Za-z0-9_-]{11}$/);
-assert.ok(item.title && item.title.length <= 180);
+if (!check) {
+  assert.ok(Number.isInteger(duration) && duration >= 90 && duration <= 7200);
+  assert.match(item.id, /^[A-Za-z0-9_-]{11}$/);
+  assert.ok(item.title && item.title.length <= 180);
+}
 const dir = await mkdtemp(join(tmpdir(), 'openplay-background-'));
 const lanArgs = [];
 if (process.env.SOAK_LAN_IP) {
@@ -90,7 +94,7 @@ try {
     // direct source resolution, segments, audio and controls stay real.
     const realFetch=window.fetch;
     window.fetch=(url,...rest)=>String(url).startsWith('/api/youtube/library?') ?
-      Promise.resolve(Response.json({signedIn:true,items:[${JSON.stringify(item)}]})) : realFetch.call(window,url,...rest);
+      Promise.resolve(Response.json({signedIn:true,items:${JSON.stringify(check ? [] : [item])}})) : realFetch.call(window,url,...rest);
 
     const draw = CanvasRenderingContext2D.prototype.drawImage;
     CanvasRenderingContext2D.prototype.drawImage = function(...args) {
@@ -158,17 +162,21 @@ try {
 
   const status = async () => js("fetch('/capture/status',{signal:AbortSignal.timeout(8000)}).then(r=>r.json())");
   assert.ok(['idle','stopped'].includes((await status()).state));
-  await until(() => js("!document.querySelector('#yt-account-setting').hidden"));
-  await js("document.querySelector('#yt-account-playback').checked=true;document.querySelector('#yt-search input').value='soak';document.querySelector('#yt-search').requestSubmit()");
-  await until(() => js("!!document.querySelector('.yt-card')"));
-  await click('.yt-card');
+  if (check) {
+    await click('#playback-check');
+  } else {
+    await until(() => js("!document.querySelector('#yt-account-setting').hidden"));
+    await js("document.querySelector('#yt-account-playback').checked=true;document.querySelector('#yt-search input').value='soak';document.querySelector('#yt-search').requestSubmit()");
+    await until(() => js("!!document.querySelector('.yt-card')"));
+    await click('.yt-card');
+  }
   try {
     let started, hidden=false, firstHidden, lastHidden, final, finished=false;
     let initialTag, previous, returnedAt;
     const strict = process.env.SOAK_REQUIRE_CAPTURE === '1';
     const start = Date.now();
-    while (Date.now()-start < 1000*(duration+150)) {
-      await wait(5000);
+    while (Date.now()-start < 1000*(duration + (check ? 30 : 150))) {
+      await wait(check ? 2000 : 5000);
       const row = await js(`({size:window.drawSize,hidden:document.hidden,hiddenMs:hiddenAt?performance.now()-hiddenAt:0,visibleAgain,changes,maxQuiet,maxStill,worstDraw,frames:copies,audio:window.output?.currentTime,
         gaps:window.gaps, maxGap:window.maxGap,buffers:window.buffers, lead:window.end-window.output?.currentTime,
         state:document.querySelector('.player-panel').dataset.state,msg:document.querySelector('#message').textContent.slice(0,120),
@@ -178,11 +186,13 @@ try {
       const elapsed=started ? Math.round((now-started)/1000) : -1;
       const capture = await status();
       console.log(JSON.stringify({elapsed,wall:Math.round((now-start)/1000),capture:capture.state,segments,failures,bytes,...row}));
-      if (strict && started) {
+      if ((strict || check) && started) {
         if (process.env.SOAK_720 === '1') assert.deepEqual(row.size, [1280,720]);
-        initialTag ??= capture.tag;
-        assert.ok(initialTag && capture.tag === initialTag, 'capture lease changed');
-        assert.equal(capture.state, 'ready');
+        if (!check) {
+          initialTag ??= capture.tag;
+          assert.ok(initialTag && capture.tag === initialTag, 'capture lease changed');
+          assert.equal(capture.state, 'ready');
+        }
         assert.equal(row.state, 'playing');
         assert.equal(row.gaps, 0, 'Web Audio scheduling gap over 10 ms');
         if (previous) {
@@ -197,13 +207,13 @@ try {
       }
       final = row;
       if (row.msg.includes('too long')||row.state==='ended'||row.state==='error'||(!started && now-start>85000)) break;
-      if (!hidden && elapsed>=20) {
+      if (!hidden && elapsed >= (check ? 2 : 20)) {
         await fetch(base+'/json/new?about:blank',{method:'PUT'});
         await until(()=>js('document.hidden'));
         hidden=true;
       }
-      if (remote) {
-        if (hidden && !returnedAt && elapsed>25) {
+      if (remote || check) {
+        if (hidden && !returnedAt && elapsed > (check ? 3 : 25)) {
           assert.equal(row.visibleAgain,0);
           assert.ok(row.hidden);
           if(row.hiddenMs>=duration*1000) {
@@ -211,7 +221,7 @@ try {
             returnedAt=Date.now();
           }
         }
-        if(returnedAt && now-returnedAt>=12000) {finished=true;break;}
+        if(returnedAt && now-returnedAt >= (check ? 3500 : 12000)) {finished=true;break;}
       } else {
         if (hidden && elapsed>=duration-40 && row.hidden) await send('Page.bringToFront');
         if (elapsed>=duration) { finished=true; break; }

@@ -571,3 +571,20 @@ test('startup diagnostics separate watch page, playback confirmation and playlis
   assert.ok(!JSON.stringify(startup).includes(first.id));
   assert.ok(!JSON.stringify(startup).includes(first.title));
 });
+
+test('Firefox end waits for buffered playback to reach the source end', async () => {
+  const { playback } = fixture({ captureLease: 'active' });
+  await playback.select(first, { firefox: true });
+  playback.capture.tag = 'mine';
+  playback.capture.status = async () => ({ state: 'ready', tag: 'mine', endedAtCapture: 20 });
+  let elapsed = 17, finishes = 0;
+  playback.player.playing = true;
+  playback.player.consumedCaptureTime = () => elapsed;
+  playback.player.finishCapture = () => finishes++;
+  await playback.checkCapture(playback.session, 'active');
+  assert.equal(finishes, 0);
+  elapsed = 20;
+  await playback.checkCapture(playback.session, 'active');
+  assert.equal(finishes, 1);
+  await playback.stop();
+});

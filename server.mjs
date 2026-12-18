@@ -275,13 +275,19 @@ async function jellyfinCatalogue(req, res, url) {
   const parent = url.searchParams.get('parent');
   const start = url.searchParams.get('start') ?? '0';
   if (parent === null) {
+    // Old tabs still receive the complete home response. New clients request
+    // libraries first and fetch each optional shelf independently.
+    const shelf = url.searchParams.get('shelf') ?? undefined;
+    if (shelf && !['libraries', 'latest', 'resume'].includes(shelf)) {
+      return send(res, 400, { error: 'Invalid shelf.' });
+    }
     const [views, latest, resume] = await Promise.all([
-      requestJson(jellyfinBase + '/UserViews?userId=' + user, options),
-      requestJson(jellyfinBase + '/Items/Latest?' + new URLSearchParams({
+      shelf && shelf !== 'libraries' ? {} : requestJson(jellyfinBase + '/UserViews?userId=' + user, options),
+      shelf && shelf !== 'latest' ? [] : requestJson(jellyfinBase + '/Items/Latest?' + new URLSearchParams({
         userId: session.userId, includeItemTypes: 'Movie,Episode,Video', limit: '8', groupItems: 'true',
         enableUserData: 'false', enableImageTypes: 'Primary',
       }), { ...options, timeout: 4000 }).catch(() => []),
-      requestJson(jellyfinBase + '/UserItems/Resume?' + new URLSearchParams({
+      shelf && shelf !== 'resume' ? null : requestJson(jellyfinBase + '/UserItems/Resume?' + new URLSearchParams({
         userId: session.userId, mediaTypes: 'Video', includeItemTypes: 'Movie,Episode,Video',
         limit: '6', enableUserData: 'true', enableImageTypes: 'Primary', enableTotalRecordCount: 'false',
       }), { ...options, timeout: 2500 }).catch(() => null),
@@ -290,7 +296,7 @@ async function jellyfinCatalogue(req, res, url) {
     const libraries = catalogueCards(session, (views.Items || []).filter(item =>
       [undefined, null, '', 'movies', 'tvshows', 'homevideos', 'boxsets', 'mixed'].includes(item.CollectionType)));
     const continuing = catalogueCards(session, resume?.Items, true).filter(card => card.resumeAt);
-    return send(res, 200, { libraries, continuing, items: catalogueCards(session, latest) });
+    return send(res, 200, { libraries, continuing, items: catalogueCards(session, latest), shelf });
   }
   if (!jellyfinId.test(parent) || !/^\d{1,7}$/.test(start)) {
     return send(res, 400, { error: 'Invalid Jellyfin catalogue request.' });
@@ -462,6 +468,31 @@ async function route(req, res) {
     }
     if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin again.' });
     return send(res, 200, { user: { id: session.userId, name: session.username } });
+  }
+  if (req.method === 'GET' && url.pathname === '/api/jellyfin/catalogue' && url.searchParams.has('nextEpisode')) {
+    const session = sessionFor(req);
+    if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
+    const id = url.searchParams.get('nextEpisode');
+    if (!jellyfinId.test(id)) return send(res, 400, { error: 'Invalid episode.' });
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    const options = { headers: { Authorization: authHeader(session) }, signal: controller.signal, timeout: 6000 };
+    const current = await requestJson(jellyfinBase + '/Items/' + id + '?' +
+      new URLSearchParams({ userId: session.userId }), options);
+    const same = (a, b) => jellyfinId.test(a) && jellyfinId.test(b) &&
+      a.replaceAll('-', '').toLowerCase() === b.replaceAll('-', '').toLowerCase();
+    if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
+    if (!same(current.Id, id) || current.Type !== 'Episode' || !jellyfinId.test(current.SeriesId)) {
+      return send(res, 200, { next: null });
+    }
+    const query = new URLSearchParams({ userId: session.userId, startItemId: id, limit: '2',
+      isMissing: 'false', enableImages: 'false', enableUserData: 'false' });
+    const page = await requestJson(jellyfinBase + '/Shows/' + current.SeriesId + '/Episodes?' + query, options);
+    if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
+    const [anchor, next] = page.Items || [];
+    const valid = same(anchor?.Id, id) && next?.Type === 'Episode' && !next.IsMissing && !next.IsVirtualItem &&
+      same(next.SeriesId, current.SeriesId) && jellyfinId.test(next.Id) && !same(next.Id, id);
+    return send(res, 200, { next: valid ? catalogueCards(session, [next])[0] : null });
   }
   if (req.method === 'GET' && url.pathname === '/api/jellyfin/catalogue') return jellyfinCatalogue(req, res, url);
   if (req.method === 'GET' && url.pathname.startsWith('/api/jellyfin/poster/')) {
