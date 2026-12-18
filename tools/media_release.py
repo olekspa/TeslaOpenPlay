@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import statistics
 import subprocess
 import tempfile
 import time
@@ -191,9 +192,56 @@ def switch(old, target, rev):
         raise
 
 
+def summarize(lines):
+    # Journal lines can include sensitive context. Retain only known counters
+    # and bounded timing values, never arbitrary labels or response bodies.
+    times = {key: [] for key in ('fresh', 'revalidated', 'failed')}
+    counts = dict(retries=0, cooldowns=0, fullyDenied=0, relaySelections=0,
+                  watchFallbacks=0, advancingChecks=0, capturesStarted=0)
+    events = {
+        'Firefox retrying media lookup before opening the player.': 'retries',
+        'Firefox media lookup skipped after repeated HTTP 403 responses': 'cooldowns',
+        'Firefox selected local media playback.': 'relaySelections',
+        'Using the signed-in YouTube page after relay failure': 'watchFallbacks',
+        'Firefox confirmed advancing media time.': 'advancingChecks',
+        'Firefox capture started with fullscreen video confirmed.': 'capturesStarted',
+    }
+    prefix = 'Firefox media lookup {'
+    for line in lines:
+        for marker, counter in events.items():
+            if line.startswith(marker):
+                counts[counter] += 1
+                break
+        if not line.startswith(prefix):
+            continue
+        try:
+            data = json.loads(line[len(prefix)-1:])
+        except ValueError:
+            continue
+        outcome, ms = data.get('outcome'), data.get('totalMs')
+        if not isinstance(outcome, str) or outcome not in times or type(ms) is not int or not 0 <= ms <= 120000:
+            continue
+        times[outcome].append(ms)
+        probes = data.get('probes')
+        if outcome == 'failed' and type(probes) is int and probes > 0 and probes == data.get('denied'):
+            counts['fullyDenied'] += 1
+    return dict(events=counts, lookups={key: dict(count=len(samples),
+                medianMs=statistics.median(samples) if samples else None) for key, samples in times.items()})
+
+
+def report():
+    lines = output('journalctl', '--user', '-u', SERVICES[0], '-u', SERVICES[1],
+                   '--since', '24 hours ago', '-n', '5000', '--no-pager', '-o', 'cat')
+    result = summarize(lines.splitlines())
+    result['window'] = 'Last 24 hours, up to 5000 service log lines across releases'
+    result['releaseDirectories'] = sum(p.is_dir() and not p.is_symlink() for p in RELEASES.iterdir())
+    result['freeMiB'] = shutil.disk_usage(RELEASES).free // (1024 * 1024)
+    print(json.dumps(result, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['build', 'stage', 'activate', 'rollback', 'status'])
+    parser.add_argument('action', choices=['build', 'stage', 'activate', 'rollback', 'status', 'report'])
     parser.add_argument('path', type=Path, nargs='?')
     parser.add_argument('--sha256')
     args = parser.parse_args()
@@ -201,6 +249,8 @@ def main():
         if not args.path:
             parser.error('Provide an unused zip path')
         return build(args.path.resolve())
+    if args.action == 'report':
+        return report()
     import fcntl
     os.umask(0o077)
     with (ROOT / 'media-release.lock').open('a') as lock:

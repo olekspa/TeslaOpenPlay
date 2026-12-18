@@ -130,6 +130,13 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
   <button id="stop" class="stop">Stop</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
   <summary>Playback diagnostics</summary>
   <dl>
+    <div><dt>Server revision</dt><dd data-metric="revision">—</dd></div>
+    <div><dt>Playback route</dt><dd data-metric="route">—</dd></div>
+    <div><dt>Selection to first timed frame</dt><dd data-metric="selection">—</dd></div>
+    <div><dt>Source lookup and opening</dt><dd data-metric="lookup">—</dd></div>
+    <div><dt>Firefox playback confirmation</dt><dd data-metric="confirmation">—</dd></div>
+    <div><dt>Fullscreen and playlist preparation</dt><dd data-metric="playlist">—</dd></div>
+    <div><dt>Initial capture reserve</dt><dd data-metric="reserve">—</dd></div>
     <div><dt>First frame after opening</dt><dd data-metric="firstFrame">—</dd></div>
     <div><dt>Canvas resolution</dt><dd data-metric="resolution">—</dd></div>
     <div><dt>Decoder preference</dt><dd data-metric="decoder">—</dd></div>
@@ -145,7 +152,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
     <div><dt>Longest wait for headers</dt><dd data-metric="headerWait">—</dd></div>
     <div><dt>Audio ahead</dt><dd data-metric="audioAhead">—</dd></div>
   </dl>
-  <p>Measurements reset when a stream opens. Frame wait includes reading and decoding. Request counts and header times cover decoder fetches only. They exclude native browser audio and download time after headers.</p>
+  <p>Selection time includes source preparation and excludes the still preview. Decoder measurements reset when a stream opens. Frame wait includes reading and decoding. Request counts and header times cover decoder fetches only. They exclude native browser audio and download time after headers.</p>
   <button id="copy-playback-report" type="button" disabled>Copy playback report</button>
   <p id="playback-report-status" role="status"></p>
   <textarea id="playback-report" aria-label="Playback report" readonly hidden rows="7"></textarea>
@@ -265,6 +272,8 @@ const player = new CanvasPlayer($('canvas'), {
     if (state === 'ended') void releaseJellyfin().catch(() => {});
   },
   onFirstFrame() {
+    const startup = player.options?.startup;
+    if (startup && !player.options.audioOnly) startup.selectionMs ??= performance.now() - startup.selectedAt;
     youtube.markFrame();
   },
   onVideoSize(width, height) {
@@ -313,11 +322,20 @@ function showTimelinePosition(time, duration, progress, live = false) {
   if (seekControl.style.getPropertyValue('--seek-progress') !== fill) seekControl.style.setProperty('--seek-progress', fill);
 }
 
+let serverRevision;
 function renderDiagnostics() {
   const stats = player.getDiagnostics();
   reportButton.disabled = !stats;
   const ms = value => value == null ? '—' : `${Math.round(value)} ms`;
+  const startup = player.options?.startup;
   const values = {
+    revision: serverRevision ?? '—',
+    route: startup?.route ?? (player.options?.live ? 'Firefox' : '—'),
+    selection: ms(startup?.selectionMs),
+    lookup: ms(startup?.lookupMs),
+    confirmation: ms(startup?.playMs),
+    playlist: ms(startup?.captureMs),
+    reserve: player.metrics?.reserveSeconds ? player.metrics.reserveSeconds + ' s' : '—',
     firstFrame: ms(stats?.firstFrameMs),
     requests: stats?.requests ?? '—',
     failedRequests: stats?.failedRequests ?? '—',
@@ -524,6 +542,7 @@ async function checkCaptureCapability() {
   try {
     const signal = AbortSignal.timeout(3000);
     const data = await api('/api/capabilities', { signal });
+    serverRevision = /^[0-9a-f]{40}$/.test(data.revision ?? '') ? data.revision.slice(0, 10) : undefined;
     $('#playback-check').hidden = data.playbackCheck !== true;
     captureAvailable = data.localCapture === true;
     qualitySelect.querySelector('[value="720p15"]').hidden = !captureAvailable;
@@ -827,6 +846,8 @@ async function playJellyfin(item, startAt = 0, resume) {
       const canReduceQuality = !bandwidthSaver &&
         (media.serverTranscoding || media.sourceHeight > 480 || media.sourceBitrate > 2_100_000);
       begin(item.name, media.streamUrl, {
+        startup: { selectedAt: started, lookupMs: performance.now() - started,
+          route: media.serverTranscoding ? 'Jellyfin · converted' : 'Jellyfin · direct' },
         duration: media.duration, startAt: position, startupMs: 75_000, preserveAudioOnError: true,
         adaptOnLateFrames: canReduceQuality,
         fetchFn: fetchJellyfinMedia,

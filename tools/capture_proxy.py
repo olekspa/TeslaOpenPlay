@@ -513,6 +513,17 @@ def pause_source():
     return 'closed'
 
 
+def watch_progress(video_id):
+    script = pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_bytes()
+    command = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - watch-progress ' + video_id
+    try:
+        result = subprocess.run(SSH + [command], input=script, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=4, check=True)
+        return json.loads(result.stdout)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return 'unknown'
+
+
 def ensure_source_playing(video_id):
     """Start only the matching video; a keyboard gesture is attempted once."""
     if native_relay:
@@ -536,11 +547,25 @@ def ensure_source_playing(video_id):
         return result.stdout.strip() == b'playing'
     # A newly navigated Firefox page can take time to register its MPRIS
     # session. Avoid sending a toggle while autoplay may already be starting.
+    started = time.monotonic()
     for attempt in range(12):
         if probe():
             return True
+        if VM_LOCAL and attempt in (0, 3, 11):
+            state = watch_progress(video_id)
+            if state == 'playing':
+                print('Firefox confirmed advancing media time.', flush=True)
+                return True
+            if state == 'source-mismatch':
+                raise OSError('Firefox selection changed')
+            if state == 'paused' and attempt >= 3:
+                break
+            if attempt == 11:
+                # Never toggle a buffering, unfocused or unknown page.
+                return False
         if attempt < 11:
-            time.sleep(1)
+            # Include the browser sample in the original registration grace period.
+            time.sleep(max(0, started + attempt + 1 - time.monotonic()))
     key = PREFIX + '-e DISPLAY=:0 ' + CONTAINER + ' xdotool key k'
     result = subprocess.run(SSH + [key], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     if result.returncode:
@@ -548,7 +573,7 @@ def ensure_source_playing(video_id):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         time.sleep(1)
-        if probe():
+        if probe() or (VM_LOCAL and watch_progress(video_id) == 'playing'):
             return True
     return False
 
@@ -760,6 +785,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         source_preferences.update(live=body.get('live') is True,
                             skip=body.get('skipSponsors') is not False, quality=body.get('quality'))
                         open_source(video_id, start_at, title, **source_preferences)
+                        response['sourceKind'] = 'relay' if native_relay else 'watch'
                     elif action == 'play':
                         if source_video_id == video_id and source_resume_at is not None:
                             wait_for_blank_title(timeout=1)

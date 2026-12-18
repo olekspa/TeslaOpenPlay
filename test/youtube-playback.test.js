@@ -560,3 +560,14 @@ test('audio-only never silently starts video or Firefox', async () => {
   assert.equal(playback.mode, 'failed');
   assert.ok(!calls.some(call => call[0] === 'capture:open'));
 });
+
+test('startup diagnostics separate watch page, playback confirmation and playlist without media identifiers', async () => {
+  const { playback, calls } = fixture();
+  playback.capture.open = async () => ({ sourceKind: 'watch' });
+  await playback.select(first, { firefox: true });
+  const startup = calls.at(-1)[2].startup;
+  assert.equal(startup.route, 'Firefox · signed-in page');
+  for (const key of ['selectedAt', 'lookupMs', 'playMs', 'captureMs']) assert.ok(startup[key] >= 0);
+  assert.ok(!JSON.stringify(startup).includes(first.id));
+  assert.ok(!JSON.stringify(startup).includes(first.title));
+});

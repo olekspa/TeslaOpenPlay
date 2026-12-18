@@ -194,8 +194,41 @@ const player = document.querySelector('#movie_player');
 if (!player?.querySelector('video')) return 'no-video';
 const id = (player.wrappedJSObject || player).getVideoData?.()?.video_id;
 if (id && id !== arguments[0]) return 'source-mismatch';
+if (arguments[1]) {
+  const video = player.querySelector('video');
+  if (!document.hasFocus() || video.ended || video.error) return 'inactive';
+  if (video.paused) {
+    if (arguments[2]) video.play().catch(() => {});
+    return 'paused';
+  }
+  return video.readyState >= 2 ? video.currentTime : 'buffering';
+}
 return 'ready';
 """
+
+
+def watch_progress(browser, video_id):
+    # Confirm advancing media time, not merely a present video or a play request.
+    browser.call('WebDriver:NewSession', capabilities={})
+    try:
+        first = None
+        requested = False
+        for attempt in range(7):
+            state = browser.script(SOURCE_READY, video_id, True, not requested)
+            if state in ('source-mismatch', 'inactive', 'no-video'):
+                return state
+            if type(state) in (int, float):
+                if first is not None and state - first >= 0.05:
+                    return 'playing'
+                first = state if first is None else first
+            else:
+                requested |= state == 'paused'
+                first = None
+            if attempt < 6:
+                time.sleep(.2)
+        return 'paused' if state == 'paused' else 'buffering'
+    finally:
+        browser.call('WebDriver:DeleteSession')
 
 
 def wait_for_watch_page(browser, video_id):
@@ -408,14 +441,14 @@ return true;""", sys.argv[2], sys.argv[3])
         with socket.create_connection(('127.0.0.1', 2828), timeout=3) as connection:
             print(json.dumps(check_capture(Marionette(connection), video_id, int(position), retry == '1')))
         return
-    if len(sys.argv) == 3 and sys.argv[1] in ('capture-fullscreen', 'unload-video', 'source-ready'):
+    if len(sys.argv) == 3 and sys.argv[1] in ('capture-fullscreen', 'unload-video', 'source-ready', 'watch-progress'):
         action, video_id = sys.argv[1:]
         if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
             raise ValueError('Invalid YouTube video ID')
         with socket.create_connection(('127.0.0.1', 2828), timeout=5) as connection:
             browser = Marionette(connection)
             handlers = {'capture-fullscreen': ensure_fullscreen, 'unload-video': unload_video,
-                        'source-ready': wait_for_watch_page}
+                        'source-ready': wait_for_watch_page, 'watch-progress': watch_progress}
             result = handlers[action](browser, video_id)
             print(json.dumps(result, separators=(',', ':')))
         return

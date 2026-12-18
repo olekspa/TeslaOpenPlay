@@ -205,7 +205,7 @@ export class YouTubePlayback {
     if (auto) quality = autoQuality(globalThis.navigator?.connection, this.constrainedUntil);
     const audioOnly = quality === 'audio';
     if (audioOnly) firefox = false;
-    const session = { item, quality, auto, audioOnly, skipSponsors, firefox, position, controller: new AbortController(), started: false, refreshed: false };
+    const session = { selectedAt: performance.now(), item, quality, auto, audioOnly, skipSponsors, firefox, position, controller: new AbortController(), started: false, refreshed: false };
     const ready = Promise.allSettled([this.replace(session, true, { requireIdle: true }), previousRelease]);
     return this.enqueue(async () => {
       try {
@@ -249,7 +249,9 @@ export class YouTubePlayback {
       this.message(!allowCapture ? 'Trying a lighter YouTube stream…' :
         session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
       const qualityQuery = session.audioOnly ? '?quality=audio' : session.quality === '480p30' ? '?quality=480' : '';
+      const lookupAt = performance.now();
       const media = await this.api('/api/youtube/streams/' + session.item.id + qualityQuery, { signal });
+      const lookupMs = performance.now() - lookupAt;
       if (session.audioOnly && !media.audioOnly) throw new Error('This server does not offer audio-only playback.');
       const segments = await session.sponsors;
       // Opting out while a lookup is pending also applies to automatic retries.
@@ -260,6 +262,8 @@ export class YouTubePlayback {
       session.height = media.height;
       this.setMode('direct');
       this.begin(media.title || session.item.title, media.streamUrl, {
+        startup: { route: session.audioOnly ? 'YouTube audio' : 'YouTube direct', lookupMs,
+          selectedAt: session.selectedAt ?? lookupAt },
         audioOnly: session.audioOnly, audioUrl: media.audioUrl, duration: media.duration, sponsors: sponsors || [],
         // A fresh HTMLAudioElement may defer play() indefinitely in a hidden tab.
         // Continue on the gesture-unlocked Web Audio clock during recovery.
@@ -283,6 +287,7 @@ export class YouTubePlayback {
   }
 
   markFrame() {
+    if (this.session) this.session.selectedAt = undefined;
     if (this.mode === 'direct' && this.session) this.session.started = true;
   }
 
@@ -374,15 +379,22 @@ export class YouTubePlayback {
     if (this.session !== session) return;
     this.message(status);
     this.sourceOwned = true;
-    await this.capture.open(session.item, position, session.skipSponsors, session.quality);
+    const lookupAt = performance.now();
+    const opened = await this.capture.open(session.item, position, session.skipSponsors, session.quality);
+    const playAt = performance.now();
     if (this.session !== session) return;
     const source = await this.capture.play(session.item.id, position);
     if (this.session !== session) return;
+    const captureAt = performance.now();
     this.message('Waiting for Firefox to present the video…');
     await this.startCapture(session);
     if (this.session !== session) return;
     this.setMode('capture');
     this.begin(session.item.title, '/capture/index.m3u8', { live: true,
+      startup: { selectedAt: session.selectedAt ?? lookupAt,
+        route: opened?.sourceKind === 'watch' ? 'Firefox · signed-in page' :
+          opened?.sourceKind === 'relay' ? 'Firefox · media relay' : 'Firefox',
+        lookupMs: playAt - lookupAt, playMs: captureAt - playAt, captureMs: performance.now() - captureAt },
       adaptOnLateFrames: session.auto && !session.item.live && session.quality === '720p30',
       preserveAudioOnError: session.auto });
     if (position >= 1) this.message(source.positionConfirmed

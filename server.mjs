@@ -345,7 +345,7 @@ async function route(req, res) {
   if (url.pathname === '/api/health') return send(res, 200, { ok: true, revision, renderer: 'mediabunny-canvas', youtubeBackend: 'yt-dlp', jellyfinConfigured: Boolean(jellyfinBase) });
   if (url.pathname === '/api/capabilities') {
     const playbackCheck = !apiOnly && (await Promise.all([480, 720].map(height => staticFile(path.join(dist, 'assets', `openplay-check-${height}.m3u8`))))).every(Boolean);
-    return send(res, 200, { secureContext: Boolean(req.socket.encrypted) || host === '127.0.0.1' || host === 'localhost', webCodecs: 'browser-detected', canvasRenderer: true, localCapture, signedInYoutube, playbackCheck, notes: ['WebCodecs decode mode depends on the browser and codec.', 'No <video> element is used by the custom renderer.'] });
+    return send(res, 200, { revision, secureContext: Boolean(req.socket.encrypted) || host === '127.0.0.1' || host === 'localhost', webCodecs: 'browser-detected', canvasRenderer: true, localCapture, signedInYoutube, playbackCheck, notes: ['WebCodecs decode mode depends on the browser and codec.', 'No <video> element is used by the custom renderer.'] });
   }
   if (url.pathname === '/api/jellyfin/quick-connect/start' && req.method === 'POST') {
     expireEntries(quickConnect);

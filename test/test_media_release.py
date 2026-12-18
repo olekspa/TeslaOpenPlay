@@ -34,6 +34,22 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse(capture.exists())
             system.assert_called_with('start', *release.SERVICES)
 
+    def test_report_aggregates_only_known_non_sensitive_fields(self):
+        report = release.summarize([
+            'Firefox media lookup {"outcome":"fresh","totalMs":300,"title":"private"}',
+            'Firefox media lookup {"outcome":"fresh","totalMs":100}',
+            'Firefox media lookup {"outcome":"failed","totalMs":5000,"denied":7,"probes":7}',
+            'Firefox media lookup {"outcome":"private","totalMs":40}',
+            'Firefox media lookup {truncated',
+            'Firefox retrying media lookup before opening the player.',
+            'Using the signed-in YouTube page after relay failure (private).',
+        ])
+        self.assertEqual(report['lookups']['fresh'], {'count': 2, 'medianMs': 200})
+        self.assertEqual(report['events']['fullyDenied'], 1)
+        self.assertEqual(report['events']['watchFallbacks'], 1)
+        self.assertEqual(report['events']['retries'], 1)
+        self.assertNotIn('private', str(report))
+
     def test_checksum_failure_before_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'release.zip'

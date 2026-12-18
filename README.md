@@ -146,6 +146,10 @@ The release helper targets an existing Linux OpenPlay installation with the user
 3. When idle, run `python3 media_release.py activate media.zip --sha256 HASH`. The helper records the previous release, switches the app and capture service together, and restores the previous overrides on startup or verification failure. Keep the previous directory for rollback.
 4. Run `python3 media_release.py status` and check the actual client route. If needed use `python3 media_release.py rollback PREVIOUS_DIRECTORY_NAME` while idle. Use trusted archives only. A checksum checks integrity and does not establish origin.
 
+Run `python3 media_release.py report` on the VM for a read-only summary of the last 24 hours (up to 5,000 app and capture log lines across releases). Counts describe lookup attempts and service events. A single selection can cause multiple attempts. The report also shows free disk space and the number of release directories. It does not start streams or remove releases.
+
+In **Playback diagnostics**, compare the selection-to-frame time with source lookup, Firefox playback confirmation, fullscreen and playlist preparation, and the initial capture reserve. The still preview does not count as the first timed frame. Audio-only playback has no timed video frame. The server revision identifies the backend handling the capabilities request.
+
 ### Optional playback check
 
 To include the check in a Docker image, build and run the `playback-check` target.

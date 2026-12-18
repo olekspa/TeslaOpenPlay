@@ -369,6 +369,32 @@ class CaptureControlTests(unittest.TestCase):
             self.assertEqual(run.call_count, 3)
             self.assertTrue(all('ensure-play' in call.args[0][-1] for call in run.call_args_list))
 
+    def test_watch_progress_requires_movement_and_only_asks_to_play_once(self):
+        feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
+        for samples, expected in [([1.0] * 7, 'buffering'), (['paused'] * 7, 'paused'),
+                                  (['paused', 1.0, 1.2], 'playing'), ([1.0, 'source-mismatch'], 'source-mismatch')]:
+            browser = Mock()
+            browser.script.side_effect = samples
+            with patch.object(feed['time'], 'sleep'):
+                self.assertEqual(feed['watch_progress'](browser, 'abcdefghijk'), expected)
+            if samples[0] == 'paused':
+                self.assertFalse(browser.script.call_args_list[1].args[-1])
+            browser.call.assert_called_with('WebDriver:DeleteSession')
+
+    def test_moving_watch_page_skips_media_session_wait_and_toggle(self):
+        with patch.object(module, 'VM_LOCAL', True), patch.object(module.subprocess, 'run',
+                side_effect=[Mock(returncode=0, stdout=b'unavailable'), Mock(returncode=0, stdout=b'"playing"')]) as run:
+            self.assertTrue(module.ensure_source_playing('abcdefghijk'))
+            self.assertEqual(run.call_count, 2)
+            self.assertIn('watch-progress abcdefghijk', run.call_args.args[0][-1])
+
+    def test_never_toggle_unverified_watch_page(self):
+        with patch.object(module, 'VM_LOCAL', True), patch.object(module.time, 'sleep'), \
+                patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'"source-mismatch"')) as run:
+            with self.assertRaisesRegex(OSError, 'selection changed'):
+                module.ensure_source_playing('abcdefghijk')
+            self.assertFalse(any('xdotool' in call.args[0][-1] for call in run.call_args_list))
+
     def test_stop_closes_active_tab_if_pause_is_unavailable(self):
         results = [Mock(returncode=1)] + [Mock(returncode=0)] * 4
         with patch.object(module.subprocess, 'run', side_effect=results) as run, patch.object(module, 'wait_for_blank_title') as ready, patch.object(module.time, 'sleep'):
