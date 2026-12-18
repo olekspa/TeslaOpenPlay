@@ -152,6 +152,51 @@ else:
     assert.deepEqual(requested, []);
   });
 
+  await t.test('after a refusal, probe two alternatives together but prefer the higher rank', async () => {
+    await setFormats([720, 540, 480].map(height => ({ ...result.formats[0], height,
+      url: 'https://media.googlevideo.com/v' + height })));
+    const order = [];
+    let preferred;
+    respond = (name, _signal, send) => {
+      order.push(name);
+      if (name === '/v720') send(403);
+      if (name === '/v540') preferred = send;
+      if (name === '/v480') { send(206); preferred(206); }
+    };
+    assert.equal((await getYouTubeStreams('abcdefghijk')).height, 540);
+    assert.deepEqual(order, ['/v720', '/v540', '/v480']);
+  });
+
+  await t.test('reuse checks both tracks, issues fresh handles and discards rejected or expired entries', async sub => {
+    let now = Date.now();
+    sub.mock.method(Date, 'now', () => now);
+    const count = async () => (await readFile(calls, 'utf8')).trim().split(/\r?\n/).length;
+    const lookup = () => getYouTubeStreams(splitId, undefined, undefined, false, true);
+    const requested = [];
+    respond = (name, _signal, send) => { requested.push(name); send(206); };
+    const first = await lookup();
+    const coldCount = await count();
+    requested.length = 0;
+    const warm = await lookup();
+    assert.equal(await count(), coldCount);
+    assert.deepEqual(requested.sort(), ['/audio', '/video']);
+    assert.notEqual(warm.streamUrl, first.streamUrl);
+    assert.notEqual(warm.audioUrl, first.audioUrl);
+    let denied = false;
+    respond = (name, _signal, send) => {
+      if (name === '/audio' && !denied) { denied = true; send(403); } else send(206);
+    };
+    assert.equal((await lookup()).height, 720);
+    assert.equal(await count(), coldCount + 1);
+    now += 301000;
+    await lookup();
+    assert.equal(await count(), coldCount + 2);
+    await getYouTubeStreams(splitId, undefined, 480, false, true);
+    assert.equal(await count(), coldCount + 3);
+    await getYouTubeStreams(splitId);
+    assert.equal(await count(), coldCount + 4);
+  });
+
   await t.test('long playback extends a media grant only for successful GETs', async sub => {
     await setFormats(result.formats);
     let now = Date.now();

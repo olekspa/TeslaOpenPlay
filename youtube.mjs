@@ -105,17 +105,62 @@ export function pickVideoCandidates(formats, maxHeight = 1080) {
   return ranked.filter(format => selected.has(format));
 }
 
-export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false) {
+// Keep references to existing opaque grants only. A resume must recheck
+// each track, and the viewer always gets independent, newly issued grants.
+const recent = new Map();
+async function reuseMedia(key, signal, stats) {
+  const row = recent.get(key);
+  if (!row) return;
+  const { media, expires } = row;
+  const tracks = [media.streamUrl, media.audioUrl].filter(Boolean)
+    .map(path => entries.get(path.split('/').at(-1)));
+  if (expires > Date.now() && tracks.every(track => track && track.expires > Date.now())) {
+    const check = AbortSignal.any([signal, AbortSignal.timeout(900)]);
+    const ok = await Promise.all(tracks.map(track => probeFormat(track, check, stats).catch(() => false)));
+    signal.throwIfAborted();
+    if (ok.every(Boolean) && recent.get(key) === row) {
+      return { ...media, streamUrl: register(tracks[0]), audioUrl: tracks[1] ? register(tracks[1]) : null };
+    }
+  }
+  recent.delete(key);
+}
+
+export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false, reuse = false) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
-  return withLookupSlot('playback', signal, lookupSignal => resolveYouTubeStreams(id, lookupSignal, maxHeight, audioOnly));
+  return withLookupSlot('playback', signal, async lookupSignal => {
+    const key = id + '/' + (maxHeight ?? 1080);
+    if (audioOnly || !reuse) return resolveYouTubeStreams(id, lookupSignal, maxHeight, audioOnly);
+    const start = performance.now();
+    const stats = { denied: 0, probes: 0 };
+    let outcome = 'failed';
+    try {
+      const cached = await reuseMedia(key, lookupSignal, stats);
+      if (cached) {
+        outcome = 'revalidated';
+        return cached;
+      }
+      const media = await resolveYouTubeStreams(id, lookupSignal, maxHeight, false, stats);
+      outcome = 'fresh';
+      // Never pin a lower quality fallback when the relay asks for an upgrade.
+      if (media.height >= (maxHeight ?? 720)) {
+        while (recent.size >= 8) recent.delete(recent.keys().next().value);
+        recent.set(key, { media: { ...media }, expires: Date.now() + 300000 });
+      }
+      return media;
+    } finally {
+      console.info('Firefox media lookup', JSON.stringify({ outcome, ...stats, totalMs: Math.round(performance.now() - start) }));
+    }
+  });
 }
 
 function originalAudio(format) {
   return format.language_preference === 10 || /\boriginal\b/i.test(format.format_note || '');
 }
 
-async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly) {
+async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly, stats) {
+  const started = performance.now();
   const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
+  if (stats) stats.extractMs = Math.round(performance.now() - started);
   if (data.is_live || data.live_status === 'is_live') throw new Error('Live streams are not supported yet.');
   const extracted = data.formats || [];
   // Consider all tracks, including originals only offered in a different codec.
@@ -143,17 +188,29 @@ async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly) {
   let audio;
   let video;
   let firstAudioProbe;
-  const audioController = new AbortController();
+  const speculative = new AbortController();
+  let pending;
   try {
-    for (const candidate of videos) {
+    // After the preferred video fails, try remaining candidates in pairs.
+    // Respect ranking even if the lower-quality response wins the race.
+    for (const [index, candidate] of videos.entries()) {
       const split = candidate.acodec === 'none';
-      if (split && (audio === null || !audios.length)) continue;
-      const videoProbe = probeFormat(candidate, signal);
+      const current = pending;
+      pending = undefined;
+      if (split && (audio === null || !audios.length)) {
+        if (current) await current;
+        continue;
+      }
+      const videoProbe = current ?? probeFormat(candidate, signal, stats);
+      const next = videos[index + 1];
+      if (index > 0 && !current && next && (next.acodec !== 'none' || (audio !== null && audios.length))) {
+        pending = probeFormat(next, AbortSignal.any([signal, speculative.signal]), stats).catch(() => false);
+      }
       if (split && !firstAudioProbe) {
-        const audioSignal = AbortSignal.any([signal, audioController.signal]);
+        const audioSignal = AbortSignal.any([signal, speculative.signal]);
         // Start one audio probe alongside video. Try other tracks only after
         // a video probe succeeds, and release the speculative request on exit.
-        firstAudioProbe = probeFormat(audios[0], audioSignal).catch(() => false);
+        firstAudioProbe = probeFormat(audios[0], audioSignal, stats).catch(() => false);
       }
       if (!(await videoProbe)) continue;
       if (!split) { video = candidate; break; }
@@ -163,17 +220,15 @@ async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly) {
         audio = firstAudioUsable ? audios[0] : null;
         if (!audio) {
           for (const track of audios.slice(1, 4)) {
-            if (await probeFormat(track, signal)) { audio = track; break; }
+            if (await probeFormat(track, signal, stats)) { audio = track; break; }
           }
         }
       }
       if (audio) { video = candidate; break; }
     }
   } finally {
-    if (firstAudioProbe) {
-      audioController.abort();
-      await firstAudioProbe;
-    }
+    speculative.abort();
+    await Promise.all([firstAudioProbe, pending]);
   }
   signal.throwIfAborted();
   if (!video) throw new Error('YouTube refused the available streams. Try another video or refresh the extractor.');
@@ -201,7 +256,8 @@ function upstreamRequest(url, method, headers, signal) {
     request.on('error', reject); request.end();
   });
 }
-async function probeFormat(format, signal) {
+async function probeFormat(format, signal, stats) {
+  if (stats) stats.probes++;
   let url = format.url;
   for (let n = 0; n < 4; n++) {
     signal?.throwIfAborted();
@@ -216,6 +272,7 @@ async function probeFormat(format, signal) {
       return false;
     }
     const status = response.statusCode;
+    if (stats && status === 403) stats.denied++;
     const location = response.headers.location;
     response.destroy();
     if ([301,302,303,307,308].includes(status) && location) { url = new URL(location, url).href; continue; }
@@ -253,6 +310,13 @@ export async function proxyYouTube(req, res, key) {
     entries.delete(key);
     entries.set(key, entry);
   };
+  if ([401, 403, 404, 410].includes(response.statusCode)) {
+    for (const [id, { media }] of recent) {
+      if ([media.streamUrl, media.audioUrl].some(path => path && entries.get(path.split('/').at(-1))?.url === entry.url)) {
+        recent.delete(id);
+      }
+    }
+  }
   const media = response.statusCode === 200 || response.statusCode === 206;
   if (media) touch();
   await pipeline(response,res);

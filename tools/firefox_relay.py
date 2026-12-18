@@ -35,6 +35,7 @@ def resolve_media(video_id, quality):
     # The app allows 16s per lookup. Leave time for navigation and capture controls.
     deadline = time.monotonic() + 28
     best = None
+    url += ('&' if '?' in url else '?') + 'reuse=1'
     for attempt in range(2):
         try:
             with urllib.request.urlopen(url, timeout=min(17, max(1, deadline-time.monotonic()))) as res:
@@ -58,7 +59,8 @@ def resolve_media(video_id, quality):
                 raise
         if not attempt:
             print('Firefox retrying media lookup before opening the player.', flush=True)
-            time.sleep(0.4)
+            # Only keep the full backoff after an actual failure.
+            time.sleep(0.1 if best is not None else 0.4)
     return best
 
 
@@ -155,4 +157,3 @@ class Relay:
             except (OSError, subprocess.TimeoutExpired):
                 self.proc.terminate()
             self.proc.stdout.close()
-

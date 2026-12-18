@@ -31,7 +31,7 @@ class RelayTests(unittest.TestCase):
                 self.assertEqual(relay.resolve_media('abcdefghijk', None)['height'], expected)
             get.side_effect = [media(480)]
             self.assertEqual(relay.resolve_media('abcdefghijk', '480p30')['height'], 480)
-            self.assertTrue(get.call_args.args[0].endswith('?quality=480'))
+            self.assertTrue(get.call_args.args[0].endswith('?quality=480&reuse=1'))
 
     def test_reject_unrelated_routes_and_unbounded_reads(self):
         with patch.object(relay.urllib.request, 'urlopen') as request:

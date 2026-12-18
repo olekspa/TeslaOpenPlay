@@ -174,7 +174,7 @@ try {
         state:document.querySelector('.player-panel').dataset.state,msg:document.querySelector('#message').textContent.slice(0,120),
         pos:document.querySelector('#seek').value,native:[...document.querySelectorAll('audio')].map(a=>a.currentTime)})`);
       const now = Date.now();
-      if (!started && row.frames>0) started=now;
+      if (!started && row.frames>2) started=now;
       const elapsed=started ? Math.round((now-started)/1000) : -1;
       const capture = await status();
       console.log(JSON.stringify({elapsed,wall:Math.round((now-start)/1000),capture:capture.state,segments,failures,bytes,...row}));

@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(here, 'dist');
+const revision = /^[a-f0-9]{40}$/.test(process.env.OPENPLAY_REVISION || '')
+  ? process.env.OPENPLAY_REVISION : undefined;
 const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 8787);
 const jellyfinBase = (process.env.JELLYFIN_URL || 'http://127.0.0.1:8096').replace(/\/$/, '');
@@ -340,7 +342,7 @@ async function route(req, res) {
   if (req.method === 'POST' && url.pathname.startsWith('/api/jellyfin/') && !sameOriginRequest(req)) {
     return send(res, 403, { error: 'Same-origin request required.' });
   }
-  if (url.pathname === '/api/health') return send(res, 200, { ok: true, renderer: 'mediabunny-canvas', youtubeBackend: 'yt-dlp', jellyfinConfigured: Boolean(jellyfinBase) });
+  if (url.pathname === '/api/health') return send(res, 200, { ok: true, revision, renderer: 'mediabunny-canvas', youtubeBackend: 'yt-dlp', jellyfinConfigured: Boolean(jellyfinBase) });
   if (url.pathname === '/api/capabilities') {
     const playbackCheck = !apiOnly && (await Promise.all([480, 720].map(height => staticFile(path.join(dist, 'assets', `openplay-check-${height}.m3u8`))))).every(Boolean);
     return send(res, 200, { secureContext: Boolean(req.socket.encrypted) || host === '127.0.0.1' || host === 'localhost', webCodecs: 'browser-detected', canvasRenderer: true, localCapture, signedInYoutube, playbackCheck, notes: ['WebCodecs decode mode depends on the browser and codec.', 'No <video> element is used by the custom renderer.'] });
@@ -642,7 +644,8 @@ async function route(req, res) {
     try {
       const quality = url.searchParams.get('quality');
       if (quality !== null && !['480', 'audio'].includes(quality)) return send(res, 400, { error: 'Invalid playback quality.' });
-      const streams = await getYouTubeStreams(id, controller.signal, quality === '480' ? 480 : undefined, quality === 'audio');
+      const streams = await getYouTubeStreams(id, controller.signal, quality === '480' ? 480 : undefined, quality === 'audio',
+        url.searchParams.get('reuse') === '1');
       if (!controller.signal.aborted) return send(res, 200, streams);
     } catch (error) {
       if (!controller.signal.aborted) throw error;
