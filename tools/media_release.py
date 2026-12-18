@@ -39,7 +39,7 @@ def build(target):
     with tempfile.TemporaryDirectory() as temp:
         # Never ship local public/, .env files, old dist/, or unrelated tools.
         subprocess.run(['node', '--input-type=module', '-e',
-                        "import {build} from 'vite'; await build({publicDir:false,envFile:false,"
+                        "import {build} from 'vite'; await build({publicDir:false,envDir:false,"
                         "build:{outDir:process.argv[1],emptyOutDir:false}})", temp], check=True)
         files = {name: subprocess.check_output(['git', 'show', rev + ':' + name])
                  for name in FILES if not name.startswith('dist/')}
