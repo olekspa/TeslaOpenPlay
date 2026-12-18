@@ -3,6 +3,20 @@ const SPONSOR_WAIT_MS = 2_000;
 const rejectedMediaStatuses = new Set([401, 403, 404, 410]);
 
 export async function fetchYouTubeMedia(url, options) {
+  // Open-ended reads can take tens of seconds to reach the resume point.
+  // UrlSource continues a partial response from its next unread byte.
+  if (options?.headers) {
+    const headers = new Headers(options.headers);
+    const match = /^bytes=(\d+)-$/i.exec(headers.get('range') || '');
+    if (match) {
+      const start = Number(match[1]);
+      const end = start + 1024 * 1024 - 1;
+      if (Number.isSafeInteger(end)) {
+        headers.set('range', `bytes=${start}-${end}`);
+        options = { ...options, headers };
+      }
+    }
+  }
   const response = await fetch(url, options);
   if (rejectedMediaStatuses.has(response.status)) {
     await response.body?.cancel().catch(() => {});
@@ -11,6 +25,27 @@ export async function fetchYouTubeMedia(url, options) {
     });
   }
   return response;
+}
+
+export function captureError(status, tag) {
+  if (!status) return;
+  if (status.state === 'idle' || status.state === 'stopped') return 'Firefox capture stopped. Select the video again.';
+  if (tag && status.tag !== tag) return 'This Firefox session has been replaced.';
+  if (status.state === 'source-error') return 'YouTube failed in Firefox. Select the video again.';
+}
+
+export function autoQuality(connection, constrainedUntil = 0, now = Date.now()) {
+  return connection?.saveData || connection?.downlink > 0 && connection.downlink < 4 ||
+    ['slow-2g', '2g', '3g'].includes(connection?.effectiveType) || now < constrainedUntil ? '480p30' : '720p30';
+}
+
+// Firefox can be many seconds ahead. Only use source samples at or before
+// the consumed capture timestamp, so a pending remote seek isn't applied early.
+export function viewerPosition(session, elapsed) {
+  const time = Math.max(0, elapsed || 0);
+  const sample = session.samples?.findLast(s => s.capture <= time);
+  const estimate = sample ? sample.source + time - sample.capture : session.position + time;
+  return Math.max(0, Math.min(604800, Math.floor(estimate)));
 }
 
 // Capture controls modify a single remote Firefox tab. Wait for each command
@@ -26,8 +61,72 @@ export class YouTubePlayback {
   }
 
   setMode(mode) {
+    clearTimeout(this.healthTimer);
     this.mode = mode;
+    if (mode === 'capture' && this.capture.status) {
+      this.watchCapture(this.session, this.captureLease);
+    }
     this.update(mode);
+  }
+
+  watchCapture(session, lease) {
+    this.healthTimer = setTimeout(() => this.checkCapture(session, lease), 4000);
+  }
+
+  async checkCapture(session, lease) {
+    let status;
+    try {
+      status = await this.capture.status(session.controller.signal);
+    } catch {
+      // One failed status poll does not imply a failed stream.
+    }
+    if (this.mode !== 'capture' || this.session !== session || this.captureLease !== lease) return;
+    if (status?.tag && status.tag === this.capture.tag && !session.item.live &&
+        Number.isSafeInteger(status.sourceSeconds) && status.sourceSeconds >= 0 &&
+        Number.isFinite(status.captureSeconds) && status.captureSeconds >= 0) {
+      const samples = session.samples ??= [];
+      if (!samples.length || status.captureSeconds > samples.at(-1).capture) {
+        samples.push({ source: status.sourceSeconds, capture: status.captureSeconds });
+        if (samples.length > 32) samples.shift();
+      }
+    }
+    const failure = captureError(status, this.capture.tag);
+    if (failure) {
+      const position = status.firefoxFailedAt;
+      if (status.state === 'source-error' && status.tag === this.capture.tag && !session.item.live &&
+          Number.isSafeInteger(position) && position >= 0) {
+        return this.recoverCapture(session, lease, position);
+      }
+      this.setMode('starting');
+      return this.enqueue(() => this.reportFailure(session, new Error(failure)));
+    }
+    this.watchCapture(session, lease);
+  }
+
+  recoverCapture(session, lease, position) {
+    if (this.mode !== 'capture' || this.session !== session || this.captureLease !== lease || session.item.live) return;
+    this.setMode('starting');
+    return this.enqueue(async () => {
+      if (this.session !== session) return;
+      try {
+        this.message('Firefox playback failed twice. Switching to direct playback...');
+        await this.player.stop({ keepAudio: true });
+        if (this.session !== session) return;
+        const warning = await this.releaseSource();
+        if (this.session !== session) return;
+        if (this.sourceOwned) throw new Error(warning);
+        session.firefox = false;
+        session.fellBack = true;
+        session.started = false;
+        session.refreshed = false;
+        session.position = position;
+        session.deadline = Date.now() + DIRECT_START_MS;
+        session.sponsors = session.skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
+        await this.openDirectOrCapture(session, position);
+      } catch (error) {
+        await this.reportFailure(session, error);
+      }
+    });
   }
 
   enqueue(work) {
@@ -95,13 +194,18 @@ export class YouTubePlayback {
     const result = await this.capture.stop(this.captureLease, options);
     this.sourceOwned = result.sourcePaused === false && !result.sourceClosed;
     if (!this.sourceOwned) this.captureLease = undefined;
+    if (result.released === false) return 'This Firefox session has been replaced.';
     if (result.sourceClosed) return 'Capture stopped and the source page was closed.';
     return this.sourceOwned ? 'Capture stopped. Firefox playback could not be confirmed paused.' : '';
   }
 
   select(item, { firefox = false, position = 0, skipSponsors = true, quality = '720p30', previousRelease } = {}) {
     if (!/^[\w-]{11}$/.test(item.id || '')) throw new Error('Invalid YouTube video identifier.');
-    const session = { item, quality, skipSponsors, firefox, position, controller: new AbortController(), started: false, refreshed: false };
+    const auto = quality === 'auto';
+    if (auto) quality = autoQuality(globalThis.navigator?.connection, this.constrainedUntil);
+    const audioOnly = quality === 'audio';
+    if (audioOnly) firefox = false;
+    const session = { item, quality, auto, audioOnly, skipSponsors, firefox, position, controller: new AbortController(), started: false, refreshed: false };
     const ready = Promise.allSettled([this.replace(session, true, { requireIdle: true }), previousRelease]);
     return this.enqueue(async () => {
       try {
@@ -109,6 +213,7 @@ export class YouTubePlayback {
         if (this.session !== session) return;
         const failure = results.find(result => result.status === 'rejected');
         if (failure) throw failure.reason;
+        if (audioOnly && item.live) throw new Error('Audio only is available for prerecorded YouTube videos.');
         if (firefox || item.live) {
           await this.openCapture(session, position, 'Opening in Firefox…');
           return;
@@ -143,8 +248,9 @@ export class YouTubePlayback {
       const signal = AbortSignal.any([session.controller.signal, AbortSignal.timeout(remaining)]);
       this.message(!allowCapture ? 'Trying a lighter YouTube stream…' :
         session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
-      const qualityQuery = session.quality === '480p30' ? '?quality=480' : '';
+      const qualityQuery = session.audioOnly ? '?quality=audio' : session.quality === '480p30' ? '?quality=480' : '';
       const media = await this.api('/api/youtube/streams/' + session.item.id + qualityQuery, { signal });
+      if (session.audioOnly && !media.audioOnly) throw new Error('This server does not offer audio-only playback.');
       const segments = await session.sponsors;
       // Opting out while a lookup is pending also applies to automatic retries.
       const sponsors = session.skipSponsors ? segments : [];
@@ -154,8 +260,10 @@ export class YouTubePlayback {
       session.height = media.height;
       this.setMode('direct');
       this.begin(media.title || session.item.title, media.streamUrl, {
-        audioUrl: media.audioUrl, duration: media.duration, sponsors: sponsors || [],
-        browserAudio: Boolean(media.audioUrl),
+        audioOnly: session.audioOnly, audioUrl: media.audioUrl, duration: media.duration, sponsors: sponsors || [],
+        // A fresh HTMLAudioElement may defer play() indefinitely in a hidden tab.
+        // Continue on the gesture-unlocked Web Audio clock during recovery.
+        browserAudio: Boolean(media.audioUrl) && !globalThis.document?.hidden,
         adaptOnLateFrames: media.height > 480 && session.quality !== '480p30',
         startAt: position, startupMs, fetchFn: fetchYouTubeMedia, preserveAudioOnError: true,
       });
@@ -169,7 +277,7 @@ export class YouTubePlayback {
       if (notices.length) this.message(notices.join(' '));
     } catch (error) {
       if (this.session !== session) return;
-      if (!allowCapture || error.status === 503) throw error;
+      if (session.audioOnly || !allowCapture || error.status === 503) throw error;
       await this.fallback(session, position, error);
     }
   }
@@ -181,6 +289,26 @@ export class YouTubePlayback {
   handlePlayerError(error) {
     const session = this.session;
     if (!session) return false;
+    if (session.auto && error.code === 'PLAYBACK_MEDIA_STALLED') {
+      this.constrainedUntil = Date.now() + 120000;
+      if (this.mode === 'capture' && !session.item.live && session.quality === '720p30') {
+        const position = viewerPosition(session, this.player.consumedCaptureTime?.() ?? this.player.position);
+        this.setMode('capture-starting');
+        void this.enqueue(async () => {
+          if (this.session !== session) return;
+          try {
+            const warning = await this.releaseSource();
+            if (this.session !== session) return;
+            if (warning) throw new Error(warning);
+            session.quality = '480p30';
+            await this.openCapture(session, position, 'Retrying Firefox at 480p…');
+          } catch (failure) {
+            await this.reportFailure(session, failure);
+          }
+        });
+        return true;
+      }
+    }
     if (this.mode === 'capture') {
       this.setMode('capture-starting');
       void this.enqueue(() => this.reportFailure(session, error)).catch(() => {});
@@ -189,6 +317,7 @@ export class YouTubePlayback {
     if (this.mode !== 'direct') return false;
     if (session.started && error.code === 'PLAYBACK_MEDIA_STALLED' && session.quality !== '480p30' && session.height > 480) {
       const position = this.player.position;
+      const previousQuality = session.quality;
       session.quality = '480p30';
       session.deadline = Date.now() + DIRECT_START_MS;
       this.setMode('starting');
@@ -198,6 +327,7 @@ export class YouTubePlayback {
           await this.openDirectOrCapture(session, position, false);
         } catch (failure) {
           if (this.session !== session) return;
+          session.quality = previousQuality;
           this.setMode('direct');
           this.player.discardPreparedAudio?.();
           this.message('Could not switch to a lighter stream. ' + failure.message);
@@ -227,20 +357,24 @@ export class YouTubePlayback {
   }
 
   async fallback(session, position, error) {
-    if (session.fellBack) throw error;
+    if (session.fellBack || session.audioOnly) throw error;
     await this.openCapture(session, position, 'Switching to Firefox capture…', error);
   }
 
   async openCapture(session, position, status, directError) {
     if (!(await this.capture.available())) throw directError || new Error('Firefox capture is unavailable.');
     if (this.session !== session) return;
+    // The live HLS timeline starts at zero and is unrelated to the title's position.
+    session.position = position;
+    session.samples = [];
+    session.started = false;
     session.fellBack = Boolean(directError);
     this.setMode('capture-starting');
     await this.player.stop({ keepAudio: true });
     if (this.session !== session) return;
     this.message(status);
     this.sourceOwned = true;
-    await this.capture.open(session.item, position);
+    await this.capture.open(session.item, position, session.skipSponsors, session.quality);
     if (this.session !== session) return;
     const source = await this.capture.play(session.item.id, position);
     if (this.session !== session) return;
@@ -248,7 +382,9 @@ export class YouTubePlayback {
     await this.startCapture(session);
     if (this.session !== session) return;
     this.setMode('capture');
-    this.begin(session.item.title, '/capture/index.m3u8', { live: true });
+    this.begin(session.item.title, '/capture/index.m3u8', { live: true,
+      adaptOnLateFrames: session.auto && !session.item.live && session.quality === '720p30',
+      preserveAudioOnError: session.auto });
     if (position >= 1) this.message(source.positionConfirmed
       ? 'Switched to Firefox and resumed near your playback position.'
       : 'Switched to Firefox. The resume position could not be confirmed.');
@@ -271,6 +407,7 @@ export class YouTubePlayback {
       if (this.session !== session) return;
       try {
         if (previous === 'capture') {
+          if (!session.item.live) session.position = viewerPosition(session, this.player.consumedCaptureTime?.() ?? this.player.position);
           await this.player.pause();
           if (this.session !== session) return;
           const warning = await this.releaseSource();
@@ -284,6 +421,10 @@ export class YouTubePlayback {
             this.setMode('capture-paused');
             this.message('Paused.');
           }
+          return;
+        }
+        if (!session.item.live) {
+          await this.openCapture(session, session.position, 'Resuming Firefox near the last displayed frame…');
           return;
         }
         this.sourceOwned = true;
@@ -300,9 +441,10 @@ export class YouTubePlayback {
   }
 
   controlCapture(action) {
+    const lease = this.captureLease;
     const session = this.session;
     return this.enqueue(async () => {
-      if (this.session === session && this.mode === 'capture') await this.capture.control(action);
+      if (this.session === session && this.mode === 'capture' && this.captureLease === lease) await this.capture.control(action, lease);
     });
   }
 
@@ -318,6 +460,6 @@ export class YouTubePlayback {
     }
     if (this.session !== session) return;
     this.setMode('failed');
-    this.message([error.message, warning].filter(Boolean).join(' '));
+    this.message([error.message, warning === error.message ? '' : warning].filter(Boolean).join(' '));
   }
 }

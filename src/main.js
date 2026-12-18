@@ -1,7 +1,7 @@
 import './style.css';
 import { CanvasPlayer } from './player/canvas-player.js';
 import { requireBrowserPlayback } from './player/browser-support.js';
-import { YouTubePlayback } from './player/youtube-playback.js';
+import { YouTubePlayback, captureError } from './player/youtube-playback.js';
 import { fetchJellyfinMedia } from './player/jellyfin-media.js';
 const $ = s => document.querySelector(s);
 const pendingArtwork = new Map();
@@ -87,11 +87,14 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
 <div class="playback-preference">
   <label for="playback-quality">Playback quality</label>
   <select id="playback-quality" aria-describedby="playback-quality-caption">
+    <option value="auto">Auto · YouTube</option>
+    <option value="audio">Audio only · YouTube on demand</option>
     <option value="720p30" selected>720p preferred</option>
     <option value="480p30">480p bandwidth saver</option>
     <option value="720p15">720p · Firefox capture at 15 fps</option>
   </select>
   <small id="playback-quality-caption">Applies when a stream opens</small>
+  <label class="background-option"><input id="background-playback" type="checkbox" checked> Background playback</label>
   <button id="playback-check" type="button" hidden>Run playback check</button>
 </div>
 <div class="workspace"><div class="library-panel"><section id="youtube">
@@ -104,7 +107,7 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
       <button data-yt-view="home" aria-pressed="true">For you</button><button data-yt-view="subscriptions" aria-pressed="false">Subscriptions</button><button data-yt-view="history" aria-pressed="false">History</button><button data-yt-view="watch-later" aria-pressed="false">Watch later</button><button data-yt-view="liked" aria-pressed="false">Liked videos</button>
     </div>
     <details class="yt-settings"><summary>Playback settings</summary><div class="yt-setting-list">
-      <label id="yt-account-setting" class="capture-fullscreen-option" hidden><input type="checkbox" id="yt-account-playback"> Play in signed-in Firefox</label>
+      <label id="yt-account-setting" class="capture-fullscreen-option" hidden><input type="checkbox" id="yt-account-playback"> Play in server Firefox</label>
       <label class="capture-fullscreen-option"><input type="checkbox" id="skip-sponsors"> Skip sponsor segments</label>
     </div></details>
   </div>
@@ -187,10 +190,16 @@ const diagnosticFields = Object.fromEntries([...diagnosticsPanel.querySelectorAl
 let diagnosticsTimer;
 let scrubbing = false;
 const qualitySelect = $('#playback-quality');
+const backgroundPlayback = $('#background-playback');
+const backgroundKey = 'openplay-background-playback';
+try { backgroundPlayback.checked = localStorage.getItem(backgroundKey) !== 'off'; } catch {}
+backgroundPlayback.addEventListener('change', () => {
+  try { localStorage.setItem(backgroundKey, backgroundPlayback.checked ? 'on' : 'off'); } catch {}
+});
 const qualityKey = 'openplay-playback-quality';
 try {
   const preference = localStorage.getItem(qualityKey);
-  if (['480p30', '720p15', '720p30'].includes(preference)) qualitySelect.value = preference;
+  if (['auto', 'audio', '480p30', '720p15', '720p30'].includes(preference)) qualitySelect.value = preference;
 } catch {}
 qualitySelect.addEventListener('change', () => {
   try { localStorage.setItem(qualityKey, qualitySelect.value); } catch {}
@@ -236,6 +245,11 @@ const player = new CanvasPlayer($('canvas'), {
     }
     updateQualityControl();
     seekControl.disabled = !player.url || !player.duration || Boolean(player.options?.live);
+    if (state === 'playing' && player.options?.audioOnly) {
+      player.ctx.clearRect(0, 0, player.canvas.width, player.canvas.height);
+      resolutionLabel.hidden = false;
+      resolutionLabel.textContent = 'Audio only';
+    }
     if (state === 'playing') updateTimeline(player.position, player.duration);
     if (state === 'loading') {
       reportText.hidden = true;
@@ -273,7 +287,7 @@ const player = new CanvasPlayer($('canvas'), {
 
 function updateQualityControl() {
   lowerQualityButton.hidden = playbackState !== 'playing' || resolutionLabel.hidden ||
-    !player.options?.adaptOnLateFrames || player.canvas.height <= 480;
+    player.options?.live || !player.options?.adaptOnLateFrames || player.canvas.height <= 480;
 }
 
 function updateTimeline(time, duration) {
@@ -489,13 +503,14 @@ function begin(title, url, options = {}) {
   if (!options.onPlaybackStage) message('');
   $('#screen-empty').hidden = true;
   $('#title').textContent = title;
+  if (options.live) options = { ...options, backgroundEnabled: backgroundPlayback.checked };
   void player.play(url, $('#skip-sponsors').checked ? options : { ...options, sponsors: [] });
 }
 
 function updateCaptureControls(mode) {
   const active = mode === 'capture' || mode === 'capture-starting';
   $('#player-source-controls').hidden = mode !== 'capture';
-  $('#play-firefox').hidden = !captureAvailable || !['direct', 'failed'].includes(mode);
+  $('#play-firefox').hidden = youtube.session?.audioOnly || !captureAvailable || !['direct', 'failed'].includes(mode);
   if (active || mode === 'starting' || mode === 'capture-paused') $('#seek').disabled = true;
 }
 
@@ -539,7 +554,8 @@ const youtube = new YouTubePlayback({
       captureCapability = checkCaptureCapability();
       return captureCapability;
     },
-    open: (item, position) => capturePost('control', {
+    open: (item, position, skipSponsors, quality) => capturePost('control', {
+      live: Boolean(item.live), skipSponsors, quality,
       action: 'open', videoId: item.id, title: item.title,
       ...(position >= 1 ? { startAt: Math.floor(position) } : {}),
     }),
@@ -548,18 +564,24 @@ const youtube = new YouTubePlayback({
       ...(position >= 1 ? { startAt: Math.floor(position) } : {}),
     }),
     stop: (lease, options) => capturePost('stop', lease ? { lease } : {}, options),
-    control: action => capturePost('control', { action }),
+    control: (action, lease) => capturePost('control', { action, lease }),
     async start(videoId, signal, quality) {
-      const { lease } = await capturePost('start', { quality, videoId });
+      const { lease, tag } = await capturePost('start', { quality, videoId });
+      this.tag = tag;
       return lease;
     },
+    status(signal) {
+      return api('/capture/status', { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) });
+    },
     async waitUntilReady(signal) {
-      for (let attempt = 0; attempt < 30; attempt++) {
+      for (let attempt = 0; attempt < 36; attempt++) {
         signal.throwIfAborted();
-        const { state } = await api('/capture/status', { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) });
-        if (state === 'ready') return;
-        if (state === 'stopped') throw new Error('Firefox capture stopped before it was ready.');
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        const status = await this.status(signal);
+        const failure = captureError(status, this.tag);
+        if (failure) throw new Error(failure);
+        if (status.state === 'ready') return;
+        // Poll more closely around the first two completed segments.
+        await new Promise(resolve => setTimeout(resolve, attempt >= 3 && attempt < 15 ? 500 : 1000));
       }
       throw new Error('Firefox capture did not become ready in time.');
     },
@@ -615,7 +637,7 @@ lowerQualityButton.onclick = async () => {
 
 $('#play-firefox').onclick = () => {
   const item = youtube.session?.item;
-  const position = youtube.session?.started ? player.position : 0;
+  const position = youtube.session?.started ? player.position : (youtube.session?.position ?? 0);
   if (item) playYouTube(item, { firefox: true, position }).catch(error => message(error.message));
 };
 for (const [id, action] of [['player-source-back', 'back'], ['player-source-toggle', 'toggle'],
@@ -965,22 +987,25 @@ function resumeVisibleBrowsing() {
   }
 }
 
-function suspendPageActivity() {
+function suspendBrowsing() {
   catalogueRequest?.abort();
   catalogueRequest = undefined;
   libraryRequest?.abort();
   libraryRequest = undefined;
-  suspendBackgroundPlayback();
 }
 
 document.addEventListener('visibilitychange', () => {
   syncArtworkActivity();
-  if (document.hidden) suspendPageActivity();
-  else resumeVisibleBrowsing();
+  if (document.hidden) {
+    suspendBrowsing();
+    if (!backgroundPlayback.checked) suspendBackgroundPlayback();
+  } else resumeVisibleBrowsing();
 });
 window.addEventListener('pagehide', () => {
   syncArtworkActivity(true);
-  suspendPageActivity();
+  // Navigation and bfcache entry still release server leases.
+  suspendBrowsing();
+  suspendBackgroundPlayback();
 });
 window.addEventListener('pageshow', () => {
   syncArtworkActivity();
@@ -1264,16 +1289,16 @@ $('#toggle').onclick = async () => {
   return player.resume();
 };
 $('#stop').onclick = async () => {
-  ++playbackRequest;
+  const request = ++playbackRequest;
   const cleanup = leaveJellyfin().catch(error => error);
   setTheaterMode(false);
   message('');
   try {
     await youtube.stop();
     const cleanupError = await cleanup;
-    if (cleanupError) message(cleanupError.message);
+    if (request === playbackRequest && cleanupError) message(cleanupError.message);
   } catch (error) {
-    message(error.message);
+    if (request === playbackRequest) message(error.message);
   }
 };
 $('#switch-audio').onclick = () => {

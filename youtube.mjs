@@ -105,16 +105,16 @@ export function pickVideoCandidates(formats, maxHeight = 1080) {
   return ranked.filter(format => selected.has(format));
 }
 
-export async function getYouTubeStreams(id, signal, maxHeight) {
+export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
-  return withLookupSlot('playback', signal, lookupSignal => resolveYouTubeStreams(id, lookupSignal, maxHeight));
+  return withLookupSlot('playback', signal, lookupSignal => resolveYouTubeStreams(id, lookupSignal, maxHeight, audioOnly));
 }
 
 function originalAudio(format) {
   return format.language_preference === 10 || /\boriginal\b/i.test(format.format_note || '');
 }
 
-async function resolveYouTubeStreams(id, signal, maxHeight) {
+async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly) {
   const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
   if (data.is_live || data.live_status === 'is_live') throw new Error('Live streams are not supported yet.');
   const extracted = data.formats || [];
@@ -128,6 +128,15 @@ async function resolveYouTubeStreams(id, signal, maxHeight) {
     /^mp4a\.40\.2(?:\.|$)/.test(f.acodec || '') && allowed(f) &&
     (hasOriginal || !/-\d+$/.test(f.format_id || '')));
   const audios = [...new Map(audioFormats.map(f => [f.url, f])).values()].sort((a,b) => (b.abr || 0)-(a.abr || 0));
+  if (audioOnly) {
+    for (const track of audios.slice(0, 4)) {
+      if (await probeFormat(track, signal)) {
+        signal.throwIfAborted();
+        return { id, title: data.title || 'YouTube', duration: data.duration || 0, streamUrl: register(track), audioOnly: true };
+      }
+    }
+    throw new Error('No compatible audio-only track is available for this video.');
+  }
   if (!videos.length) throw new Error(maxHeight === 480
     ? 'No compatible 480p or lower H.264 stream was found. Try 720p preferred.'
     : 'No compatible H.264 MP4 stream was found for this video.');

@@ -1,5 +1,6 @@
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 import runpy
@@ -153,6 +154,33 @@ class CaptureControlTests(unittest.TestCase):
         with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=json.dumps(result).encode())):
             module.require_video_fullscreen('abcdefghijk')
 
+    def test_stuck_geometry_reenters_once_and_requires_stable_fullscreen(self):
+        feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
+        for recover in (True, False):
+            browser = Mock()
+            browser.call.return_value = {'value': {'element-6066-11e4-a52e-4f735466cecf': 'button'}}
+            clock = 0
+            resets = []
+
+            def sleep(seconds):
+                nonlocal clock
+                clock += seconds
+
+            def probe(_script, _id, _audio, reset=False):
+                if reset:
+                    resets.append(clock)
+                if recover and resets and clock > resets[0]:
+                    return 'can-enter' if clock < 3 else 'fullscreen'
+                return 'fullscreen-geometry'
+
+            browser.script.side_effect = probe
+            with patch.object(feed['time'], 'monotonic', side_effect=lambda: clock), patch.object(feed['time'], 'sleep', side_effect=sleep):
+                result = feed['ensure_fullscreen'](browser, 'abcdefghijk')
+            self.assertEqual(resets, [2])
+            self.assertEqual(result['state'], 'fullscreen' if recover else 'fullscreen-geometry')
+            self.assertEqual(result['clicks'], int(recover))
+            self.assertGreaterEqual(clock, 3.6)
+
     def test_fullscreen_ignores_wrong_video_and_reports_timeout_reason(self):
         feed = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools' / 'vm_youtube_feed.py'))
         clock = 0.0
@@ -170,6 +198,61 @@ class CaptureControlTests(unittest.TestCase):
         with patch.object(module.subprocess, 'run', return_value=response):
             with self.assertRaisesRegex(module.VideoPresentationError, '^source-mismatch$'):
                 module.require_video_fullscreen('abcdefghijk')
+
+    def test_capture_status_distinguishes_source_failure_from_encoder_health(self):
+        with patch.object(module, 'capture_status', return_value='ready'), patch.multiple(
+                module, capture_lease='active', monitor_lease='active', monitor_retries=2, monitor_position=37):
+            status = module.capture_details()
+            self.assertEqual(status['state'], 'source-error')
+            self.assertEqual(status['firefoxFailedAt'], 37)
+            self.assertEqual(status['tag'], module.capture_tag('active'))
+            module.capture_lease = 'other'
+            self.assertNotIn('firefoxFailedAt', module.capture_details())
+            self.assertEqual(module.capture_details()['state'], 'ready')
+            self.assertEqual(module.capture_details()['tag'], module.capture_tag('other'))
+            module.monitor_lease = 'other'
+            module.monitor_retries = 1
+            self.assertEqual(module.capture_details()['state'], 'ready')
+
+    def test_library_disconnect_does_not_escape_response_writer(self):
+        handler = object.__new__(module.Handler)
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = BrokenPipeError()
+        handler.write_payload(b'{}')
+        handler.wfile.write.side_effect = OSError('unrelated')
+        with self.assertRaises(OSError):
+            handler.write_payload(b'{}')
+
+    def test_capture_waits_for_two_complete_segments(self):
+        for output, expected in [(None, False), (b'0', False), (b'1', True)]:
+            with patch.object(module.media_reader, 'read', return_value=output) as read:
+                self.assertEqual(module.playlist_ready('a' * 32), expected)
+                read.assert_called_once_with('ready', 'a' * 32)
+
+    def test_reject_bad_frame(self):
+        for data in (b'', b'\x00\x00\x00\x05abc', b'\x7f'*4):
+            with self.assertRaises((OSError, ValueError)):
+                module.read_packet(io.BytesIO(data))
+
+    def test_monitor_retries_only_twice_and_resets_with_new_lease(self):
+        with patch.multiple(module, VM_LOCAL=True, capture_lease='lease1', source_video_id='abcdefghijk',
+                            monitor_lease=None, monitor_position=0, monitor_retries=0, monitor_next=0), \
+                patch.object(module.subprocess, 'run') as run:
+            run.return_value.stdout = b'39'
+            module.monitor_capture(1)
+            run.return_value.stdout = b'"retried"'
+            module.monitor_capture(5)
+            self.assertIn('abcdefghijk 39 1', run.call_args.args[0][-1])
+            module.monitor_capture(7)
+            module.monitor_capture(20)
+            module.monitor_capture(40)
+            self.assertEqual(run.call_count, 3)
+            module.capture_lease = None
+            module.monitor_capture(50)
+            self.assertEqual(run.call_count, 3)
+            module.capture_lease = 'lease2'
+            module.monitor_capture(51)
+            self.assertIn('abcdefghijk 0 1', run.call_args.args[0][-1])
 
     def test_idle_source_yields_to_playback_and_pending_controls(self):
         proc = Mock()
@@ -249,10 +332,21 @@ class CaptureControlTests(unittest.TestCase):
         with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'12000000')), patch.object(module.time, 'sleep'):
             self.assertFalse(module.confirm_source_position('abcdefghijk', 42))
 
-    def test_source_readiness_requires_matching_window_title(self):
-        matching = Mock(returncode=0, stdout=b'Example Video - YouTube - Mozilla Firefox')
-        with patch.object(module.subprocess, 'run', return_value=matching):
-            module.wait_for_source_title('Example Video', timeout=1)
+    def test_fallback_uses_video_id_even_with_an_unrelated_title(self):
+        ready = Mock(returncode=0, stdout=b'"ready"')
+        with patch.object(module.subprocess, 'run', return_value=ready) as run, \
+                patch.object(module, 'wait_for_blank_title'), patch.object(module.time, 'sleep'), \
+                patch.object(module, 'native_relay', None), patch.object(module.time, 'monotonic', side_effect=[0, 21]):
+            module.open_source('abcdefghijk', 0, 'Different translated label', live=True)
+            self.assertTrue(run.call_args.args[0][-1].endswith('source-ready abcdefghijk'))
+
+    def test_navigation_rejects_mismatch_and_untrusted_helper_output(self):
+        for result in (b'"source-mismatch"', b'"no-video"', b'not-json'):
+            with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=result)):
+                with self.assertRaises(OSError):
+                    module.wait_for_source_video('abcdefghijk')
+        with self.assertRaises(ValueError):
+            module.wait_for_source_video('../invalid')
         for title in ('', '\n', 'x' * 201, None):
             with self.assertRaises(ValueError): module.normalize_source_title(title)
 
@@ -535,6 +629,15 @@ adapter.serve(int(sys.argv[2]))
             self.assertFalse(post('stop', {'lease': first})['released'])
             second = post('start', {'videoId': 'lmnopqrstuv'})['lease']
             self.assertNotEqual(first, second)
+            with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+                for fields, code in [({}, 400), ({'lease': first}, 409)]:
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        post('control', {'action': 'forward', **fields})
+                    self.assertEqual(error.exception.code, code)
+                    error.exception.close()
+                run.assert_not_called()
+                post('control', {'action': 'back', 'lease': second})
+                run.assert_called_once()
             self.assertFalse(post('stop', {'lease': first})['released'])
             stop.assert_not_called()
             pause.assert_not_called()
@@ -572,22 +675,36 @@ adapter.serve(int(sys.argv[2]))
                 {'name': 'init.mp4', 'token': second},
                 {'name': 'init.mp4'},
                 {'name': 'index.m3u8', 'token': second},
+                {'name': 'ready', 'token': first},
+                {'name': 'ready', 'token': second},
             ])
+            (Path(tmp) / first / 'index.m3u8').write_bytes(b'#EXTM3U\n#EXTINF:2,\na\n#EXTINF:2,\nb\n')
+            (Path(tmp) / first / 'lease').unlink()
             source = worker.read_text().replace(repr('/dev/shm/openplay-live/'), repr(tmp + '/'))
-            result = subprocess.run([sys.executable, '-c', source], input=payload,
-                                    capture_output=True, text=True, check=True, timeout=5)
-            self.assertEqual([json.loads(line) for line in result.stdout.splitlines()],
-                [{'data': 'YQ=='}, {'data': 'Yg=='}, {'error': 'unavailable'}, {'data': 'I0VYVE0zVQo='}])
+            result = subprocess.run([sys.executable, '-c', source], input=payload.encode(),
+                                    capture_output=True, check=True, timeout=5)
+            stream = io.BytesIO(result.stdout)
+            self.assertEqual([module.read_packet(stream) for _ in range(6)],
+                             [b'a', b'b', None, b'#EXTM3U\n', b'1', b'0'])
 
     def test_stdio_reader_rejects_paths_and_invalid_lease_ids(self):
         requests = [{'name': '../secret'}, {'name': '/etc/passwd'},
                     {'name': 'index.m3u8', 'token': '../invalid'}, {'name': 'seg00001.m4s/../../secret'}]
         worker = Path(__file__).resolve().parents[1] / 'tools' / 'vm_capture_reader.py'
         payload = ''.join(json.dumps(item) + '\n' for item in requests)
-        result = subprocess.run([sys.executable, str(worker)], input=payload, text=True,
+        result = subprocess.run([sys.executable, str(worker)], input=payload.encode(),
                                 capture_output=True, check=True, timeout=5)
-        self.assertEqual([json.loads(line) for line in result.stdout.splitlines()],
-                         [{'error': 'unavailable'}] * len(requests))
+        stream = io.BytesIO(result.stdout)
+        self.assertEqual([module.read_packet(stream) for _ in requests], [None] * len(requests))
+
+    def test_native_resume_requires_matching_playing_tracks(self):
+        with patch.object(module, 'native_relay', Mock(video_id='abcdefghijk')), \
+                patch.object(module, 'native_command', side_effect=[False, 80.2]) as command, \
+                patch.object(module.time, 'sleep'):
+            self.assertFalse(module.confirm_source_position('lmnopqrstuv', 80))
+            command.assert_not_called()
+            self.assertTrue(module.confirm_source_position('abcdefghijk', 80))
+            self.assertEqual(command.call_count, 2)
 
     def test_source_pause_is_explicit_and_rejects_ambiguous_sessions(self):
         spec = importlib.util.spec_from_file_location('source_control', Path(__file__).resolve().parents[1]/'tools'/'vm_source_control.py')

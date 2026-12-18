@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CanvasPlayer } from '../src/player/canvas-player.js';
+import { initialReserve, audioStarved, CanvasPlayer, captureReserveSeconds } from '../src/player/canvas-player.js';
 
 test('playback diagnostics expose timing and scheduled audio, without retaining mutable output', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
@@ -250,4 +250,83 @@ test('native audio errors retry Web Audio at the last canvas position', () => {
   assert.deepEqual(retry, {
     url: '/video', options: { audioUrl: '/audio', browserAudio: false, startAt: 14.5 },
   });
+});
+test('live AAC joins tiny timestamp jitter but preserves a real gap', async () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  player.options = { live: true };
+  player.metrics = {};
+  const starts = [];
+  player.audio = { currentTime: 0, destination: {}, createBufferSource: () => ({
+    connect() {}, start(when) { starts.push(when); },
+  }) };
+  const buffers = [0, 0.0215, 0.0424, 0.09].map(timestamp => ({ timestamp, buffer: { duration: 0.021 } }));
+  await player.scheduleAudio(buffers, 0, 0, 1, player.generation);
+  assert.deepEqual(starts.map(time => Math.round(time * 1000)), [1000, 1021, 1042, 1090]);
+});
+
+test('changing output while paused preserves the playhead and waits for Play', () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  Object.assign(player, { paused: true, position: 28, url: '/video', options: { audioUrl: '/audio', browserAudio: true } });
+  player.prepareAudio = player.prepareBrowserAudio = player.play = () => assert.fail('unexpected playback');
+  player.switchAudioOutput();
+  assert.equal(player.options.browserAudio, false);
+  assert.equal(player.position, 28);
+  assert.equal(player.paused, true);
+});
+
+test('Jellyfin recovery codes survive a decoder fetching error', () => {
+  let received;
+  const player = new CanvasPlayer({ getContext: () => ({}) }, { onError: e => { received = e; } });
+  player.fail(Object.assign(new Error('Error fetching segment'), { code: 'JELLYFIN_MEDIA_GONE' }), player.generation);
+  assert.equal(received.code, 'JELLYFIN_MEDIA_GONE');
+});
+
+test('extra capture buffering is confined to the public Funnel endpoint', () => {
+  assert.equal(captureReserveSeconds(new URL('https://media.example.ts.net:10000/')), 10);
+  assert.equal(captureReserveSeconds(new URL('https://local.example.ts.net:8444/')), 4);
+  assert.equal(captureReserveSeconds(new URL('http://127.0.0.1:18787/')), 4);
+});
+
+test('live playback skips duplicate packets and trims only the overlapping samples', async () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  player.options = { live: true };
+  player.metrics = {};
+  const scheduled = [];
+  player.audio = { currentTime: 0, destination: {}, createBufferSource: () => ({
+    connect() {},
+    start(when, offset) { scheduled.push([when, offset].map(t => Math.round(t * 1000))); },
+  }) };
+  const packets = [0, 0.02, 0.02, 0.035, 0.055, 0.10].map(timestamp =>
+    ({ timestamp, buffer: { duration: 0.02 } }));
+  await player.scheduleAudio(packets, 0, 0, 1, player.generation);
+  assert.deepEqual(scheduled, [[1000, 0], [1020, 0], [1040, 5], [1055, 0], [1100, 0]]);
+});
+
+test('fast start requires foreground opt-out, prior stability and healthy current requests', () => {
+  const good = { failedRequests: 0, headerWaitMaxMs: 200 };
+  for (const normal of [4, 10]) {
+    for (const enabled of [true, undefined]) assert.equal(initialReserve(normal, enabled, false, true, good), normal);
+    assert.equal(initialReserve(normal, false, true, true, good), normal);
+    assert.equal(initialReserve(normal, false, false, false, good), normal);
+    assert.equal(initialReserve(normal, false, false, true, { ...good, failedRequests: 1 }), normal);
+    assert.equal(initialReserve(normal, false, false, true, good), normal - 2);
+  }
+});
+
+test('starvation requires exhausted scheduled audio and an outstanding stalled read', () => {
+  const metrics = { audioEnd: 14, lastAudioAt: 100 };
+  assert.equal(audioStarved(metrics, 15000, 16, true, 'running'), true);
+  assert.equal(audioStarved(metrics, 15000, 12, true, 'running'), false);
+  assert.equal(audioStarved(metrics, 15000, 16, false, 'running'), false);
+  assert.equal(audioStarved(metrics, 15000, 16, true, 'suspended'), false);
+  assert.equal(audioStarved(metrics, 5000, 16, true, 'running'), false);
+});
+
+test('capture bookmarks follow consumed audio, never the buffered end or a lagging canvas', () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  Object.assign(player, { options: { live: true }, playing: true, base: 11.2,
+    start: 2, audio: { currentTime: 21.2 }, position: 8, metrics: { audioEnd: 30 } });
+  assert.equal(player.consumedCaptureTime(), 12);
+  player.audio.currentTime = 35;
+  assert.equal(player.consumedCaptureTime(), 20.8);
 });

@@ -2,7 +2,6 @@
 
 Only serves the bounded rolling HLS files; it does not listen on a network port.
 """
-import base64
 import json
 import os
 import re
@@ -15,6 +14,9 @@ for line in sys.stdin:
     try:
         request = json.loads(line)
         name = request['name']
+        probe = name == 'ready'
+        if probe:
+            name = 'index.m3u8'
         token = request.get('token')
         if not isinstance(name, str) or not re.fullmatch(r'(?:index\.m3u8|init\.mp4|seg\d{5}\.m4s)', name):
             raise ValueError('invalid name')
@@ -25,9 +27,15 @@ for line in sys.stdin:
             data = f.read(LIMIT + 1)
         if len(data) > LIMIT:
             raise ValueError('file too large')
-        if name == 'index.m3u8':
+        if probe:
+            # Health polls must never keep an abandoned stream alive.
+            data = b'1' if data.count(b'#EXTINF:') >= 2 else b'0'
+        elif name == 'index.m3u8':
             os.utime(directory + 'lease', None)
-        response = {'data': base64.b64encode(data).decode('ascii')}
     except (KeyError, ValueError, TypeError, OSError):
-        response = {'error': 'unavailable'}
-    print(json.dumps(response, separators=(',', ':')), flush=True)
+        data = None
+    out = sys.stdout.buffer
+    out.write((-1 if data is None else len(data)).to_bytes(4, 'big', signed=True))
+    if data:
+        out.write(data)
+    out.flush()

@@ -4,8 +4,8 @@ This is not a remote-facing service. It permits only fixed commands and media
 paths and does not persist or log browser/session contents.
 """
 import base64
-import binascii
 from contextlib import contextmanager
+import hashlib
 import http.server
 import json
 import os
@@ -40,11 +40,15 @@ CAPTURE_LOCK = threading.Lock()
 STOPPING = threading.Event()
 capture_process = None
 capture_run_id = None
+capture_started_at = 0
+monitor_sample = None
 capture_quality = None
 capture_lease = None
+native_relay = None
 source_video_id = None
 source_idle_at = None
 source_resume_at = None
+source_preferences = {}
 SOURCE_IDLE_SECONDS = 120
 capture_controls_pending = 0
 library_cancel = None
@@ -124,6 +128,21 @@ def youtube_library(view, query):
             CONTROL_LOCK.release()
 
 
+def read_packet(stream):
+    header = stream.read(4)
+    if len(header) != 4:
+        raise OSError('Missing media header')
+    size = int.from_bytes(header, 'big', signed=True)
+    if size == -1:
+        return None
+    if not 0 <= size <= 8 * 1024 * 1024:
+        raise ValueError('Invalid media size')
+    data = stream.read(size)
+    if len(data) != size:
+        raise OSError('Truncated media')
+    return data
+
+
 class MediaReader:
     """Serialize media reads over one private SSH stdio channel."""
     def __init__(self):
@@ -142,11 +161,11 @@ class MediaReader:
         self.replies = queue.Queue()
         process, replies = self.process, self.replies
         def pump():
-            while True:
-                line = process.stdout.readline(12 * 1024 * 1024)
-                replies.put(line)
-                if not line:
-                    return
+            try:
+                while True:
+                    replies.put(read_packet(process.stdout))
+            except (ValueError, OSError):
+                replies.put(False)
         threading.Thread(target=pump, daemon=True).start()
 
     def _reset(self):
@@ -169,19 +188,13 @@ class MediaReader:
                 self.process.stdin.write(request)
                 self.process.stdin.flush()
                 reply = self.replies.get(timeout=15)
-                if not reply or not reply.endswith(b'\n'):
+                if reply is False:
                     raise OSError('Media reader disconnected')
-                data = json.loads(reply)
-                if 'error' in data:
-                    return None
-                result = base64.b64decode(data['data'], validate=True)
-                if len(result) > 8 * 1024 * 1024:
-                    raise ValueError('Media response too large')
-                return result
+                return reply
             except queue.Empty:
                 self._reset()
                 raise TimeoutError('Media reader timed out')
-            except (OSError, ValueError, KeyError, TypeError, binascii.Error):
+            except (OSError, ValueError):
                 self._reset()
                 raise OSError('Media reader failed')
 
@@ -192,11 +205,7 @@ media_reader = MediaReader()
 def playlist_ready(run_id):
     if not re.fullmatch(r'[0-9a-f]{32}', run_id or ''):
         return False
-    remote = PREFIX + CONTAINER + ' test -s /dev/shm/openplay-live/' + run_id + '/index.m3u8'
-    result = subprocess.run(SSH + [remote], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
-    if result.returncode not in (0, 1):
-        raise OSError('Cannot check capture playlist')
-    return result.returncode == 0
+    return media_reader.read('ready', run_id) == b'1'
 
 
 def update_capture_source(run_id, video_id):
@@ -268,7 +277,7 @@ def require_video_fullscreen(video_id):
 
 
 def start_capture(quality=None, video_id=None):
-    global capture_process, capture_run_id, capture_quality
+    global capture_process, capture_run_id, capture_quality, capture_started_at
     quality = os.environ.get('OPENPLAY_CAPTURE_QUALITY', '720p30') if quality is None else quality
     if quality not in ('360p15', '480p30', '720p15', '720p30'):
         raise ValueError('Unsupported capture quality')
@@ -293,6 +302,7 @@ def start_capture(quality=None, video_id=None):
         args = [sys.executable, str(script), '--duration', '28800', '--run-id', capture_run_id, '--lease-seconds', '75', '--quality', quality]
         if video_id is not None:
             args += ['--video-id', video_id]
+        capture_started_at = time.monotonic()
         capture_process = subprocess.Popen(args,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -331,13 +341,38 @@ sys.exit(1)
             raise OSError('Capture is still stopping') from error
 
 
+def capture_tag(lease):
+    return hashlib.sha256(lease.encode()).hexdigest()[:24]
+
+
 def capture_status():
     with CAPTURE_LOCK:
         if capture_process is None:
             return 'idle'
         if capture_process.poll() is not None:
             return 'stopped'
-        return 'ready' if playlist_ready(capture_run_id) else 'starting'
+        run_id = capture_run_id
+    ready = playlist_ready(run_id)
+    with CAPTURE_LOCK:
+        if run_id != capture_run_id or capture_process is None:
+            return 'idle'
+        return 'ready' if ready else 'starting'
+
+
+def capture_details():
+    lease = capture_lease
+    status = {'state': capture_status()}
+    if lease and lease == capture_lease and status['state'] in ('ready', 'starting'):
+        status['tag'] = capture_tag(lease)
+        sample = monitor_sample
+        if sample and sample[0] == lease:
+            status.update(sourceSeconds=sample[1], captureSeconds=sample[2])
+    # Encoder readiness alone cannot distinguish a working video from
+    # Firefox streaming a static error screen. Never expose the lease.
+    if (lease and lease == capture_lease == monitor_lease and monitor_retries >= 2
+            and status['state'] == 'ready'):
+        status.update(state='source-error', firefoxFailedAt=monitor_position)
+    return status
 
 
 def remember_source(video_id):
@@ -360,6 +395,40 @@ def unload_idle_video(video_id):
     return position
 
 
+monitor_lease = None
+monitor_position = monitor_retries = monitor_next = 0
+
+
+def monitor_capture(now):
+    # Caller holds CONTROL_LOCK, but never hold CAPTURE_LOCK over Docker I/O.
+    global monitor_lease, monitor_position, monitor_retries, monitor_next, monitor_sample
+    if not VM_LOCAL or not capture_lease or not source_video_id:
+        return
+    if monitor_lease != capture_lease:
+        monitor_lease = capture_lease
+        monitor_position = monitor_retries = monitor_next = 0
+    if now < monitor_next or monitor_retries >= 2:
+        return
+    monitor_next = now + 4
+    cmd = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - check-capture '
+    cmd += source_video_id + ' ' + str(monitor_position) + ' 1'
+    try:
+        result = subprocess.run(SSH + [cmd], input=pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_bytes(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, check=True)
+        value = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    if type(value) is int and value >= 0:
+        monitor_position = value
+        monitor_sample = (monitor_lease, value, round(time.monotonic() - capture_started_at, 2))
+    elif value == 'native-error':
+        monitor_retries = 2
+    elif value == 'retried':
+        monitor_retries += 1
+        monitor_next = now + 15
+        print(f'Firefox player error: retry {monitor_retries} at {monitor_position}s', flush=True)
+
+
 def check_idle_source(now):
     global source_video_id, source_idle_at, source_resume_at
     # Yield to user controls and the signed-in library instead of canceling them.
@@ -370,9 +439,11 @@ def check_idle_source(now):
         if STOPPING.is_set() or source_idle_at is None:
             return
         with CAPTURE_LOCK:
-            if capture_process is not None and capture_process.poll() is None:
-                source_idle_at = now + SOURCE_IDLE_SECONDS
-                return
+            active = capture_process is not None and capture_process.poll() is None
+        if active:
+            source_idle_at = now + SOURCE_IDLE_SECONDS
+            monitor_capture(now)
+            return
         if now < source_idle_at:
             return
         try:
@@ -381,6 +452,7 @@ def check_idle_source(now):
             source_idle_at = now + SOURCE_IDLE_SECONDS
             print('Firefox idle video could not be unloaded. Cleanup will retry.', flush=True)
             return
+        close_native()
         source_idle_at = None
         if source_resume_at is None:
             source_video_id = None
@@ -395,8 +467,29 @@ def watch_idle_source():
         check_idle_source(time.monotonic())
 
 
+def close_native():
+    global native_relay
+    if native_relay:
+        native_relay.close()
+        native_relay = None
+
+
+def native_command(action):
+    script = pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_bytes()
+    result = subprocess.run(['docker','exec','-i','--user','1000:1000',CONTAINER,
+        'python3','-','native-control',native_relay.url,action], input=script,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6)
+    if result.returncode:
+        return False
+    if action == 'position':
+        return json.loads(result.stdout)
+    return result.stdout.strip() == b'true'
+
+
 def pause_source():
     """Pause Firefox, or close its active source tab if no pause can be confirmed."""
+    if native_relay and native_command('pause'):
+        return 'paused'
     script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
     command = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - pause'
     try:
@@ -422,6 +515,15 @@ def pause_source():
 
 def ensure_source_playing(video_id):
     """Start only the matching video; a keyboard gesture is attempted once."""
+    if native_relay:
+        if native_relay.video_id != video_id:
+            raise OSError('Firefox selection changed')
+        for _ in range(10):
+            if native_command('ready'):
+                subprocess.run(SSH + [PREFIX+'-e DISPLAY=:0 '+CONTAINER+' xdotool key p'], timeout=5)
+                return True
+            time.sleep(0.3)
+        raise OSError('Firefox source not ready')
     if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
         raise ValueError('Invalid YouTube video ID')
     script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
@@ -480,8 +582,20 @@ def control_commands(action, video_id=None, start_at=0):
     return [xdotool+'key '+key]
 
 
-def open_source(video_id, start_at, title=None):
-    for index, command in enumerate(control_commands('open', video_id, start_at)):
+def open_source(video_id, start_at, title=None, *, live=False, skip=True, quality=None):
+    global native_relay
+    commands = control_commands('open', video_id, start_at)
+    close_native()
+    if VM_LOCAL and not live:
+        from firefox_relay import Relay
+        try:
+            native_relay = Relay(video_id, start_at, skip, quality)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f'Using the signed-in YouTube page after relay failure ({type(error).__name__}).', flush=True)
+        else:
+            commands[-2] = commands[-2].split('--delay 1 ')[0] + '--delay 1 ' + shlex.quote(native_relay.url)
+            print('Firefox selected local media playback.', flush=True)
+    for index, command in enumerate(commands):
         result = subprocess.run(SSH + [command], stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=15)
         if result.returncode:
@@ -490,12 +604,25 @@ def open_source(video_id, start_at, title=None):
             time.sleep(0.6 if index == 0 else 0.2)
         if index == 3:
             wait_for_blank_title()
-    if title is not None:
-        wait_for_source_title(title)
+    if not native_relay:
+        wait_for_source_video(video_id)
 
 
 def confirm_source_position(video_id, start_at):
-    """Confirm a matching MPRIS session reached the requested position."""
+    """Confirm the current Firefox page reached the requested position."""
+    if native_relay:
+        if native_relay.video_id != video_id:
+            return False
+        for attempt in range(5):
+            try:
+                seconds = native_command('position')
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                return False
+            if type(seconds) in (float, int) and max(0, start_at - 3) <= seconds <= start_at + 8:
+                return True
+            if attempt < 4:
+                time.sleep(0.4)
+        return False
     script = pathlib.Path(__file__).with_name('vm_source_control.py').read_bytes()
     command = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - position ' + video_id
     for attempt in range(3):
@@ -519,18 +646,19 @@ def normalize_source_title(expected):
     return ' '.join(expected.casefold().split())
 
 
-def wait_for_source_title(expected, timeout=20):
-    expected = normalize_source_title(expected)
-    command = PREFIX + '-e DISPLAY=:0 ' + CONTAINER + ' xdotool getactivewindow getwindowname'
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        result = subprocess.run(SSH + [command], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
-        if result.returncode == 0:
-            title = ' '.join(result.stdout.decode('utf-8', errors='replace').casefold().split())
-            if expected in title:
-                return
-        time.sleep(0.4)
-    raise OSError('Source navigation timed out')
+def wait_for_source_video(video_id):
+    if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+        raise ValueError('Invalid YouTube video ID')
+    script = pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_bytes()
+    command = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - source-ready ' + video_id
+    result = subprocess.run(SSH + [command], input=script, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=23)
+    state = result.stdout.strip()
+    if result.returncode or state not in (b'"ready"', b'"source-mismatch"', b'"no-video"', b'"navigating"'):
+        raise OSError('Firefox navigation check failed')
+    print('Firefox watch page state=' + json.loads(state), flush=True)
+    if state != b'"ready"':
+        raise OSError('Source navigation timed out')
 
 
 def wait_for_blank_title(timeout=8):
@@ -550,9 +678,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def write_payload(self, payload):
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The viewer navigated away or cancelled a library request.
+            self.close_connection = True
+
     def json_error(self, status, message):
         payload = json.dumps({'error': message}).encode()
-        self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.wfile.write(payload)
+        self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.write_payload(payload)
 
     def do_POST(self):
         global capture_lease
@@ -578,6 +713,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     remember_source(video_id)
                     capture_lease = secrets.token_hex(16)
                     response['lease'] = capture_lease
+                    response['tag'] = capture_tag(capture_lease)
                     print('Firefox capture started with fullscreen video confirmed.', flush=True)
             elif self.path == '/capture/stop':
                 lease = body.get('lease')
@@ -621,18 +757,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if action == 'open':
                         capture_lease = None
                         remember_source(video_id)
-                        open_source(video_id, start_at, title)
+                        source_preferences.update(live=body.get('live') is True,
+                            skip=body.get('skipSponsors') is not False, quality=body.get('quality'))
+                        open_source(video_id, start_at, title, **source_preferences)
                     elif action == 'play':
                         if source_video_id == video_id and source_resume_at is not None:
                             wait_for_blank_title(timeout=1)
                             start_at = start_at or min(source_resume_at, 604800)
-                            open_source(video_id, start_at)
+                            open_source(video_id, start_at, **source_preferences)
                         remember_source(video_id)
                         response['sourcePlaying'] = ensure_source_playing(video_id)
                         capture_lease = None
                         if start_at and response['sourcePlaying']:
                             response['positionConfirmed'] = confirm_source_position(video_id, start_at)
                     else:
+                        lease = body.get('lease')
+                        if not isinstance(lease, str) or not re.fullmatch(r'[0-9a-f]{32}', lease):
+                            raise ValueError('Missing capture lease')
+                        if not capture_lease or not secrets.compare_digest(lease, capture_lease):
+                            self.json_error(409, 'This Firefox session has been replaced.')
+                            return
                         for command in commands:
                             result = subprocess.run(SSH + [command], stdout=subprocess.DEVNULL,
                                                     stderr=subprocess.DEVNULL, timeout=15)
@@ -659,7 +803,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.json_error(504, 'The browser did not become ready for a new video. Please try again.'); return
             self.json_error(502, 'Could not reach or start the VM capture.'); return
         payload = json.dumps(response, separators=(',', ':')).encode()
-        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.wfile.write(payload)
+        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.write_payload(payload)
 
     def do_GET(self):
         if STOPPING.is_set():
@@ -688,14 +832,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
-            self.wfile.write(payload)
+            self.write_payload(payload)
             return
         if self.path == '/capture/status':
             try:
-                payload = json.dumps({'state': capture_status()}).encode()
+                payload = json.dumps(capture_details()).encode()
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 self.send_error(502); return
-            self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.wfile.write(payload)
+            self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.write_payload(payload)
             return
         name = self.path.split('?', 1)[0].removeprefix('/capture/')
         if not re.fullmatch(r'(?:index\.m3u8|init\.mp4|seg\d{5}\.m4s)', name):
@@ -716,8 +860,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/vnd.apple.mpegurl' if name.endswith('.m3u8') else 'video/mp4')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store'); self.end_headers()
-        try: self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError): pass
+        self.write_payload(data)
 
 
 def serve(port):
@@ -737,6 +880,7 @@ def serve(port):
         return
     try:
         stop_capture()
+        close_native()
     except (OSError, subprocess.TimeoutExpired):
         print('Capture shutdown could not be confirmed. The capture inactivity timeout remains active.', flush=True)
     finally:

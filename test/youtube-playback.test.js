@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchYouTubeMedia, YouTubePlayback } from '../src/player/youtube-playback.js';
+import { autoQuality, viewerPosition, captureError, fetchYouTubeMedia, YouTubePlayback } from '../src/player/youtube-playback.js';
 
 const first = { id: 'abcdefghijk', title: 'First video' };
 const second = { id: 'lmnopqrstuv', title: 'Second video' };
@@ -379,4 +379,184 @@ test('page exit cancels an opening Firefox source and stops it after its pending
   await Promise.all([selected, playback.pending]);
   assert.equal(playback.sourceOwned, false);
   assert.deepEqual(calls.filter(call => ['capture:stop', 'begin'].includes(call[0])), [['capture:stop']]);
+});
+
+test('repeated Firefox errors resume direct media only for the active lease', async () => {
+  const { playback, calls } = fixture({ captureLease: 'current' });
+  await playback.select(first, { firefox: true });
+  await playback.recoverCapture(playback.session, 'stale', 35);
+  assert.equal(playback.mode, 'capture');
+  await playback.recoverCapture(playback.session, 'current', 60);
+  assert.equal(playback.mode, 'direct');
+  assert.equal(calls.at(-1)[2].startAt, 60);
+  assert.equal(calls.filter(c => c[0] === 'capture:stop').length, 1);
+  assert.equal(playback.session.fellBack, true);
+});
+
+test('a paused Firefox capture never starts direct media from a delayed check', async () => {
+  const { playback } = fixture({ captureLease: 'current' });
+  await playback.select(first, { firefox: true });
+  await playback.toggleCapture();
+  await playback.recoverCapture(playback.session, 'current', 35);
+  assert.equal(playback.mode, 'capture-paused');
+});
+
+test('failed downgrade restores original quality for subsequent link refresh', async () => {
+  const { playback, calls } = fixture({ resolve(_, url) {
+    if (url.includes('quality=480')) throw new Error('Unavailable');
+    return { streamUrl: '/original', height: 720 };
+  } });
+  await playback.select(first);
+  playback.markFrame();
+  playback.handlePlayerError(stalled());
+  await playback.pending;
+  assert.equal(playback.session.quality, '720p30');
+  playback.handlePlayerError(rejected());
+  await playback.pending;
+  assert.equal(calls.at(-2)[1], first.id);
+});
+
+test('a stale capture stop cannot offer resume for another viewer’s source', async () => {
+  const { playback } = fixture({ captureLease: 'old', captureStop: () => ({ released: false }) });
+  await playback.select(first, { firefox: true });
+  await playback.toggleCapture();
+  assert.equal(playback.mode, 'failed');
+  assert.equal(playback.sourceOwned, false);
+});
+
+test('capture failure keeps the actual requested position instead of HLS elapsed time', async () => {
+  const { playback, player } = fixture();
+  await playback.select(first);
+  playback.markFrame();
+  player.position = 130;
+  playback.handlePlayerError(rejected());
+  await playback.pending;
+  playback.handlePlayerError(rejected());
+  await playback.pending;
+  player.position = 3;
+  playback.handlePlayerError(new Error('Capture stopped'));
+  await playback.pending;
+  assert.equal(playback.session.position, 130);
+});
+
+test('Firefox readiness belongs to the requesting capture', () => {
+  assert.match(captureError({ state: 'ready', tag: 'other' }, 'mine'), /replaced/);
+  assert.match(captureError({ state: 'idle' }, 'mine'), /stopped/);
+  assert.equal(captureError({ state: 'ready', tag: 'mine' }, 'mine'), undefined);
+});
+
+test('a replaced Firefox stream cannot trigger direct fallback for another title', async () => {
+  const { playback, calls } = fixture({ captureLease: 'old', captureStop: () => ({ released: false }) });
+  await playback.select(first, { firefox: true });
+  playback.capture.tag = 'mine';
+  playback.capture.status = async () => ({ state: 'source-error', tag: 'other', firefoxFailedAt: 10 });
+  await playback.checkCapture(playback.session, 'old');
+  assert.equal(playback.mode, 'failed');
+  assert.equal(calls.some(c => c[0] === 'resolve'), false);
+  assert.equal(calls.at(-1)[1], 'old');
+});
+
+test('live source errors terminate capture without starting a prerecorded stream', async () => {
+  const { playback, calls } = fixture({ captureLease: 'active' });
+  playback.capture.tag = 'mine';
+  playback.capture.status = async () => ({ state: 'source-error', tag: 'mine', firefoxFailedAt: 10 });
+  await playback.select({ ...first, live: true });
+  assert.ok(playback.healthTimer);
+  await playback.checkCapture(playback.session, 'active');
+  assert.equal(playback.mode, 'failed');
+  assert.equal(calls.some(c => c[0] === 'resolve'), false);
+});
+
+test('Firefox seek is bound to its original capture even across a queued change', async () => {
+  const { playback } = fixture({ captureLease: 'active' });
+  await playback.select(first, { firefox: true });
+  const controls = [];
+  playback.capture.control = (...args) => controls.push(args);
+  await playback.controlCapture('forward');
+  const pending = playback.controlCapture('back');
+  playback.captureLease = 'replacement';
+  await pending;
+  assert.deepEqual(controls, [['forward', 'active']]);
+});
+
+test('hidden Firefox recovery keeps the unlocked Web Audio output for separate audio', async t => {
+  const { playback, calls } = fixture({
+    captureLease: 'active',
+    resolve: () => ({ streamUrl: '/video', audioUrl: '/audio', duration: 100 }),
+  });
+  await playback.select(first, { firefox: true });
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'document', previous);
+    else delete globalThis.document;
+  });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { hidden: true } });
+  await playback.recoverCapture(playback.session, 'active', 59);
+  assert.equal(calls.at(-1)[2].browserAudio, false);
+  assert.equal(calls.at(-1)[2].startAt, 59);
+});
+
+test('YouTube decoder bounds open ranges without modifying explicit requests or shared headers', async t => {
+  const signal = new AbortController().signal;
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    assert.equal(options.signal, signal);
+    seen.push(new Headers(options.headers).get('range'));
+    return new Response(null, { status: 206 });
+  });
+  for (const range of ['bytes=0-', 'bytes=2097152-', 'bytes=2-9', 'bytes=-32', 'bytes=0-1,5-6']) {
+    const headers = { Range: range };
+    await fetchYouTubeMedia('/media/video', { headers, signal });
+    assert.equal(headers.Range, range);
+  }
+  assert.deepEqual(seen, ['bytes=0-1048575', 'bytes=2097152-3145727', 'bytes=2-9', 'bytes=-32', 'bytes=0-1,5-6']);
+});
+
+test('Firefox resumes from consumed content before an unseen source jump', async () => {
+  const { playback, player, calls } = fixture();
+  await playback.select(first, { firefox: true, position: 50 });
+  playback.session.samples = [{ capture: 8, source: 59 }, { capture: 16, source: 100 }];
+  player.position = 12.5;
+  assert.equal(viewerPosition(playback.session, 17), 101);
+  await playback.toggleCapture();
+  await playback.toggleCapture();
+  assert.deepEqual(calls.filter(c => c[0] === 'capture:open').at(-1), ['capture:open', first.id, 63]);
+  assert.deepEqual(playback.session.samples, []);
+});
+
+test('live broadcasts resume without replaying the capture timestamp', async () => {
+  const { playback, player, calls } = fixture();
+  await playback.select({ ...first, live: true });
+  player.position = 90;
+  await playback.toggleCapture();
+  await playback.toggleCapture();
+  assert.equal(calls.filter(c => c[0] === 'capture:open').length, 1);
+  assert.deepEqual(calls.filter(c => c[0] === 'capture:play').at(-1), ['capture:play', first.id, 0]);
+});
+
+test('Auto respects data saver, cooldown, and steps down a stalled capture once', async () => {
+  assert.equal(autoQuality({ saveData: true }), '480p30');
+  assert.equal(autoQuality({ downlink: 2 }), '480p30');
+  assert.equal(autoQuality({}, 500, 300), '480p30');
+  assert.equal(autoQuality({}, 500, 501), '720p30');
+  const { playback, calls, player } = fixture();
+  await playback.select(first, { firefox: true, quality: 'auto' });
+  player.position = 7;
+  playback.handlePlayerError(stalled());
+  await playback.pending;
+  assert.deepEqual(calls.filter(c => c[0] === 'capture:start').at(-1), ['capture:start', '480p30']);
+  assert.equal(playback.session.position, 7);
+  playback.handlePlayerError(stalled());
+  await playback.pending;
+  assert.equal(playback.mode, 'failed');
+});
+
+test('audio-only never silently starts video or Firefox', async () => {
+  const { playback, calls } = fixture({ resolve: () => ({ streamUrl: '/aac', audioOnly: true }) });
+  await playback.select(first, { firefox: true, quality: 'audio' });
+  assert.equal(calls.at(-1)[2].audioOnly, true);
+  assert.equal(calls.at(-2)[1], first.id + '?quality=audio');
+  await playback.select({ ...first, live: true }, { quality: 'audio' });
+  assert.equal(playback.mode, 'failed');
+  assert.ok(!calls.some(call => call[0] === 'capture:open'));
 });

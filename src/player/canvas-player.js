@@ -2,6 +2,27 @@ import { normalizeSegments, segmentAt } from './sponsors.js';
 import { audioTimelineOrigin } from './timeline.js';
 import { PlaybackProgress } from './playback-progress.js';
 
+// Allow two additional two-second HLS segments for variable delivery latency.
+// Keep the scheduling horizon ahead of the initial playback offset.
+// The public gateway on port 10000 can briefly pause delivery for several
+// more seconds. Keep this extra delay off the LAN and direct playback.
+export function captureReserveSeconds(location = globalThis.location) {
+  return location?.protocol === 'https:' && location.port === '10000' &&
+    location.hostname.endsWith('.ts.net') ? 10 : 4;
+}
+const captureReserve = captureReserveSeconds();
+// Only shorten foreground-only sessions after sustained healthy delivery.
+// Keep the full scheduling horizon even when starting sooner.
+export function initialReserve(normal, backgroundEnabled, hidden, proven, metrics) {
+  return backgroundEnabled === false && !hidden && proven && !metrics.failedRequests &&
+    metrics.headerWaitMaxMs != null && metrics.headerWaitMaxMs < 500 ? normal - 2 : normal;
+}
+
+export function audioStarved(metrics, now, clock, pending, state) {
+  return state === 'running' && pending && metrics.audioEnd != null &&
+    clock > metrics.audioEnd + 1 && now - metrics.lastAudioAt > 12000;
+}
+
 const rangeCacheBytes = 16 * 1024 * 1024;
 const timelineUpdateIntervalMs = 250;
 const longFrameGapMs = 250;
@@ -57,6 +78,11 @@ export class CanvasPlayer {
   switchAudioOutput() {
     if (!this.options?.audioUrl) return;
     const browserAudio = !this.options.browserAudio;
+    if (this.paused) {
+      this.options = { ...this.options, browserAudio };
+      this.onState('paused');
+      return;
+    }
     if (browserAudio) this.prepareBrowserAudio();
     else this.prepareAudio();
     return this.play(this.url, { ...this.options, browserAudio, skipFrom: undefined, startupMs: undefined, startAt: this.position });
@@ -150,10 +176,10 @@ export class CanvasPlayer {
       const sourceOptions = { getRetryDelay: retry, fetchFn, maxCacheSize: rangeCacheBytes };
       const input = new Input({ formats: options.live ? HLS_FORMATS : ALL_FORMATS, source: new UrlSource(url, sourceOptions) });
       this.inputs.push(input);
-      const video = await input.getPrimaryVideoTrack();
+      const video = options.audioOnly ? null : await input.getPrimaryVideoTrack();
       if (generation !== this.generation) return;
       options.onPlaybackStage?.('checking');
-      if (!video || !(await video.canDecode())) throw codecError('video');
+      if (!options.audioOnly && (!video || !(await video.canDecode()))) throw codecError('video');
       let audioInput = input;
       if (generation !== this.generation) return;
       if (options.audioUrl && !options.browserAudio) {
@@ -163,28 +189,34 @@ export class CanvasPlayer {
       const track = options.browserAudio ? null : await audioInput.getPrimaryAudioTrack();
       if (options.audioUrl && !options.browserAudio && !track) throw new Error('The separate audio stream has no audio track.');
       if (track && !(await track.canDecode())) throw codecError('audio');
-      const videoOrigin = await video.getFirstTimestamp();
+      if (options.audioOnly && !track) throw codecError('audio');
+      const videoOrigin = video ? await video.getFirstTimestamp() : 0;
       const audioFirst = track ? await track.getFirstTimestamp() : 0;
-      const audioOrigin = track ? audioTimelineOrigin(videoOrigin, audioFirst, Boolean(options.audioUrl)) : 0;
+      const audioOrigin = track ? audioTimelineOrigin(videoOrigin, audioFirst, Boolean(options.audioUrl || options.audioOnly)) : 0;
       if (options.live) {
         const known = await video.getDurationFromMetadata({ skipLiveWait: true });
         const refresh = await video.getLiveRefreshInterval();
         if (!Number.isFinite(known) || !Number.isFinite(refresh)) throw new Error('Live stream is not ready yet.');
         this.duration = 0;
         this.position = Math.max(0, known - videoOrigin - 2 * refresh);
+        if (options.elapsedOffset) {
+          // A reloaded rolling playlist starts at a new time origin.
+          this.options = options = { ...options, elapsedOffset: Math.max(0,
+            options.elapsedOffset + 1.2 + captureReserve - this.position) };
+        }
       } else this.duration = options.duration || await input.getDurationFromMetadata() || await input.computeDuration();
       if (generation !== this.generation) return;
       metrics.audioOutput = options.browserAudio ? 'Browser audio' : track ? 'Web Audio' : null;
       options.onPlaybackStage?.('buffering');
       const start = this.position;
-      const sink = new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration } });
-      const frames = sink.canvases(videoOrigin + start);
+      const sink = video && new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration } });
+      const frames = sink?.canvases(videoOrigin + start);
       const audioBuffers = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
-      const firstFrame = frames.next().catch(error => { trackVideoError(error); throw error; });
+      const firstFrame = frames?.next().catch(error => { trackVideoError(error); throw error; });
       const [first, firstAudio] = await Promise.all([firstFrame, audioBuffers?.next()]);
       if (generation !== this.generation) return;
-      if (first.done) throw new Error('No video frames could be decoded.');
-      if (track && firstAudio.done && start === 0) throw new Error('No audio could be decoded at this position.');
+      if (first?.done) throw new Error('No video frames could be decoded.');
+      if (track && firstAudio.done && (options.audioOnly || start === 0)) throw new Error('No audio could be decoded at this position.');
       const segments = normalizeSegments(options.sponsors, this.duration || Infinity);
       if (options.browserAudio) {
         try {
@@ -199,7 +231,17 @@ export class CanvasPlayer {
         audio.onerror = () => this.retryWithWebAudio(generation);
       }
       stopLoading();
-      const base = options.browserAudio ? start : audio.currentTime + 0.4;
+      const reserve = initialReserve(captureReserve, options.backgroundEnabled, globalThis.document?.hidden,
+        this.stableCapture, metrics);
+      if (options.live) {
+        this.stableCapture = false;
+        metrics.reserveSeconds = reserve;
+        // Show the decoded preview while accumulating the full audio reserve.
+        this.canvas.width = first.value.canvas.width;
+        this.canvas.height = first.value.canvas.height;
+        this.ctx.drawImage(first.value.canvas, 0, 0);
+      }
+      const base = options.browserAudio ? start : audio.currentTime + (options.live ? 1.2 + reserve : 0.4);
       this.base = base; this.start = start; this.playing = true;
       this.onState('playing');
       options.onPlaybackStage?.('playing');
@@ -214,9 +256,56 @@ export class CanvasPlayer {
         return audio.currentTime + (performance.now() - tailClock) / 1000;
       };
       const progress = new PlaybackProgress(performance.now(), clock(), options.stallMs ?? (options.live ? 30_000 : 20_000));
+      let hiddenClock;
+      let retriedResume = false;
       const watch = setInterval(() => {
         if (generation !== this.generation) return;
-        const stalled = progress.check(performance.now(), clock(), !globalThis.document?.hidden);
+        const now = performance.now();
+        const current = clock();
+        const hidden = Boolean(globalThis.document?.hidden);
+        // Browser audio is the video clock too. A hidden tab normally skips
+        // stall detection, so recover a stopped clock separately. An explicit
+        // player pause, navigation or stop always retires this generation.
+        if (hidden && !audio.ended && !audio.error) {
+          if (!hiddenClock || Math.abs(current - hiddenClock.time) >= 0.01) {
+            hiddenClock = { time: current, since: now };
+          }
+          const suspended = options.browserAudio ? audio.paused : audio.state === 'suspended';
+          if (!suspended) retriedResume = false;
+          if (suspended && !retriedResume) {
+            retriedResume = true;
+            if (options.browserAudio) audio.play().catch(() => this.retryWithWebAudio(generation));
+            else audio.resume().catch(() => {});
+          }
+          if (options.browserAudio && now - hiddenClock.since >= 6000) {
+            // Retry once on the alternate output from the last video position.
+            // Web Audio never switches back automatically.
+            void this.retryWithWebAudio(generation);
+            return;
+          }
+        } else {
+          hiddenClock = undefined;
+          retriedResume = false;
+        }
+        if (options.live) {
+          this.stableCapture = now - metrics.openedAt > 60000 && !metrics.failedRequests &&
+            metrics.headerWaitMaxMs < 500 && metrics.audioEnd - current >= 2;
+        }
+        // A single overdue timer after sleep is not proof of a stalled reader.
+        const starved = hidden && track && audioStarved(metrics, now, current, progress.pending.has('audio'), audio.state);
+        metrics.starvedTicks = starved ? (metrics.starvedTicks || 0) + 1 : 0;
+        if (metrics.starvedTicks >= 2) {
+          if (!options.retriedAudio) {
+            const elapsedOffset = options.live ? this.consumedCaptureTime() + current - metrics.audioEnd : 0;
+            this.retainAudio();
+            void this.play(url, { ...this.options, elapsedOffset, retriedAudio: true, startAt: options.live ? 0 : Math.max(start, start + metrics.audioEnd - base),
+              backgroundEnabled: true, startupMs: undefined });
+          } else {
+            this.fail(Object.assign(new Error('Background audio delivery stopped.'), { code: 'PLAYBACK_MEDIA_STALLED' }), generation);
+          }
+          return;
+        }
+        const stalled = progress.check(now, current, !hidden);
         if (!stalled) return;
         const reason = stalled === 'clock' ? 'The playback clock stopped advancing.'
           : `The ${stalled} stream stopped delivering data.`;
@@ -232,7 +321,21 @@ export class CanvasPlayer {
         : null;
       let frameEnd = start;
       let nextTimelineUpdate = 0;
-      for await (const frame of progress.read('video', first.value, frames, wait => {
+      if (options.audioOnly) {
+        this.onFirstFrame();
+        let finished = false;
+        void audioDone.then(() => { finished = true; });
+        while (generation === this.generation && (!finished || clock() < metrics.audioEnd)) {
+          this.position = start + Math.max(0, Math.min(clock(), metrics.audioEnd ?? base) - base);
+          const skip = this.skipSponsors && segmentAt(segments, this.position);
+          if (skip && skip.segment[1] + 0.25 < this.duration) {
+            return this.seek(skip.segment[1] + 0.05, this.position);
+          }
+          this.onTime(this.position, this.duration);
+          await delay(timelineUpdateIntervalMs);
+        }
+        frameEnd = this.position;
+      } else for await (const frame of progress.read('video', first.value, frames, wait => {
         metrics.frameWaitMaxMs = Math.max(metrics.frameWaitMaxMs ?? 0, wait);
       }, trackVideoError)) {
         if (generation !== this.generation) break;
@@ -251,6 +354,8 @@ export class CanvasPlayer {
           return;
         }
         const late = clock() - (base + time - start) >= 0.25;
+        // A covered or minimized window can keep reporting hidden even
+        // after restore. Paint on the audio clock in either visibility state.
         if (!late) {
           const { width, height } = frame.canvas;
           if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -326,13 +431,23 @@ export class CanvasPlayer {
   }
   async scheduleAudio(buffers, origin, start, base, generation) {
     let audioEnd = base;
+    const live = this.options?.live;
+    const lookAhead = live ? 4 + captureReserve : 2;
     for await (const item of buffers) {
       if (generation !== this.generation) break;
       const relative = item.timestamp - origin;
-      while (generation === this.generation && base + relative - start > this.audio.currentTime + 2) await delay(50);
+      while (generation === this.generation && base + relative - start > this.audio.currentTime + lookAhead) await delay(50);
       if (generation !== this.generation) break;
-      const when = base + relative - start;
-      const offset = Math.max(0, start - relative, this.audio.currentTime - when);
+      const target = base + relative - start;
+      // AAC packet timestamps from PulseAudio jitter slightly around the
+      // sample boundary. Join adjacent buffers without masking real gaps.
+      const when = live && relative >= start && Math.abs(target - audioEnd) < 0.002
+        ? audioEnd : target;
+      // Repeated or overlapping live packets must not mix with audio already
+      // scheduled for the same interval. Keep only the unplayed suffix.
+      const begin = Math.max(base, when, this.audio.currentTime, live ? audioEnd : base);
+      const offset = Math.max(0, start - relative, begin - when);
+      if (live && offset > 0 && item.buffer.duration - offset < 1e-9) continue;
       if (offset >= item.buffer.duration) continue;
       const node = this.audio.createBufferSource();
       node.buffer = item.buffer;
@@ -341,10 +456,10 @@ export class CanvasPlayer {
       node.connect(this.audio.destination);
       // A buffer that straddles a seek must begin on the new playback
       // clock, even when its original timestamp predates the seek.
-      const begin = Math.max(base, when, this.audio.currentTime);
       node.start(begin, offset);
       audioEnd = Math.max(audioEnd, begin + item.buffer.duration - offset);
       this.metrics.audioEnd = audioEnd;
+      this.metrics.lastAudioAt = performance.now();
     }
     return audioEnd;
   }
@@ -402,6 +517,10 @@ export class CanvasPlayer {
   }
   fail(error, generation) {
     if (generation !== this.generation) return;
+    if (this.options?.live) {
+      this.stableCapture = false;
+      this.position = this.consumedCaptureTime() - (this.options.elapsedOffset || 0);
+    }
     if (this.playing) this.recordFrameGap(performance.now(), true);
     ++this.generation;
     this.playing = false;
@@ -414,9 +533,18 @@ export class CanvasPlayer {
     if (this.options?.preserveAudioOnError) this.retainAudio();
     this.cleanup();
     this.onState('error');
-    this.onError(error?.code === 'YOUTUBE_MEDIA_REJECTED' ? error
+    this.onError(['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE', 'JELLYFIN_AUTH_REQUIRED'].includes(error?.code) ? error
       : error instanceof Error && /fetching/i.test(error.message)
         ? new Error('The media stream could not be fetched. Try again.') : error);
+  }
+  consumedCaptureTime() {
+    // Video decoding may be catching up after timer throttling. Use the
+    // scheduled audio timeline, capped at the last delivered sample.
+    if (this.options?.live && this.audio && this.metrics?.audioEnd != null && this.playing) {
+      return (this.options.elapsedOffset || 0) + this.start +
+        Math.max(0, Math.min(this.audio.currentTime, this.metrics.audioEnd) - this.base);
+    }
+    return (this.options?.elapsedOffset || 0) + this.position;
   }
   async pause() {
     if (!this.url) return;

@@ -86,6 +86,14 @@ else:
   assert.match(next.streamUrl, /^\/api\/youtube\/media\/[\w-]{32}$/);
   assert.equal(probes.mock.callCount(), 2);
 
+  await t.test('audio-only probes only AAC and does not require a video grant', async () => {
+    const requested = [];
+    respond = (name, _signal, send) => { requested.push(name); send(206); };
+    const media = await getYouTubeStreams(splitId, undefined, undefined, true);
+    assert.equal(media.audioOnly, true);
+    assert.deepEqual(requested, ['/audio']);
+  });
+
   await t.test('probes the preferred AAC and video in parallel, with ranked audio fallback', { timeout: 8000 }, async () => {
     const requested = [];
     let sendVideo;

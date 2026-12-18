@@ -62,7 +62,8 @@ return name?.textContent?.trim().slice(0, 120) || '';
 
 VIDEO_PRESENTATION = r"""
 const url = new URL(location.href);
-if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
+const native = url.hostname === '127.0.0.1' && /^\/[a-f0-9]{32}\/watch$/.test(url.pathname);
+if ((!native && (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch')) ||
     url.searchParams.get('v') !== arguments[0]) return 'source-mismatch';
 const player = document.querySelector('#movie_player');
 const video = player?.querySelector('video');
@@ -97,9 +98,37 @@ if (full) {
   if (!full.contains(video)) return 'wrong-fullscreen-element';
   const box = player.getBoundingClientRect();
   const picture = video.getBoundingClientRect();
-  return innerWidth >= screen.width - 2 && innerHeight >= screen.height - 2 &&
+  const ready = innerWidth >= screen.width - 2 && innerHeight >= screen.height - 2 &&
     box.left <= 2 && box.top <= 2 && box.right >= innerWidth - 2 && box.bottom >= innerHeight - 2 &&
-    picture.width > 0 && picture.height > 0 ? 'fullscreen' : 'fullscreen-geometry';
+    picture.width > 0 && picture.height > 0;
+  const chat = document.querySelector('#panels-full-bleed-container #chatframe');
+  const container = player.closest('#player-full-bleed-container');
+  const row = container?.parentElement;
+  if (chat && row?.id === 'full-bleed-container' && row.contains(chat) &&
+      chat.getBoundingClientRect().width > 0 && box.width < innerWidth - 2 &&
+      !document.getElementById('openplay-video-only')) {
+    // YouTube can keep chat replay beside the video even in fullscreen.
+    // Scope the layout to this document's fullscreen chat, including SPA navigation.
+    const style = document.createElement('style');
+    style.id = 'openplay-video-only';
+    style.textContent = `
+      :fullscreen #full-bleed-container > #panels-full-bleed-container:has(#chatframe) {
+        display: none !important;
+      }
+      :fullscreen #full-bleed-container:has(#chatframe) > #player-full-bleed-container {
+        width: 100% !important; max-width: 100% !important; flex: 1 1 100% !important;
+      }`;
+    document.head.append(style);
+    window.dispatchEvent(new Event('resize'));
+    return 'fullscreen-geometry';
+  }
+  const adjusted = document.getElementById('openplay-video-only') && chat && row?.contains(chat);
+  if (ready && (!adjusted || (chat.getBoundingClientRect().width === 0 &&
+      Math.abs(picture.left + picture.width / 2 - innerWidth / 2) <= 3))) return 'fullscreen';
+  // Revalidate the video, focus and layout in this same script before
+  // leaving a stuck fullscreen transition. Never capture a windowed page.
+  if (arguments[2]) document.exitFullscreen().catch(() => {});
+  return 'fullscreen-geometry';
 }
 if (!document.fullscreenEnabled) return 'fullscreen-disabled';
 return player.querySelector('button.ytp-fullscreen-button') ? 'can-enter' : 'no-fullscreen-button';
@@ -108,7 +137,8 @@ return player.querySelector('button.ytp-fullscreen-button') ? 'can-enter' : 'no-
 
 UNLOAD_VIDEO = r"""
 const url = new URL(location.href);
-if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
+const native = url.hostname === '127.0.0.1' && /^\/[a-f0-9]{32}\/watch$/.test(url.pathname);
+if ((!native && (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch')) ||
     url.searchParams.get('v') !== arguments[0]) return null;
 const player = document.querySelector('#movie_player');
 const video = player?.querySelector('video');
@@ -154,6 +184,39 @@ class Marionette:
         return self.call('WebDriver:ExecuteScript', script=code, args=list(args))['value']
 
 
+# The card title can be translated, abbreviated or outdated. Verify the
+# active watch page before letting the separate playback controls act on it.
+SOURCE_READY = r"""
+const url = new URL(location.href);
+if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
+    url.searchParams.get('v') !== arguments[0]) return 'source-mismatch';
+const player = document.querySelector('#movie_player');
+if (!player?.querySelector('video')) return 'no-video';
+const id = (player.wrappedJSObject || player).getVideoData?.()?.video_id;
+if (id && id !== arguments[0]) return 'source-mismatch';
+return 'ready';
+"""
+
+
+def wait_for_watch_page(browser, video_id):
+    browser.call('WebDriver:NewSession', capabilities={})
+    try:
+        deadline = time.monotonic() + 18
+        state = 'navigating'
+        while time.monotonic() < deadline:
+            try:
+                state = browser.script(SOURCE_READY, video_id)
+            except RuntimeError:
+                # Navigation can replace the document during ExecuteScript.
+                state = 'navigating'
+            if state == 'ready':
+                break
+            time.sleep(0.3)
+        return state
+    finally:
+        browser.call('WebDriver:DeleteSession')
+
+
 def ensure_fullscreen(browser, video_id):
     browser.call('WebDriver:NewSession', capabilities={})
     started = time.monotonic()
@@ -166,8 +229,20 @@ def ensure_fullscreen(browser, video_id):
         next_click = started
         stable_since = None
         audio_switch_requested = False
+        geometry_since = None
+        geometry_reset = False
         while time.monotonic() < deadline:
-            state = browser.script(VIDEO_PRESENTATION, video_id, audio_switch_requested)
+            reset = (geometry_since is not None and not geometry_reset and clicks < 3
+                     and time.monotonic() - geometry_since >= 2)
+            args = (True,) if reset else ()
+            state = browser.script(VIDEO_PRESENTATION, video_id, audio_switch_requested, *args)
+            if state != 'fullscreen-geometry':
+                geometry_since = None
+            elif reset:
+                geometry_reset = True
+                next_click = time.monotonic() + 0.75
+            elif geometry_since is None:
+                geometry_since = time.monotonic()
             if state == 'audio-switch-requested':
                 audio_switch_requested = True
             now = time.monotonic()
@@ -270,15 +345,78 @@ def read_page(browser, page, query, interruptible=False):
             pass
 
 
+# Only repair an explicit player error on the same fullscreen capture.
+# Never restart a paused, ended, background or unrelated video.
+CHECK_CAPTURE = r"""
+const [id, position, retry] = arguments;
+const url = new URL(location.href);
+const p = document.querySelector('#movie_player');
+const v = p?.querySelector('video');
+if (url.hostname==='127.0.0.1' && /^\/[a-f0-9]{32}\/watch$/.test(url.pathname) &&
+    url.searchParams.get('v')===id && v && document.fullscreenElement?.contains(v)) {
+  const n=(window.wrappedJSObject||window).nativePlayer;
+  return v.error || n?.audio.error ? 'native-error' : Math.floor(v.currentTime);
+}
+if (url.origin !== 'https://www.youtube.com' || url.pathname !== '/watch' ||
+    url.searchParams.get('v') !== id || !document.hasFocus() || !v ||
+    !document.fullscreenElement?.contains(v) || p.classList.contains('ad-showing')) return null;
+const api = p.wrappedJSObject || p;
+if (api.getVideoData?.()?.video_id !== id) return null;
+if (!v.paused && v.readyState >= 2) return Math.floor(v.currentTime);
+const error = p.querySelector('.ytp-error-content-wrap');
+if (retry && !v.ended && v.readyState === 0 && api.getPlayerState?.() === -1 &&
+    error?.getClientRects().length && error.textContent.trim() && typeof api.loadVideoById === 'function') {
+  api.loadVideoById(id, position);
+  return 'retried';
+}
+return null;
+"""
+
+
+def check_capture(browser, video_id, position, retry):
+    browser.call('WebDriver:NewSession', capabilities={})
+    try:
+        return browser.script(CHECK_CAPTURE, video_id, position, retry)
+    finally:
+        browser.call('WebDriver:DeleteSession')
+
+
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] in ('capture-fullscreen', 'unload-video'):
+    if len(sys.argv) == 4 and sys.argv[1] == 'native-control':
+        with socket.create_connection(('127.0.0.1', 2828), timeout=5) as connection:
+            browser = Marionette(connection)
+            browser.call('WebDriver:NewSession', capabilities={})
+            try:
+                result = browser.script("""
+const n=(window.wrappedJSObject||window).nativePlayer;
+if(location.href!==arguments[0] || !n) return false;
+if(arguments[1]==='pause') n.pause();
+else if(arguments[1]==='position'){
+  const v=document.querySelector('video');
+  if (!v || v.readyState<2 || n.audio.readyState<2 || v.paused || n.audio.paused) return false;
+  return Math.min(n.audio.currentTime, v.currentTime);
+}
+return true;""", sys.argv[2], sys.argv[3])
+                print(json.dumps(result))
+            finally:
+                browser.call('WebDriver:DeleteSession')
+        return
+    if len(sys.argv) == 5 and sys.argv[1] == 'check-capture':
+        _, _, video_id, position, retry = sys.argv
+        if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id) or not position.isdecimal() or retry not in ('0', '1'):
+            raise ValueError('Invalid capture check')
+        with socket.create_connection(('127.0.0.1', 2828), timeout=3) as connection:
+            print(json.dumps(check_capture(Marionette(connection), video_id, int(position), retry == '1')))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] in ('capture-fullscreen', 'unload-video', 'source-ready'):
         action, video_id = sys.argv[1:]
         if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
             raise ValueError('Invalid YouTube video ID')
         with socket.create_connection(('127.0.0.1', 2828), timeout=5) as connection:
             browser = Marionette(connection)
-            result = (ensure_fullscreen(browser, video_id) if action == 'capture-fullscreen'
-                      else unload_video(browser, video_id))
+            handlers = {'capture-fullscreen': ensure_fullscreen, 'unload-video': unload_video,
+                        'source-ready': wait_for_watch_page}
+            result = handlers[action](browser, video_id)
             print(json.dumps(result, separators=(',', ':')))
         return
     args = sys.argv[1:]

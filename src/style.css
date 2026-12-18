@@ -460,6 +460,8 @@ main {
   color: #d6cbbf;
   font-size: 14px;
 }
+.background-option { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
+.background-option input { width: 20px; height: 20px; min-height: 0; margin: 0; }
 .playback-preference select {
   max-width: 100%;
   min-height: 44px;
@@ -747,7 +749,8 @@ body:has(.has-playback:not(.theater)) { padding-bottom: calc(106px + env(safe-ar
   .has-playback:not(.theater) .player-top > div { flex: 1; }
   .playback-preference { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
   .playback-preference select { width: 100%; min-width: 0; padding-inline: 6px; }
-  .playback-preference label, .playback-preference small {
+  .background-option { grid-column: 1 / -1; grid-row: 2; }
+  .playback-preference label[for=playback-quality], .playback-preference small {
     position: absolute;
     width: 1px;
     height: 1px;
