@@ -18,7 +18,7 @@ SERVICES = ('openplay-app', 'openplay-capture')
 BASE = 'http://127.0.0.1:18787'
 FILES = set("""server.mjs youtube.mjs extractor-command.mjs jellyfin-hls.mjs jellyfin-sessions.mjs
 tools/capture_proxy.py tools/firefox_native.py tools/firefox_relay.py tools/start_vm_capture.py
-tools/vm_capture_reader.py tools/vm_source_control.py package.json package-lock.json
+tools/vm_capture_reader.py tools/vm_source_control.py tools/issue_pairing_pin.mjs tools/public_pairing.mjs package.json package-lock.json
 requirements-youtube.txt LICENSE dist/index.html""".split())
 ASSET = re.compile(r'dist/assets/[\w-]+\.(?:js|css)(?:\.gz|\.br)?')
 
