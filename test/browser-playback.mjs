@@ -110,12 +110,28 @@ async function checkResumeAndDock(page) {
   await page.locator('#toggle').click();
   await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'paused');
   const before = Number(await page.locator('#seek').inputValue());
+  const zoom = page.getByRole('combobox', { name: 'Movie zoom' });
+  assert.equal(await zoom.inputValue(), '1');
+  const screen = await page.locator('.screen').boundingBox();
+  const toolbar = await page.locator('.player-toolbar').boundingBox();
+  await zoom.selectOption('1.2');
+  const enlarged = await page.locator('.screen canvas').boundingBox();
+  for (const axis of ['width', 'height']) {
+    assert.ok(Math.abs(enlarged[axis] - screen[axis] * 1.2) < 1);
+  }
+  assert.ok(Math.abs(enlarged.x - screen.x + screen.width * 0.1) < 1);
+  assert.ok(Math.abs(enlarged.y - screen.y + screen.height * 0.1) < 1);
+  assert.deepEqual(await page.locator('.player-toolbar').boundingBox(), toolbar);
+  assert.equal(Number(await page.locator('#seek').inputValue()), before);
+  await zoom.evaluate(control => control.blur());
   await page.getByRole('button', { name: 'Forward 10 seconds' }).click();
   assert.ok(Number(await page.locator('#seek').inputValue()) >= before + 165);
   await page.keyboard.press('ArrowLeft');
   assert.ok(Math.abs(Number(await page.locator('#seek').inputValue()) - before) <= 2);
   assert.equal(opens, 1, 'paused skips must not start an encoder');
   await page.locator('#theater').click();
+  assert.equal(await zoom.isVisible(), false);
+  assert.equal(await page.locator('.screen canvas').evaluate(el => getComputedStyle(el).transform), 'none');
   for (const width of [320, 390, 720, 1280]) {
     await page.setViewportSize({ width, height: 640 });
     assert.ok(await fits(), 'docked player must fit ' + width);
@@ -126,6 +142,9 @@ async function checkResumeAndDock(page) {
   }
   await page.locator('#toggle').click();
   await page.locator('.theater #playback-resolution').waitFor();
+  assert.equal(await zoom.inputValue(), '1.2');
+  await zoom.selectOption('1');
+  assert.deepEqual(await page.locator('.screen canvas').boundingBox(), await page.locator('.screen').boundingBox());
   assert.equal(opens, 2);
   assert.equal(releases.length, 1);
   await page.locator('#stop').click();

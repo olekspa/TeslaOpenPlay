@@ -2,6 +2,8 @@
 
 TeslaOpenPlay is a self-hosted, touch-friendly media browser for watching while parked. It brings YouTube search and Jellyfin browsing together in a web app that draws video on a canvas with WebCodecs and supports Web Audio playback.
 
+In the expanded Jellyfin player, tap the picture to show the controls and select **Zoom · Fit**. Try **110%** or **120%** to reduce the black bars on a widescreen movie. Zoom crops the picture evenly around the center, including any subtitles near the edges. Choose **Fit** to restore the full frame. Each new title starts at Fit.
+
 ## Run locally
 
 Install Node.js 22.12 or later and Python 3.12 or later. From the repository root, run `npm ci` and then set up Python for your platform.

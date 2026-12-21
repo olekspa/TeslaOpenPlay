@@ -141,7 +141,16 @@ $('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="br
   <button id="skip-back" class="jump" aria-label="Back 10 seconds" disabled>−10<span>s</span></button>
   <button id="toggle" class="round" aria-label="Play or pause">▶</button>
   <button id="skip-forward" class="jump" aria-label="Forward 10 seconds" disabled>+10<span>s</span></button>
-  <button id="stop" class="stop">Stop</button><button id="next-queued" class="stop" hidden>Next</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button><button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
+  <button id="stop" class="stop">Stop</button><button id="next-queued" class="stop" hidden>Next</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button>
+  <select id="movie-zoom" aria-label="Movie zoom" hidden>
+    <option value="1">Zoom · Fit</option>
+    <option value="1.1">Zoom 110%</option>
+    <option value="1.2">Zoom 120%</option>
+    <option value="1.3">Zoom 130%</option>
+    <option value="1.4">Zoom 140%</option>
+    <option value="1.5">Zoom 150%</option>
+  </select>
+  <button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
   <summary>Playback diagnostics</summary>
   <dl>
     <div><dt>Server revision</dt><dd data-metric="revision">—</dd></div>
@@ -970,11 +979,24 @@ let catalogueOffset = null;
 let catalogueSearch = '';
 let jellyfinRetryPosition = 0;
 
+const movieZoom = $('#movie-zoom');
+function applyMovieZoom() {
+  $('.screen').style.setProperty('--movie-zoom', movieZoom.value);
+}
+movieZoom.onchange = () => {
+  applyMovieZoom();
+  showTheaterToolbar();
+};
+
 async function playJellyfin(item, startAt = 0, resume) {
   rememberBeforeSwitch();
   requireBrowserPlayback(window);
+  const zoom = jellyfinItem?.id === item.id ? movieZoom.value : '1';
   const previousRelease = leaveJellyfin();
   jellyfinItem = item;
+  movieZoom.hidden = false;
+  movieZoom.value = zoom;
+  applyMovieZoom();
   jellyfinResume = resume;
   // A failed lookup has no player URL. Avoid reusing the last title's clock.
   jellyfinRetryPosition = startAt;
@@ -1174,6 +1196,9 @@ function releaseJellyfin() {
 }
 
 function leaveJellyfin() {
+  movieZoom.hidden = true;
+  movieZoom.value = '1';
+  applyMovieZoom();
   cancelJellyfinWait();
   jellyfinItem = undefined;
   jellyfinResume = undefined;
