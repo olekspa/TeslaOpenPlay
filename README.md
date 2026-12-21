@@ -6,6 +6,8 @@ In the expanded Jellyfin player, tap the picture to show the controls and select
 
 ## Run locally
 
+Jellyfin's **Collections** view groups related series without duplicating episodes. OpenPlay shows collection shortcuts alongside the library shelves. Series search results open seasons. On servers with the optional Gelato catalog adapter, series queries also go to Cinemeta for title discovery. Use the Jellyfin `local:` prefix for a library-only search. The optional server-side scripts in `tools/` are separate from the browser build.
+
 Install Node.js 22.12 or later and Python 3.12 or later. From the repository root, run `npm ci` and then set up Python for your platform.
 
 Linux and macOS

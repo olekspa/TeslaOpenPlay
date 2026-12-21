@@ -258,6 +258,7 @@ function catalogueCards(session, items, includeResume = false) {
       Number.isSafeInteger(duration) && duration > ticks;
     return {
       id: item.Id, name: item.Name || 'Untitled', folder, image: Boolean(imageTag), type: item.Type,
+      ...(item.CollectionType === 'boxsets' ? { collections: true } : {}),
       year: item.ProductionYear, episode: item.IndexNumber,
       ...(resume ? { resumeAt: ticks / 10_000_000, duration: duration / 10_000_000 } : {}),
       ...(item.Type === 'Episode' ? { series: item.SeriesName, season: item.ParentIndexNumber } : {}),
@@ -508,7 +509,7 @@ async function route(req, res) {
     const start = url.searchParams.get('start') ?? '0';
     if (!/^\d{1,7}$/.test(start)) return send(res, 400, { error: 'Invalid search offset.' });
     const query = new URLSearchParams({
-      userId: session.userId, SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Episode',
+      userId: session.userId, SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Episode',
       EnableImageTypes: 'Primary',
       StartIndex: start, Limit: '30', EnableUserData: 'false',
     });

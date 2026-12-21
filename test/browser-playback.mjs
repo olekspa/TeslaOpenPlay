@@ -53,6 +53,7 @@ try {
     await decoderPage.close();
     await checkArtworkScheduling(await context.newPage());
     await checkLibraryRecovery(await context.newPage());
+    await checkSeriesNavigation(await context.newPage());
     await checkResumeAndDock(await context.newPage());
     await checkYouTubeRetry(await context.newPage());
   } finally {
@@ -68,6 +69,38 @@ try {
       if (directory) await rm(directory, { recursive: true, force: true });
     }
   }
+}
+
+async function checkSeriesNavigation(page) {
+  page.setDefaultTimeout(8000);
+  const library = 'a'.repeat(32), group = 'b'.repeat(32), series = 'c'.repeat(32);
+  const folder = (id, name, type) => ({ id, name, type, folder: true });
+  const children = new Map([
+    [library, folder(group, 'British Crime & Drama', 'BoxSet')],
+    [group, folder(series, 'Fixture series', 'Series')],
+    [series, folder('d'.repeat(32), 'Season 01', 'Season')],
+  ]);
+  await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue?*', route => {
+    const params = new URL(route.request().url()).searchParams;
+    const item = children.get(params.get('parent'));
+    return route.fulfill({ json: item ? { items: [item] } : {
+      shelf: params.get('shelf'), libraries: [{ ...folder(library, 'Collections', 'CollectionFolder'), collections: true }], items: [],
+    } });
+  });
+  await page.route('**/api/jellyfin/search?*', route => route.fulfill({ json: {
+    items: [{ Id: series, Name: 'Outside library', Type: 'Series' }],
+  } }));
+  await page.goto(app.href);
+  await page.locator('nav [data-tab=jellyfin]').click();
+  await page.getByText('British Crime & Drama', { exact: true }).click();
+  await page.getByText('Fixture series', { exact: true }).click();
+  await page.getByText('Season 01', { exact: true }).waitFor();
+  await page.getByLabel('Search Jellyfin').fill('Outside library');
+  await page.locator('#jf-search button').click();
+  await page.getByText('Outside library', { exact: true }).click();
+  await page.getByText('Season 01', { exact: true }).waitFor();
+  await page.close();
 }
 
 async function checkResumeAndDock(page) {

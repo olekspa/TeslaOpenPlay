@@ -141,6 +141,7 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       const params = new URL(req.url, 'http://localhost').searchParams;
       assert.equal(params.get('userId'), 'user1');
       if (params.get('SearchTerm') === 'episode') {
+        assert.equal(params.get('IncludeItemTypes'), 'Movie,Series,Episode');
         assert.equal(params.get('Limit'), '30');
         const first = params.get('StartIndex') === '0';
         return res.end(JSON.stringify({ TotalRecordCount: 2, Items: [{
