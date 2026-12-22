@@ -121,6 +121,8 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
       await latestRequested.promise;
       return res.end(JSON.stringify({Items:[
         {Id:libraryId,Name:'Movies',Type:'CollectionFolder',CollectionType:'movies'},
+        {Id:'ab'.repeat(16),Name:'Shows',Type:'CollectionFolder',CollectionType:'tvshows'},
+        {Id:'ac'.repeat(16),Name:'Collections',Type:'CollectionFolder',CollectionType:'boxsets'},
       ]}));
     }
     if (req.url.startsWith('/Items/Latest?')) {
@@ -157,6 +159,13 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
     }
     if(req.url.startsWith('/Items?')) {
       const query = new URL(req.url,'http://localhost').searchParams;
+      for (const [id, type, limit] of [['ab'.repeat(16), 'Series', '12'], ['ac'.repeat(16), 'BoxSet', '48']]) {
+        if (query.get('parentId') === id) {
+          assert.equal(query.get('includeItemTypes'), type);
+          assert.equal(query.get('limit'), limit);
+          return res.end(JSON.stringify({ Items: [], TotalRecordCount: 0 }));
+        }
+      }
       assert.equal(query.get('parentId'),libraryId);
       assert.equal(query.get('userId'),'user1');
       if (Number(query.get('startIndex')) >= 12) {
@@ -277,6 +286,9 @@ test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000
   const home = await (await fetch(catalogue,{headers:{cookie}})).json();
   assert.equal(home.libraries[0].folder,true);
   assert.equal(home.libraries[0].name,'Movies');
+  for (const id of ['ab'.repeat(16), 'ac'.repeat(16)]) {
+    assert.equal((await fetch(catalogue+'?parent='+id, { headers: { cookie } })).status, 200);
+  }
   assert.deepEqual(home.continuing, [{ id: largeId, name: 'In progress', type: 'Movie',
     folder: false, image: false, resumeAt: 5.2, duration: 12 }]);
   const shelf = name => fetch(catalogue + '?shelf=' + name, { headers: { cookie } });

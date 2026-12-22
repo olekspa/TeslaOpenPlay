@@ -251,7 +251,7 @@ function catalogueCards(session, items, includeResume = false) {
     const imageTag = typeof item.ImageTags?.Primary === 'string' ? item.ImageTags.Primary : '';
     session.catalogue.delete(item.Id);
     while (session.catalogue.size >= 512) session.catalogue.delete(session.catalogue.keys().next().value);
-    session.catalogue.set(item.Id, { folder, imageTag, type: item.Type, collections: item.CollectionType === 'boxsets' });
+    session.catalogue.set(item.Id, { folder, imageTag, type: item.Type, library: item.CollectionType });
     const ticks = item.UserData?.PlaybackPositionTicks;
     const duration = item.RunTimeTicks;
     const resume = includeResume && !folder && Number.isSafeInteger(ticks) && ticks >= 10_000_000 &&
@@ -308,8 +308,9 @@ async function jellyfinCatalogue(req, res, url) {
   session.catalogue.delete(parent);
   session.catalogue.set(parent, folder);
   const query = new URLSearchParams({
-    userId: session.userId, parentId: parent, startIndex: start, limit: String(folder.collections ? 48 : cataloguePageSize),
-    includeItemTypes: catalogueTypes, sortBy: ['Series', 'Season'].includes(folder.type) ? 'IndexNumber,SortName' : 'SortName',
+    userId: session.userId, parentId: parent, startIndex: start, limit: String(folder.library === 'boxsets' ? 48 : cataloguePageSize),
+    includeItemTypes: folder.library === 'tvshows' ? 'Series' : folder.library === 'boxsets' ? 'BoxSet' : catalogueTypes,
+    sortBy: ['Series', 'Season'].includes(folder.type) ? 'IndexNumber,SortName' : 'SortName',
     sortOrder: 'Ascending', enableUserData: 'false', enableImageTypes: 'Primary',
   });
   const data = await requestJson(jellyfinBase + '/Items?' + query, options);
