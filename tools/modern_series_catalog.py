@@ -40,18 +40,18 @@ def modern(item):
     return not {'Talk', 'Soap', 'News', 'Talk-Show'}.intersection(genres)
 
 
-def lookup(term, timeout=5):
+def lookup(term, timeout=5, *, discovery=True):
     url = 'https://v3-cinemeta.strem.io/catalog/series/top/search='
     with urllib.request.urlopen(url + urllib.parse.quote(term, safe='') + '.json', timeout=timeout) as response:
-        return [m for m in json.load(response)['metas'] if modern(m) and re.fullmatch(r'tt\d+',m.get('id',''))]
+        return [m for m in json.load(response)['metas'] if (not discovery or modern(m)) and re.fullmatch(r'tt\d+',m.get('id',''))]
 
 
-def detail(key, timeout=12):
+def detail(key, timeout=12, *, discovery=True):
     if not re.fullmatch(r'tt\d+|tmdb:\d+', key):
         return None
     try:
         item = fetch('/meta/series/' + key + '.json', timeout=timeout)['meta']
-        if not modern(item) or item.get('type')!='series':
+        if (discovery and not modern(item)) or item.get('type')!='series':
             return None
         item.pop('videos', None)
         return item
@@ -78,8 +78,8 @@ def local_titles():
         return db.execute("""SELECT substr(Path,15),Name,OriginalTitle,ProductionYear,
             Genres,ProductionLocations,Studios FROM BaseItems
             WHERE Type='MediaBrowser.Controller.Entities.TV.Series'
-            AND Path LIKE 'gelato://stub/%' AND ProductionYear>=?
-            ORDER BY ProductionYear DESC, CommunityRating DESC""", (FLOOR,)).fetchall()
+            AND Path LIKE 'gelato://stub/%'
+            ORDER BY ProductionYear DESC, CommunityRating DESC""").fetchall()
     finally:
         db.close()
 
@@ -130,7 +130,7 @@ def search(term):
     exact = ranked and ranked[0][0]==100
     if not exact and len(query)>=3 and len(ids)<8:
         try:
-            hits = lookup(term, timeout=2.5)
+            hits = lookup(term, timeout=2.5, discovery=False)
             ids.extend(m['id'] for m in hits[:8])
         except (OSError,ValueError,KeyError,TypeError):
             pass
@@ -149,7 +149,7 @@ def search(term):
     def resolve(key):
         # Let the best match survive a cold metadata lookup without extending
         # the wait for every related result.
-        return cached.get(key) or detail(key, timeout=6 if key == keys[0] else 2.5)
+        return cached.get(key) or detail(key, timeout=6 if key == keys[0] else 2.5, discovery=False)
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         for item in pool.map(resolve,keys):

@@ -36,3 +36,23 @@ class SeriesSearch(unittest.TestCase):
     def test_original_premiere(self):
         self.assertFalse(catalog.modern({'releaseInfo':'1985-','year':2026}))
         self.assertTrue(catalog.modern({'releaseInfo':'2020-'}))
+
+    def test_legacy_search_is_separate_from_discovery(self):
+        soap = dict(id='tmdb:1871', name='EastEnders', type='series', releaseInfo='1985-', genres=['Soap'])
+        with patch.object(catalog, 'fetch', return_value={'meta':soap}), \
+             patch.object(catalog, 'local_titles', return_value=[]), \
+             patch.object(catalog, 'lookup', return_value=[{'id':'tt12345'}]) as lookup:
+            self.assertIsNone(catalog.detail('tt12345'))
+            self.assertEqual(catalog.search('EastEnders'), [soap])
+            lookup.assert_called_once_with('EastEnders', timeout=2.5, discovery=False)
+
+    def test_older_collection_membership(self):
+        from tools.series_collections import archive_group
+        def group(name='The Rookie', genres='Crime', status='Continuing', date='2026-01-01'):
+            return archive_group(name, genres, status, date, '2025-06-22')
+        self.assertEqual(group(), 'Still Running')
+        self.assertEqual(group(status='Ended'), 'Classics')
+        self.assertIsNone(group(date='2025-06-21'))
+        self.assertIsNone(group(genres='Drama|Soap'))
+        self.assertIsNone(group(name='EastEnders'))
+        self.assertIsNone(group(status='Unknown'))

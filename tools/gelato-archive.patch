@@ -1,0 +1,61 @@
+--- a/Decorators/ItemRepositoryDecorator.cs
++++ b/Decorators/ItemRepositoryDecorator.cs
+@@ -260,6 +260,27 @@
+     private sealed record UnreleasedIds(long Cutoff, long Version, Guid[] Ids, HashSet<Guid> Set);
+
+     private volatile UnreleasedIds _unreleased;
++    private volatile UnreleasedIds _allYears;
++
++    private bool AllYears(HttpContext ctx)
++    {
++        if (ctx.IsSearchRequest() || ctx.HasExplicitItemIds()
++            || ctx.GetActionName() is "GetSeasons" or "GetEpisodes" or "GetResumeItems"
++                or "GetResumeItemsLegacy" or "GetNextUp" or "NextUp")
++            return true;
++        if (!Guid.TryParse(ctx.Request.Query["parentId"].FirstOrDefault(), out var parent)
++            || parent == Guid.Empty)
++            return false;
++        // Cache the parent type for this request only. The TV library itself
++        // remains filtered, but a collection and its series must be navigable.
++        const string key = "Gelato.AllYearsParent";
++        if (ctx.Items[key] is bool known)
++            return known;
++        var allow = inner.RetrieveItem(parent) is MediaBrowser.Controller.Entities.Movies.BoxSet
++            or MediaBrowser.Controller.Entities.TV.Series or MediaBrowser.Controller.Entities.TV.Season;
++        ctx.Items[key] = allow;
++        return allow;
++    }
+
+     // Every listing asks for the set, a home screen about twenty times, and reading it walks
+     // every movie, series, season and episode (15 to 17 ms on a library of 4.7k), for a set that
+@@ -274,14 +295,15 @@
+     private UnreleasedIds GetUnreleased(DateTime cutoff)
+     {
+         var version = writes.Version;
+-        var kept = _unreleased;
++        var allYears = _http.ReadRequest(AllYears, false);
++        var kept = allYears ? _allYears : _unreleased;
+         if (kept is not null && kept.Cutoff == cutoff.Ticks && kept.Version == version)
+             return kept;
+
+         var ids = QueryUnreleasedGelatoIds(cutoff);
+         // Restrict only Gelato series listings. Direct access and catalog maintenance
+         // keep their original IDs, episodes and user data.
+-        if (int.TryParse(Environment.GetEnvironmentVariable("GELATO_SERIES_FROM_YEAR"), out var year)
++        if (!allYears && int.TryParse(Environment.GetEnvironmentVariable("GELATO_SERIES_FROM_YEAR"), out var year)
+             && year is >= 1900 and <= 2100)
+         {
+             var older = inner.GetItemIdsList(new InternalItemsQuery
+@@ -294,6 +316,11 @@
+         }
+         var read = new UnreleasedIds(cutoff.Ticks, version, ids, [.. ids]);
+         if (writes.IsCounting)
+-            _unreleased = read;
++        {
++            if (allYears)
++                _allYears = read;
++            else
++                _unreleased = read;
++        }
+         return read;
+     }

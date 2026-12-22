@@ -84,6 +84,10 @@ async function checkSeriesNavigation(page) {
   await page.route('**/api/jellyfin/catalogue?*', route => {
     const params = new URL(route.request().url()).searchParams;
     const item = children.get(params.get('parent'));
+    if (params.get('parent') === library) {
+      return route.fulfill({ json: { items: [item, folder('e'.repeat(32), 'Classics', 'BoxSet'),
+        folder('f'.repeat(32), 'Still Running', 'BoxSet')] } });
+    }
     return route.fulfill({ json: item ? { items: [item] } : {
       shelf: params.get('shelf'), libraries: [{ ...folder(library, 'Collections', 'CollectionFolder'), collections: true }], items: [],
     } });
@@ -93,6 +97,10 @@ async function checkSeriesNavigation(page) {
   } }));
   await page.goto(app.href);
   await page.locator('nav [data-tab=jellyfin]').click();
+  await page.getByText('Still Running', { exact: true }).waitFor();
+  const labels = await page.locator('body').innerText();
+  assert.ok(labels.indexOf('Still Running') < labels.indexOf('Classics') &&
+    labels.indexOf('Classics') < labels.indexOf('British Crime & Drama'));
   await page.getByText('British Crime & Drama', { exact: true }).click();
   await page.getByText('Fixture series', { exact: true }).click();
   await page.getByText('Season 01', { exact: true }).waitFor();

@@ -1381,6 +1381,10 @@ async function browseJellyfin(path, start = 0, search = '') {
             if (request.signal.aborted || catalogueRequest !== request) return;
             const resume = shelf === 'resume';
             const items = resume ? result.continuing : result.items;
+            if (categories && items?.length) {
+              const order = new Map([['Still Running', 0], ['Classics', 1]]);
+              items.sort((a, b) => (order.get(a.name) ?? 2) - (order.get(b.name) ?? 2));
+            }
             if (items?.length) {
               slot.replaceWith(categories
                 ? jellyfinShelf('Browse collections', items, [collections], 'jf-libraries')
