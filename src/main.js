@@ -456,6 +456,7 @@ function showAuth(user) {
     catalogueLoaded = false;
     cataloguePath = [];
     catalogueSearch = '';
+    searchResults = undefined;
     catalogueOffset = null;
     $('#jf-search').reset();
     $('#jf-more').hidden = true;
@@ -977,6 +978,7 @@ let catalogueLoaded = false;
 let cataloguePath = [];
 let catalogueOffset = null;
 let catalogueSearch = '';
+let searchResults;
 let jellyfinRetryPosition = 0;
 
 const movieZoom = $('#movie-zoom');
@@ -1334,8 +1336,8 @@ function jellyfinShelf(title, items, path, className = '') {
   return section;
 }
 
-async function browseJellyfin(path, start = 0, search = '') {
-  resumeCatalogue = [path, start, search];
+async function browseJellyfin(path, start = 0, search = '', restore = undefined) {
+  resumeCatalogue = [path, start, search, restore];
   if (document.hidden) return;
   catalogueRequest?.abort();
   const request = catalogueRequest = new AbortController();
@@ -1344,13 +1346,15 @@ async function browseJellyfin(path, start = 0, search = '') {
   const content = $('#jf-catalogue');
   const more = $('#jf-more');
   if (!start) {
+    // Keep one search across series and season navigation, including loaded pages.
+    if (!parent) searchResults = restore;
     catalogueLoaded = false;
     replaceArtworkCards(content);
     cataloguePath = path;
     catalogueSearch = search;
     catalogueOffset = null;
     $('#jf-catalogue-nav').hidden = !parent && !search;
-    $('#jf-back').hidden = !parent || path.length === 1;
+    $('#jf-back').hidden = !parent || (path.length === 1 && !searchResults);
   }
   more.hidden = true;
   content.setAttribute('aria-busy', 'true');
@@ -1358,7 +1362,7 @@ async function browseJellyfin(path, start = 0, search = '') {
   try {
     const route = search ? 'search?' + new URLSearchParams({ q: search, start }) :
       'catalogue' + (parent ? '?' + new URLSearchParams({ parent: parent.id, start }) : '?shelf=libraries');
-    const data = await api('/api/jellyfin/' + route, { signal: request.signal });
+    const data = restore ?? await api('/api/jellyfin/' + route, { signal: request.signal });
     if (request.signal.aborted) return;
     catalogueLoaded = true;
     if (data.libraries) {
@@ -1400,6 +1404,12 @@ async function browseJellyfin(path, start = 0, search = '') {
         return;
       }
     } else if (search) {
+      if (start) {
+        searchResults.items.push(...data.items);
+        searchResults.next = data.next;
+      } else {
+        searchResults = { query: search, items: data.items, next: data.next };
+      }
       const items = data.items.map(item => ({
         id: item.Id, name: item.Name, type: item.Type, episode: item.IndexNumber,
         folder: item.Type === 'Series',
@@ -1435,7 +1445,13 @@ async function browseJellyfin(path, start = 0, search = '') {
   }
 }
 
-$('#jf-back').onclick = () => browseJellyfin(cataloguePath.slice(0, -1));
+$('#jf-back').onclick = async () => {
+  if (cataloguePath.length !== 1 || !searchResults) return browseJellyfin(cataloguePath.slice(0, -1));
+  const index = searchResults.items.findIndex(item => item.Id === cataloguePath[0].id);
+  $('#jf-search input').value = searchResults.query;
+  await browseJellyfin([], 0, searchResults.query, searchResults);
+  $('#jf-catalogue').querySelectorAll('.jf-card')[index]?.focus();
+};
 $('#jf-home').onclick = () => { $('#jf-search').reset(); return browseJellyfin([]); };
 $('#jf-more').onclick = () => browseJellyfin(cataloguePath, catalogueOffset, catalogueSearch);
 $('#jf-search').onsubmit = event => {

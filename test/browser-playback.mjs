@@ -231,6 +231,9 @@ async function checkLibraryRecovery(page) {
   await page.setViewportSize({ width: 390, height: 620 });
   const offsets = [];
   let lookups = 0;
+  await page.route('**/api/jellyfin/catalogue?parent=*', route => route.fulfill({ json: {
+    items: [{ id: 'd'.repeat(32), name: 'Season one', type: 'Season', folder: true }],
+  } }));
   await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
   await page.route('**/api/jellyfin/catalogue?shelf=libraries', route => route.fulfill({ json: {
     libraries: [], items: [{ id: 'a'.repeat(32), name: 'Recently added movie', type: 'Movie' }],
@@ -239,10 +242,12 @@ async function checkLibraryRecovery(page) {
     const query = new URL(route.request().url()).searchParams;
     offsets.push([query.get('q'), query.get('start')]);
     const first = query.get('start') === '0';
-    return route.fulfill({ json: { next: first ? 1 : null, items: [{
+    const items = [{
       Id: (first ? 'a' : 'b').repeat(32), Name: first ? 'Pilot' : 'Finale', Type: 'Episode',
       SeriesName: 'Example', IndexNumber: first ? 1 : 2, ParentIndexNumber: 2, image: first,
-    }] } });
+    }];
+    if (!first) items.push({ Id: 'c'.repeat(32), Name: 'Example series', Type: 'Series' });
+    return route.fulfill({ json: { next: first ? 1 : null, items } });
   });
   await page.route('**/api/jellyfin/poster/*', route => route.fulfill({ status: 404 }));
   await page.route('**/api/jellyfin/playback/*', route => ++lookups === 1
@@ -261,7 +266,14 @@ async function checkLibraryRecovery(page) {
   await page.locator('#jf-more').click();
   await page.getByText('Finale').waitFor();
   assert.deepEqual(offsets, [['two words', '0'], ['two words', '1']]);
-  assert.equal(await page.locator('.jf-card').count(), 2);
+  assert.equal(await page.locator('.jf-card').count(), 3);
+  await page.getByText('Example series').click();
+  await page.getByText('Season one').waitFor();
+  assert.equal(await page.locator('#jf-back').isVisible(), true);
+  await page.locator('#jf-back').click();
+  await page.getByText('Finale').waitFor();
+  assert.equal(await page.locator('.jf-card:focus strong').textContent(), 'Example series');
+  assert.deepEqual(offsets, [['two words', '0'], ['two words', '1']]);
   assert.equal(await page.locator('#jf-more').isVisible(), false);
   assert.equal(await page.locator('.jf-card small').first().textContent(), 'Example · S2 E1');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
