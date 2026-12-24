@@ -54,6 +54,7 @@ try {
     await checkArtworkScheduling(await context.newPage());
     await checkLibraryRecovery(await context.newPage());
     await checkSeriesNavigation(await context.newPage());
+    await checkFolderReturn(await context.newPage());
     await checkResumeAndDock(await context.newPage());
     await checkYouTubeRetry(await context.newPage());
   } finally {
@@ -69,6 +70,58 @@ try {
       if (directory) await rm(directory, { recursive: true, force: true });
     }
   }
+}
+
+async function checkFolderReturn(page) {
+  page.setDefaultTimeout(5000);
+  await page.setViewportSize({ width: 1280, height: 640 });
+  const folder = (id, name) => ({ id: id.toString(16).padStart(32, '0'), name, type: 'Series', folder: true });
+  const shows = folder(100, 'Shows');
+  const offsets = [];
+  await page.route('**/api/jellyfin/me', route => route.fulfill({ json: { user: { name: 'Fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue?*', route => {
+    const query = new URL(route.request().url()).searchParams;
+    const parent = query.get('parent');
+    if (!parent) return route.fulfill({ json: { libraries: [shows], items: [] } });
+    if (parent !== shows.id) return route.fulfill({ json: { items: [folder(101, 'Season one')] } });
+    const start = Number(query.get('start'));
+    offsets.push(start);
+    const items = Array.from({ length: 30 }, (_, i) => folder(start + i, 'Show ' + (start + i)));
+    return route.fulfill({ json: { items, next: start + 30 } });
+  });
+  await page.goto(app.href);
+  await page.locator('nav [data-tab=jellyfin]').click();
+  await page.getByText('Shows', { exact: true }).click();
+  await page.locator('#jf-more').click();
+  await page.getByText('Show 59', { exact: true }).click();
+  await page.getByText('Season one').waitFor();
+  await page.setViewportSize({ width: 320, height: 640 });
+  assert.equal(await page.locator('#jf-catalogue-nav button:visible').count(), 3);
+  assert.ok((await page.locator('#jf-catalogue-nav').boundingBox()).height <= 64);
+  await page.locator('#jf-back').click();
+  await page.getByText('Show 0', { exact: true }).waitFor();
+  assert.deepEqual(offsets, [0, 30]);
+  assert.equal(await page.locator('.jf-card:focus strong').textContent(), 'Show 59');
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 640 });
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    const bar = await page.locator('#jf-catalogue-nav').boundingBox();
+    const header = await page.locator('.topbar').boundingBox();
+    assert.ok(Math.abs(bar.y - (header.y + header.height)) < 1);
+    assert.ok(bar.height <= 64);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await page.locator('#jf-top').click();
+  assert.equal(await page.evaluate(() => scrollY), 0);
+  await page.locator('#jf-more').click();
+  await page.getByText('Show 89', { exact: true }).waitFor();
+  assert.deepEqual(offsets, [0, 30, 60]);
+  await page.locator('#jf-home').click();
+  await page.getByText('Shows', { exact: true }).click();
+  await page.getByText('Show 0', { exact: true }).waitFor();
+  assert.deepEqual(offsets, [0, 30, 60, 0]);
+  assert.equal(await page.locator('.jf-card').count(), 30);
+  await page.close();
 }
 
 async function checkSeriesNavigation(page) {

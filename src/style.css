@@ -247,8 +247,25 @@ body.theater-open {
 #jf-catalogue h3, .player-top h2 {
   overflow-wrap: anywhere;
 }
+#jf-catalogue-nav:not([hidden]) {
+  position: sticky;
+  top: 60px;
+  z-index: 5;
+  padding-block: 6px;
+  background: #101114;
+  border-bottom: 1px solid #34353a;
+}
 #jf-catalogue-nav button {
-  min-height: 44px;
+  min-height: 46px;
+  font-size: 14px;
+  padding-inline: clamp(8px, 2vw, 16px);
+}
+#jf-top {
+  margin-left: auto;
+  color: #f2d0a1;
+}
+#jf-catalogue-nav:not([hidden]) ~ #jf-catalogue button {
+  scroll-margin-top: 64px;
 }
 #jf-search input {
   flex: 1 1 140px;
