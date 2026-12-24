@@ -90,12 +90,30 @@ body.theater-open {
   display: none;
 }
 .theater .screen {
+  touch-action: manipulation;
   position: absolute;
   inset: 0;
   border: 0;
   border-radius: 0;
   background: #000;
 }
+.theater .screen[data-jump]::after {
+  content: attr(data-jump);
+  position: absolute;
+  top: 45%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 12px 22px;
+  border-radius: 32px;
+  background: rgba(12, 13, 16, .9);
+  color: #f7d5a9;
+  font-size: clamp(18px, 2.4vw, 28px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.controls .jump { touch-action: manipulation; }
 .theater .screen canvas {
   transform: scale(var(--movie-zoom, 1));
   transform-origin: center;

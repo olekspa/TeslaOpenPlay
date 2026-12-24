@@ -57,6 +57,7 @@ try {
     await checkFolderReturn(await context.newPage());
     await checkResumeAndDock(await context.newPage());
     await checkYouTubeRetry(await context.newPage());
+    await checkYouTubeJumps(await context.newPage());
   } finally {
     await context.close();
   }
@@ -246,6 +247,66 @@ async function checkResumeAndDock(page) {
   assert.deepEqual(errors, []);
   await page.close();
   console.log('Chrome retried the catalogue, resumed Jellyfin, skipped while paused and used the compact player at four widths.');
+}
+
+async function checkYouTubeJumps(page) {
+  page.setDefaultTimeout(8000);
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await page.route('**/api/youtube/search?*', route => route.fulfill({ json: {
+    items: [{ id: 'abcdefghijk', title: 'Jump fixture', duration: 60 }],
+  } }));
+  await page.route('https://i.ytimg.com/**', route => route.abort());
+  await page.route('**/api/youtube/streams/*', route => route.fulfill({ json: {
+    streamUrl: '/assets/openplay-check-480.m3u8', height: 480, duration: 60,
+  } }));
+  await page.goto(app.href);
+  await page.getByLabel('Search YouTube').fill('jump');
+  await page.locator('#yt-search button').click();
+  await page.getByText('Jump fixture', { exact: true }).first().click();
+  await page.locator('.player-panel[data-state="playing"]').waitFor();
+  const preview = await page.evaluate(() => {
+    const panel = document.querySelector('.player-panel');
+    window.jumpLoads = 0;
+    new MutationObserver(() => {
+      if (panel.dataset.state === 'loading') window.jumpLoads++;
+    }).observe(panel, { attributes: true, attributeFilter: ['data-state'] });
+    const forward = document.querySelector('#skip-forward');
+    forward.click();
+    forward.click();
+    forward.click();
+    return Number(document.querySelector('#seek').value);
+  });
+  assert.ok(preview >= 500 && preview < 550, 'Three taps should immediately preview +30 seconds, got ' + preview);
+  await page.waitForFunction(() => window.jumpLoads && document.querySelector('.player-panel').dataset.state === 'playing');
+  assert.equal(await page.evaluate(() => window.jumpLoads), 1);
+  await page.locator('#toggle').click();
+  const paused = Number(await page.locator('#seek').inputValue());
+  assert.ok(paused >= 500 && paused < 600);
+  await page.locator('.screen').dblclick({ position: { x: 160, y: 260 } });
+  assert.ok(Math.abs(Number(await page.locator('#seek').inputValue()) - paused + 167) <= 2);
+  assert.equal(await page.evaluate(() => window.jumpLoads), 1);
+  await page.locator('#toggle').click();
+  await page.locator('.player-panel[data-state="playing"]').waitFor();
+  const beforePause = await page.evaluate(() => {
+    const seek = document.querySelector('#seek');
+    const start = Number(seek.value);
+    document.querySelector('#skip-forward').click();
+    document.querySelector('#toggle').click();
+    return start;
+  });
+  await page.locator('.player-panel[data-state="paused"]').waitFor();
+  assert.ok(Math.abs(Number(await page.locator('#seek').inputValue()) - beforePause - 167) <= 2);
+  assert.equal(await page.locator('.screen').getAttribute('data-jump'), null);
+  await page.locator('#toggle').click();
+  await page.locator('.player-panel[data-state="playing"]').waitFor();
+  await page.evaluate(() => {
+    document.querySelector('#skip-back').click();
+    document.querySelector('#stop').click();
+  });
+  await page.locator('.player-panel[data-state="stopped"]').waitFor({ state: 'attached' });
+  assert.equal(await page.locator('.screen').getAttribute('data-jump'), null);
+  await page.close();
+  console.log('Chrome combined three YouTube jumps into one seek and handled double-tap, pause and stop.');
 }
 
 async function checkYouTubeRetry(page) {

@@ -225,6 +225,9 @@ const diagnosticFields = Object.fromEntries([...diagnosticsPanel.querySelectorAl
   .map(field => [field.dataset.metric, field]));
 let diagnosticsTimer;
 let scrubbing = false;
+let pendingJump;
+let lastVideoTap;
+const videoScreen = $('.screen');
 const qualitySelect = $('#playback-quality');
 const backgroundPlayback = $('#background-playback');
 const backgroundKey = 'openplay-background-playback';
@@ -262,6 +265,9 @@ const player = new CanvasPlayer($('canvas'), {
   keepForNext: () => Boolean(((youtube.session || jellyfinItem) && listening.queue.length) || (listening.autoplay && jellyfinItem?.type === 'Episode')),
   onNetwork(waiting) { $('#network-wait').hidden = !waiting; },
   onState(state, naturalEnd = false) {
+    const pausedTarget = state === 'paused' ? pendingJump?.target : undefined;
+    cancelJump();
+    lastVideoTap = undefined;
     playbackState = state;
     theaterPanel.classList.toggle('has-playback', Boolean(player.url));
     showTheaterToolbar();
@@ -300,7 +306,10 @@ const player = new CanvasPlayer($('canvas'), {
     screenEmpty.hidden = ['playing', 'paused', 'ended'].includes(state);
     screenEmpty.querySelector('strong').textContent = state === 'loading' ? 'Opening video…' :
       state === 'error' ? 'Playback stopped' : 'Select a video to play';
-    if (state === 'paused') saveProgress(true);
+    if (state === 'paused') {
+      if (pausedTarget !== undefined) player.seek(pausedTarget);
+      saveProgress(true);
+    }
     if (state === 'ended') {
       if (naturalEnd) void finishSelection().catch(error => message(error.message));
       else void releaseJellyfin().catch(() => {});
@@ -349,7 +358,7 @@ function updateTimeline(time, duration) {
     if (jump.disabled !== seekControl.disabled) jump.disabled = seekControl.disabled;
   }
   if (seekControl.disabled) scrubbing = false;
-  if (scrubbing) return;
+  if (scrubbing || pendingJump) return;
   const progress = duration ? Math.min(1000, Math.round(time / duration * 1000)) : 0;
   if (Number(seekControl.value) !== progress) seekControl.value = progress;
   showTimelinePosition(time, duration, progress, live);
@@ -514,6 +523,8 @@ function saveProgress(force) {
 }
 
 function rememberBeforeSwitch() {
+  cancelJump();
+  lastVideoTap = undefined;
   nextEpisodeCheck?.abort();
   if (player.playing || player.paused) saveProgress(true);
 }
@@ -1248,6 +1259,9 @@ function suspendBrowsing() {
 document.addEventListener('visibilitychange', () => {
   syncArtworkActivity();
   if (document.hidden) {
+    cancelJump();
+    lastVideoTap = undefined;
+    updateTimeline(player.position, player.duration);
     saveProgress(true);
     suspendBrowsing();
     if (!backgroundPlayback.checked) suspendBackgroundPlayback();
@@ -1623,9 +1637,13 @@ $('#skip-sponsors').onchange = event => {
   }
 };
 seekControl.addEventListener('pointerdown', event => {
-  if (event.isPrimary && event.button === 0 && !seekControl.disabled) scrubbing = true;
+  if (event.isPrimary && event.button === 0 && !seekControl.disabled) {
+    cancelJump();
+    scrubbing = true;
+  }
 });
 seekControl.addEventListener('input', () => {
+  cancelJump();
   if (!player.duration || seekControl.disabled) return;
   const progress = Number(seekControl.value);
   showTimelinePosition(player.duration * progress / 1000, player.duration, progress);
@@ -1649,14 +1667,41 @@ seekControl.onchange = event => {
   seekTo(player.duration * Number(event.target.value) / 1000);
 };
 function seekTo(seconds) {
+  cancelJump();
   if (jellyfinWaitTimer || seekControl.disabled || !(player.duration > 0)) return;
   const position = Math.max(0, Math.min(player.duration, seconds));
   if (jellyfinItem && !jellyfinGrant && !player.paused && position < player.duration) void playJellyfin(jellyfinItem, position, jellyfinResume);
   else void player.seek(position);
   showTheaterToolbar();
 }
-jumpControls[0].onclick = () => seekTo(player.position - 10);
-jumpControls[1].onclick = () => seekTo(player.position + 10);
+function cancelJump() {
+  if (!pendingJump) return;
+  clearTimeout(pendingJump.timer);
+  pendingJump = undefined;
+  delete videoScreen.dataset.jump;
+}
+
+function jumpBy(delta) {
+  if (seekControl.disabled || scrubbing) return;
+  if (youtube.mode !== 'direct' || !player.playing) return seekTo(player.position + delta);
+  // A running seek reopens the decoder. Preview the whole burst before opening once.
+  const origin = pendingJump?.origin ?? player.position;
+  const target = Math.max(0, Math.min(player.duration, (pendingJump?.target ?? origin) + delta));
+  cancelJump();
+  showTheaterToolbar();
+  if (Math.abs(target - origin) < 0.001) return updateTimeline(player.position, player.duration);
+  const request = playbackRequest;
+  pendingJump = { origin, target, timer: setTimeout(() => {
+    cancelJump();
+    if (request === playbackRequest) seekTo(target);
+  }, 300) };
+  const progress = Math.round(target / player.duration * 1000);
+  seekControl.value = progress;
+  showTimelinePosition(target, player.duration, progress);
+  videoScreen.dataset.jump = (target > origin ? '+' : '−') + Math.round(Math.abs(target - origin)) + 's · ' + fmt(target);
+}
+jumpControls[0].onclick = () => jumpBy(-10);
+jumpControls[1].onclick = () => jumpBy(10);
 function showTheaterToolbar() {
   clearTimeout(toolbarTimer);
   theaterPanel.classList.remove('toolbar-hidden');
@@ -1669,6 +1714,7 @@ function showTheaterToolbar() {
 
 function setTheaterMode(enabled) {
   if (theaterPanel.classList.contains('theater') === enabled) return;
+  lastVideoTap = undefined;
   if (enabled) theaterReturnFocus = document.activeElement;
   theaterPanel.classList.toggle('theater', enabled);
   document.body.classList.toggle('theater-open', enabled);
@@ -1686,8 +1732,22 @@ function setTheaterMode(enabled) {
   }
 }
 
-$('.screen').addEventListener('click', () => {
-  if (theaterPanel.classList.contains('theater')) showTheaterToolbar();
+videoScreen.addEventListener('click', event => {
+  if (!theaterPanel.classList.contains('theater')) return;
+  showTheaterToolbar();
+  if (youtube.mode !== 'direct' || seekControl.disabled || !event.detail) return;
+  const bounds = videoScreen.getBoundingClientRect();
+  const x = (event.clientX - bounds.left) / bounds.width;
+  const side = x < 0.35 ? -1 : x > 0.65 ? 1 : 0;
+  const previous = lastVideoTap;
+  lastVideoTap = undefined;
+  if (!side) return;
+  if (previous?.side === side && event.timeStamp - previous.time < 320 &&
+      Math.hypot(event.clientX - previous.x, event.clientY - previous.y) < 72) {
+    jumpBy(side * 10);
+  } else {
+    lastVideoTap = { side, time: event.timeStamp, x: event.clientX, y: event.clientY };
+  }
 });
 theaterPanel.addEventListener('pointermove', event => {
   if (event.pointerType !== 'touch' && theaterPanel.classList.contains('toolbar-hidden')) showTheaterToolbar();
@@ -1702,7 +1762,7 @@ document.addEventListener('keydown', event => {
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     if (seekControl.disabled || event.repeat) return;
     event.preventDefault();
-    seekTo(player.position + (event.key === 'ArrowLeft' ? -10 : 10));
+    jumpBy(event.key === 'ArrowLeft' ? -10 : 10);
   }
 });
 $('#capabilities').textContent = `${window.isSecureContext ? 'Secure context' : 'Insecure context'} · ${window.VideoDecoder && window.AudioDecoder ? 'WebCodecs available' : 'WebCodecs unavailable'} · hardware decode unverified`;
