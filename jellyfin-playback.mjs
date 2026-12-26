@@ -79,7 +79,9 @@ export function reportProgress(base, authorization, session, grant, position, st
     if (session.revoked) return false;
     const response = await fetch(base + '/Sessions/Playing' + suffix, {
       method: 'POST', headers: { Authorization: authorization, 'content-type': 'application/json' },
-      body: payload, redirect: 'error', signal: AbortSignal.timeout(2500),
+      // Remote libraries can resolve metadata again when playback starts or
+      // stops. These writes are serialized per title, off the playback path.
+      body: payload, redirect: 'error', signal: AbortSignal.timeout(15_000),
     });
     await response.body?.cancel();
     return response.ok;

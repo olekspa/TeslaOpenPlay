@@ -28,7 +28,7 @@ export function createWatchSync({ storage, post, refresh, updateCards }) {
     const active = current;
     active.sent = performance.now();
     active.pending = true;
-    post('progress', { grant: active.grant, ...data }, { keepalive: true, signal: AbortSignal.timeout(6000) })
+    post('progress', { grant: active.grant, ...data }, { keepalive: true, signal: AbortSignal.timeout(18_000) })
       .then(result => { if (current === active) status(result.synced); })
       .catch(() => { if (current === active) status(false); })
       .finally(() => { active.pending = false; });

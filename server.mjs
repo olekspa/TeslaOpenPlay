@@ -1,6 +1,6 @@
 import { playbackTracks, readSubtitles, reportProgress, validPosition } from './jellyfin-playback.mjs';
 import { searchYouTube, getYouTubeStreams, getSponsors, proxyYouTube } from './youtube.mjs';
-import { createJellyfinHls, jellyfinHlsRoute, jellyfinQuality, rewriteJellyfinPlaylist } from './jellyfin-hls.mjs';
+import { createJellyfinHls, jellyfinHlsRoute, jellyfinQuality, normalizeJellyfinFragment, rewriteJellyfinPlaylist } from './jellyfin-hls.mjs';
 import { hashSessionId, openSessionStore } from './jellyfin-sessions.mjs';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -805,7 +805,10 @@ async function route(req, res) {
     if (req.method === 'HEAD' || !upstream.body) return res.end();
     try {
       const body = Readable.fromWeb(upstream.body);
-      if (!directIdle) {
+      if (hls && stream.firstFragments?.has(hls[2]) && (upstream.status === 200 ||
+          (upstream.status === 206 && /^bytes 0-/.test(upstream.headers.get('content-range') ?? '')))) {
+        await pipeline(body, normalizeJellyfinFragment, res, { signal });
+      } else if (!directIdle) {
         await pipeline(body, res);
       } else {
         const activity = new Transform({

@@ -99,10 +99,64 @@ export async function rewriteJellyfinPlaylist(upstream, playlistUrl, play) {
   if (!/^#EXTM3U(?:\r?\n|$)/.test(playlist)) throw new Error('Jellyfin returned an invalid playlist.');
   const base = new URL(playlistUrl);
   const proxy = value => register(play, hlsUrl(value, base, play));
+  let first = true;
   return playlist.split(/\r?\n/).map(line => {
     const text = line.trim();
     if (!text) return '';
-    if (!text.startsWith('#')) return proxy(text);
+    if (!text.startsWith('#')) {
+      const resource = proxy(text);
+      if (first && /\.(?:mp4|m4s)$/.test(resource)) {
+        (play.firstFragments ??= new Set()).add(resource.split('/').at(-1));
+      }
+      first = false;
+      return resource;
+    }
     return text.replace(/\bURI="([^"]+)"/g, (_, value) => 'URI="' + proxy(value) + '"');
   }).join('\n') + '\n';
+}
+
+// Some Jellyfin fMP4 transcodes put negative encoder preroll (observed
+// -2048 ticks) into an unsigned 64-bit decode time. This schedules the
+// entire first audio fragment millions of years ahead. Clamp only small
+// wrapped offsets in complete moof/traf/tfdt boxes, never scan sample data.
+function correctPreroll(bytes, depth = 0) {
+  for (let at = 0; at + 8 <= bytes.length;) {
+    const size = bytes.readUInt32BE(at);
+    if (size < 8 || at + size > bytes.length) return;
+    const type = bytes.toString('latin1', at + 4, at + 8);
+    if (depth === 0 && type === 'mdat') return;
+    if ((depth === 0 && type === 'moof') || (depth === 1 && type === 'traf')) {
+      correctPreroll(bytes.subarray(at + 8, at + size), depth + 1);
+    } else if (depth === 2 && type === 'tfdt' && size === 20 && bytes[at + 8] === 1) {
+      const time = bytes.readBigInt64BE(at + 12);
+      if (time < 0n && time >= -8192n) bytes.writeBigUInt64BE(0n, at + 12);
+    }
+    at += size;
+  }
+}
+
+export async function* normalizeJellyfinFragment(source) {
+  // Bound buffering to the header of the initial segment. Keep byte
+  // counts and HTTP range offsets identical to Jellyfin's response.
+  const head = Buffer.allocUnsafe(64 * 1024);
+  let used = 0;
+  for await (const chunk of source) {
+    if (used === head.length) {
+      yield chunk;
+      continue;
+    }
+    const take = Math.min(chunk.length, head.length - used);
+    head.set(chunk.subarray(0, take), used);
+    used += take;
+    if (used === head.length) {
+      correctPreroll(head);
+      yield head;
+      if (chunk.length > take) yield chunk.subarray(take);
+    }
+  }
+  if (used && used < head.length) {
+    const bytes = head.subarray(0, used);
+    correctPreroll(bytes);
+    yield bytes;
+  }
 }

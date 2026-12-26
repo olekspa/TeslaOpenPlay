@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createJellyfinHls, rewriteJellyfinPlaylist } from '../jellyfin-hls.mjs';
+import { createJellyfinHls, rewriteJellyfinPlaylist, normalizeJellyfinFragment } from '../jellyfin-hls.mjs';
 
 test('Jellyfin HLS accepts either UUID spelling and retains item and origin containment', () => {
   const base = 'https://jellyfin.example.test';
@@ -49,6 +49,36 @@ test('movie-length Jellyfin playlists with long segment queries fit within a bou
   assert.doesNotMatch(rewritten, /private|options/);
   await assert.rejects(rewriteJellyfinPlaylist(new Response(body.repeat(4)), base + path, play), /too large/);
   assert.equal(play.resources.size, 1701);
+});
+
+test('Jellyfin fMP4 corrects wrapped encoder preroll without changing payloads or valid timestamps', async () => {
+  const box = (type, ...parts) => {
+    const bytes = Buffer.concat([Buffer.alloc(8), ...parts]);
+    bytes.writeUInt32BE(bytes.length);
+    bytes.write(type, 4);
+    return bytes;
+  };
+  const stamp = value => {
+    const bytes = Buffer.alloc(12);
+    bytes[0] = 1;
+    bytes.writeBigInt64BE(value, 4);
+    return box('tfdt', bytes);
+  };
+  const fragment = value => Buffer.concat([
+    box('styp', Buffer.alloc(8)),
+    box('moof', box('traf', stamp(0n)), box('traf', stamp(value))),
+    box('mdat', stamp(-2048n), Buffer.alloc(90000)),
+  ]);
+  const normalize = async bytes => {
+    const parts = [bytes.subarray(0, 9), bytes.subarray(9, 80), bytes.subarray(80)];
+    return Buffer.concat(await Array.fromAsync(normalizeJellyfinFragment(parts)));
+  };
+  assert.deepEqual(await normalize(fragment(-2048n)), fragment(0n));
+  for (const value of [188408n, 380944n, -99999999n]) {
+    assert.deepEqual(await normalize(fragment(value)), fragment(value));
+  }
+  const truncated = fragment(-2048n).subarray(0, 76);
+  assert.deepEqual(await normalize(Buffer.from(truncated)), truncated);
 });
 
 test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000 }, async t => {

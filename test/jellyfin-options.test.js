@@ -81,7 +81,12 @@ test('Jellyfin grants isolate tracks, text delivery and ordered watch reports', 
     }
     if (url.pathname.endsWith('/master.m3u8')) {
       manifests.push(url);
-      return res.end('#EXTM3U\n#EXTINF:4,\npart.m4s\n#EXT-X-ENDLIST\n');
+      return res.end('#EXTM3U\n#EXTINF:4,\npart.m4s\n#EXTINF:4,\nsecond.m4s\n#EXT-X-ENDLIST\n');
+    }
+    if (url.pathname.endsWith('.m4s')) {
+      const fragment = Buffer.from('000000246d6f6f660000001c74726166000000147466647401000000fffffffffffff800', 'hex');
+      res.writeHead(206, { 'content-range': 'bytes 0-35/36' });
+      return res.end(fragment);
     }
     if (url.pathname === '/Videos/ActiveEncodings') return res.writeHead(204).end();
     if (url.pathname.includes('/Subtitles/')) {
@@ -90,6 +95,8 @@ test('Jellyfin grants isolate tracks, text delivery and ordered watch reports', 
     }
     if (url.pathname.startsWith('/Sessions/Playing')) {
       posts.push([url.pathname, JSON.parse(text)]);
+      // Live providers can spend several seconds resolving a playback start.
+      if (posts.length === 1) await new Promise(resolve => setTimeout(resolve, 3000));
       if (url.pathname.endsWith('/Progress')) {
         delaying.resolve();
         await resume.promise;
@@ -153,7 +160,15 @@ test('Jellyfin grants isolate tracks, text delivery and ordered watch reports', 
   const hls = await (await open('audio=4&conversion=aac')).json();
   assert.equal(selections.at(-1), 4);
   assert.equal(hls.audioOrdinal, undefined);
-  assert.ok((await get(hls.streamUrl)).ok);
+  const playlist = await get(hls.streamUrl);
+  assert.ok(playlist.ok);
+  const fragments = (await playlist.text()).split('\n').filter(row => row.startsWith('/jf/'));
+  const first = await get(fragments[0]);
+  assert.equal(first.status, 206);
+  assert.equal(first.headers.get('content-range'), 'bytes 0-35/36');
+  assert.equal(Buffer.from(await first.arrayBuffer()).readBigInt64BE(28), 0n);
+  const second = await get(fragments[1]);
+  assert.equal(Buffer.from(await second.arrayBuffer()).readBigInt64BE(28), -2048n);
   assert.equal(manifests[0].searchParams.get('AudioStreamIndex'), '4');
   assert.equal(manifests[0].searchParams.has('audioStreamIndex'), false);
   const report = { grant: hls.grant, userId: 'account', position: 5.5 };
