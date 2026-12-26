@@ -451,6 +451,16 @@ class CaptureControlTests(unittest.TestCase):
             update.assert_called_once_with(token, 'abcdefghijk')
         with self.assertRaises(ValueError): module.start_capture('360p15', '../invalid')
 
+    def test_capture_launcher_accepts_video_id_starting_with_dash(self):
+        video_id = '-5wpm-gesOY'
+        with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module.subprocess, 'Popen') as spawn:
+            module.start_capture('720p30', video_id)
+        # Exercise the real supervisor parser without launching the encoder.
+        argv = spawn.call_args.args[0][1:]
+        with patch.object(sys, 'argv', argv), patch('subprocess.run') as launcher:
+            runpy.run_path(argv[0], run_name='__main__')
+        self.assertIn(video_id.encode(), launcher.call_args.kwargs['input'])
+
     def test_quality_is_an_explicit_allowlisted_profile(self):
         with patch.object(module, 'capture_process', None), patch.object(module.subprocess, 'run', return_value=Mock(returncode=1)), patch.object(module.subprocess, 'Popen') as spawn, patch.dict(module.os.environ, {'OPENPLAY_CAPTURE_QUALITY': '720p15'}):
             module.start_capture()

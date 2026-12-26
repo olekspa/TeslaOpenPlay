@@ -301,7 +301,8 @@ def start_capture(quality=None, video_id=None):
         capture_quality = quality
         args = [sys.executable, str(script), '--duration', '28800', '--run-id', capture_run_id, '--lease-seconds', '75', '--quality', quality]
         if video_id is not None:
-            args += ['--video-id', video_id]
+            # A leading dash is valid in YouTube IDs. Keep it inside the option.
+            args.append('--video-id=' + video_id)
         capture_started_at = time.monotonic()
         capture_process = subprocess.Popen(args,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
