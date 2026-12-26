@@ -1,3 +1,4 @@
+import { installYouTubeFixture } from './background-youtube.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -8,9 +9,42 @@ import { once } from 'node:events';
 
 // Playwright forces focus emulation. Use a temporary Chrome profile so
 // document.hidden and background throttling reflect a real tab switch.
+const fixture = process.argv.includes('--jellyfin-fixture');
+const capture = process.argv.includes('--capture-fixture');
+const youtube = capture || process.argv.includes('--youtube-fixture');
+function installJellyfinFixture() {
+  const nativeFetch = window.fetch;
+  window.reports = [];
+  window.stops = [];
+  window.openings = 0;
+  window.fetch = async (input, options) => {
+    const path = new URL(input.url ?? input, location.href).pathname;
+    if (!path.startsWith('/api/jellyfin/')) return nativeFetch(input, options);
+    if (path.endsWith('/me')) return Response.json({ user: { id: 'fixture' } });
+    if (path.endsWith('/catalogue')) return Response.json({
+      libraries: [], items: [{ id: 'c'.repeat(32), type: 'Movie', name: 'Hidden tab' }],
+    });
+    if (path.includes('/playback/')) return Response.json({
+      streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0,
+      sourceHeight: 720, serverTranscoding: true, grant: String(++window.openings).padStart(32, '0'),
+      subtitleTracks: [{ index: 3, language: 'eng' }],
+    });
+    if (path.endsWith('/subtitles')) return Response.json({
+      vtt: 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nBefore\n\n00:00:10.000 --> 00:00:55.000\nAfter',
+    });
+    if (path.endsWith('/progress')) window.reports.push(JSON.parse(options.body).position);
+    if (path.endsWith('/release')) window.stops.push(JSON.parse(options.body).position);
+    return Response.json({ ok: true, synced: true });
+  };
+  localStorage.setItem('openplay-jf-progress-fixture', 'on');
+  localStorage.setItem('openplay-jf-quality', 'auto');
+  localStorage.setItem('openplay-jf-sub-language', 'eng');
+}
+const delayTimers = process.argv.includes('--delay-timers');
+const headless = process.argv.includes('--headless');
 const dir = await mkdtemp(join(tmpdir(), 'openplay-background-'));
 const chrome = spawn(process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  ['--user-data-dir=' + dir, '--remote-debugging-port=0', '--mute-audio', '--no-first-run', '--no-default-browser-check', 'about:blank'],
+  [...(headless ? ['--headless=new'] : []), '--user-data-dir=' + dir, '--remote-debugging-port=0', '--mute-audio', '--no-first-run', '--no-default-browser-check', 'about:blank'],
   { stdio: 'ignore' });
 const exited = once(chrome, 'exit');
 async function until(check) {
@@ -49,22 +83,74 @@ try {
       if (this.canvas.isConnected) window.copies++;
       return draw.apply(this, args);
     };
-    AudioBufferSourceNode.prototype.start = function(...args) { window.output = this.context; return orig.apply(this, args); };` });
-  await send('Page.navigate', { url: process.argv[2] || 'http://127.0.0.1:8787' });
+    window.maxAudioGap = 0;
+    window.scheduled = 0;
+    AudioBufferSourceNode.prototype.start = function(...args) {
+      window.output = this.context;
+      if (window.scheduled && args[0] - window.scheduled > window.maxAudioGap) {
+        window.maxAudioGap = args[0] - window.scheduled;
+        if (window.maxAudioGap > 0.01) window.gapStart = window.scheduled;
+      }
+      window.scheduled = args[0] + this.buffer.duration - (args[1] || 0);
+      return orig.apply(this, args);
+    };` });
+  if (delayTimers) {
+    // Delay timer wake-ups for four seconds while the audio clock continues.
+    // Do not busy-loop or freeze the browser's audio process.
+    function throttle() {
+      const native = window.setTimeout;
+      let hiddenAt;
+      document.addEventListener('visibilitychange', () => {
+        hiddenAt = document.hidden ? performance.now() : undefined;
+      });
+      window.setTimeout = (callback, delay, ...args) => {
+        const elapsed = performance.now() - hiddenAt;
+        if (elapsed >= 7000 && elapsed < 11000) {
+          window.timerDelayed = true;
+          delay = Math.max(delay || 0, 11000 - elapsed);
+        }
+        return native(callback, delay, ...args);
+      };
+    }
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + throttle + ')()' });
+  }
+  if (youtube) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installYouTubeFixture + ')(' + capture + ')' });
+  if (fixture) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installJellyfinFixture + ')()' });
+  await send('Page.navigate', { url: process.argv.slice(2).find(arg => !arg.startsWith('--')) || 'http://127.0.0.1:8787' });
   const ready = () => until(() => js("document.querySelector('#playback-check')?.hidden === false"));
   await ready();
   const option = "document.querySelector('#background-playback').checked";
   assert.equal(await js(option), true);
   const sample = () => js(`({ time: output.currentTime, audio: output.state, hidden: document.hidden,
     progress: +document.querySelector('#seek').value, state: document.querySelector('.player-panel').dataset.state,
-    frames: window.copies })`);
-  await click('#playback-check');
+    frames: window.copies, scheduled: window.scheduled, maxAudioGap: window.maxAudioGap, gapStart: window.gapStart })`);
+  const play = async () => {
+    if (fixture) {
+      await click('[data-tab=jellyfin]');
+      await until(() => js("!!document.querySelector('.jf-card')"));
+      await click('.jf-card');
+    } else if (youtube) {
+      await until(() => js("!!document.querySelector('.yt-card')"));
+      if (capture) {
+        await click('#settings-open');
+        await click('#yt-account-playback');
+        await click('#settings [data-close]');
+      }
+      await click('.yt-card');
+    } else {
+      await click('#settings-open');
+      await click('#playback-check');
+    }
+  };
+  await play();
   await state('playing');
-  await wait(2000);
+  await wait(capture ? 7300 : 2000);
   const before = await sample();
+  if (fixture) assert.equal(await js("document.querySelector('#caption-layer').textContent"), 'Before');
   const { windowId } = await send('Browser.getWindowForTarget');
   const setHidden = async hidden => {
-    await send('Browser.setWindowBounds', { windowId, bounds: { windowState: hidden ? 'minimized' : 'normal' } });
+    if (headless && hidden) await fetch(base + '/json/new?about:blank', { method: 'PUT' });
+    if (!headless) await send('Browser.setWindowBounds', { windowId, bounds: { windowState: hidden ? 'minimized' : 'normal' } });
     if (!hidden) await send('Page.bringToFront');
     await until(async () => await js('document.hidden') === hidden);
   };
@@ -72,30 +158,57 @@ try {
   await wait(25000);
   const hidden = await sample();
   console.log({ before, hidden });
+  if (delayTimers) assert.ok(await js('window.timerDelayed'), 'The timer delay must actually be exercised');
   assert.ok(hidden.frames > before.frames + 30, 'canvas must advance in the background');
   assert.equal(hidden.state, 'playing');
   assert.equal(hidden.audio, 'running');
-  assert.ok(hidden.time > before.time + 23 && hidden.progress > before.progress + 330);
+  assert.ok(hidden.scheduled > hidden.time, 'audio must still be queued when sampled');
+  assert.ok(hidden.scheduled > before.scheduled + 22, 'scheduled audio must advance with the clock');
+  assert.ok(hidden.maxAudioGap < 0.01, 'audio scheduling gap exceeded 10 ms');
+  assert.ok(hidden.time > before.time + 23);
+  if (!capture) assert.ok(hidden.progress > before.progress + 330);
+  if (youtube) {
+    assert.equal(await js('window.openings'), 1);
+    assert.equal(await js('window.stops.length'), 0);
+  }
   await setHidden(false);
   await until(async () => (await sample()).frames > hidden.frames + 10);
   assert.ok((await sample()).progress >= hidden.progress);
+  if (fixture) {
+    assert.equal(await js('window.openings'), 1);
+    assert.equal(await js('window.stops.length'), 0);
+    assert.ok(await js('window.reports.at(-1)') > 12);
+    assert.equal(await js("document.querySelector('#caption-layer').textContent"), 'After');
+    console.log('Progress reports while hidden', await js('window.reports'));
+  }
   await click('#toggle');
   await state('paused');
   await setHidden(true);
   await wait(500);
   await setHidden(false);
   await state('paused');
+  if (fixture) assert.ok(await js('window.stops[0]') > 20);
+  if (capture) assert.deepEqual(await js('window.stops'), ['local-test']);
+  await click('#theater');
+  await click('#settings-open');
   await click('#background-playback');
   await send('Page.reload');
   await wait(500);
   await ready();
   assert.equal(await js(option), false);
-  await click('#playback-check');
+  await play();
   await state('playing');
+  if (fixture) await until(() => js('window.reports.length > 0'));
+  if (youtube && !capture) await until(() => js('window.copies > 0'));
   await setHidden(true);
-  await state('paused');
+  // A shared capture must relinquish its lease on opt-out. Direct and
+  // Jellyfin players keep their paused position without opening a source.
+  const expectedState = capture ? 'stopped' : 'paused';
+  await state(expectedState);
   await setHidden(false);
-  await state('paused');
+  await state(expectedState);
+  if (fixture) assert.equal(await js('window.stops.length'), 1);
+  if (capture) await until(() => js("window.stops[0] === 'local-test'"));
   console.log('Background audio, video return, manual pause and saved opt-out passed.');
   await send('Browser.close');
 } finally {

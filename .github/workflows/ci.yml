@@ -75,3 +75,5 @@ jobs:
           done
           npm run test:browser -- "http://$endpoint"
           npm run test:browser -- "http://$endpoint" --paired-lan
+          CHROME_PATH="$(command -v google-chrome)" node test/background-playback.mjs "http://$endpoint" --headless --jellyfin-fixture
+          CHROME_PATH="$(command -v google-chrome)" node test/background-playback.mjs "http://$endpoint" --headless --youtube-fixture --delay-timers

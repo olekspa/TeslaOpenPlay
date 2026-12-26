@@ -14,6 +14,7 @@
 !/vite.config.js
 !/server.mjs
 !/jellyfin-hls.mjs
+!/jellyfin-playback.mjs
 !/jellyfin-sessions.mjs
 !/youtube.mjs
 !/extractor-command.mjs

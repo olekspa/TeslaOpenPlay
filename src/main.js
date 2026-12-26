@@ -1,4 +1,9 @@
+import { createWatchSync } from './jellyfin-progress.js';
+import { createTrackControls } from './jellyfin-tracks.js';
+import { initialSaver, rememberWeakConnection, monitorDelivery } from './player/jellyfin-quality.js';
+import { shell } from './shell.js';
 import './style.css';
+import './interface.css';
 import { CanvasPlayer } from './player/canvas-player.js';
 import { requireBrowserPlayback } from './player/browser-support.js';
 import { createListeningList } from './player/continuity.js';
@@ -41,6 +46,7 @@ function loadVisibleArtwork() {
 
 function loadNearbyArtwork(image, load) {
   image.alt = '';
+  image.addEventListener('load', () => image.classList.add('loaded'), { once: true });
   image.decoding = 'async';
   image.fetchPriority = 'low';
   if (!artworkObserver) image.loading = 'lazy';
@@ -83,103 +89,48 @@ function replaceArtworkCards(container, ...children) {
   container.replaceChildren(...children);
   loadVisibleArtwork();
 }
-$('#app').innerHTML = `<header class="topbar"><div class="brand"><span class="brandmark">◈</span><div><strong>OPENPLAY</strong></div></div><nav aria-label="Media source"><button data-tab="youtube" class="active" aria-pressed="true"><span>▶</span> YouTube</button><button data-tab="jellyfin" aria-pressed="false"><span>◉</span> Jellyfin</button></nav><span class="top-status">Enjoy while parked</span></header>
-<main>
-<div class="playback-preference">
-  <label for="playback-quality">Playback quality</label>
-  <select id="playback-quality" aria-describedby="playback-quality-caption">
-    <option value="auto">Auto · YouTube</option>
-    <option value="audio">Audio only · YouTube on demand</option>
-    <option value="720p30" selected>720p preferred</option>
-    <option value="480p30">480p bandwidth saver</option>
-    <option value="720p15">720p · Firefox capture at 15 fps</option>
-  </select>
-  <small id="playback-quality-caption">Applies when a stream opens</small>
-  <label class="background-option"><input id="background-playback" type="checkbox" checked> Background playback</label>
-  <button id="playback-check" type="button" hidden>Run playback check</button>
-</div>
-<details class="listening" id="play-queue">
-  <summary>Up next <span id="queue-count">0</span></summary>
-  <div class="list-actions"><button id="queue-play">Play next now</button><button id="queue-clear">Clear queue</button>
-    <label><input type="checkbox" id="next-episode"> Auto-play next Jellyfin episode</label></div>
-  <div id="queue-rows"></div>
-</details>
-<div class="workspace"><div class="library-panel"><section id="youtube">
-  <div class="yt-header">
-    <div class="yt-identity"><h1>YouTube</h1><p id="yt-account-name" hidden>Signed-in YouTube library</p></div>
-    <form id="yt-search" class="search-form"><input name="q" maxlength="180" placeholder="Search videos and creators" aria-label="Search YouTube" required><button>Search</button></form>
-  </div>
-  <div class="yt-navigation">
-    <div id="yt-account" class="yt-tabs" role="group" aria-label="YouTube library" hidden>
-      <button data-yt-view="home" aria-pressed="true">For you</button><button data-yt-view="subscriptions" aria-pressed="false">Subscriptions</button><button data-yt-view="history" aria-pressed="false">History</button><button data-yt-view="watch-later" aria-pressed="false">Watch later</button><button data-yt-view="liked" aria-pressed="false">Liked videos</button>
-    </div>
-    <details class="yt-settings"><summary>Playback settings</summary><div class="yt-setting-list">
-      <label id="yt-account-setting" class="capture-fullscreen-option" hidden><input type="checkbox" id="yt-account-playback"> Play in server Firefox</label>
-      <label class="capture-fullscreen-option"><input type="checkbox" id="skip-sponsors"> Skip sponsor segments</label>
-    </div></details>
-  </div>
-  <details class="listening" id="local-history">
-    <summary>Recently played on this browser</summary>
-    <div class="list-actions"><label><input type="checkbox" id="remember-history"> Remember YouTube progress</label>
-    <button id="history-clear">Clear history</button></div>
-    <div id="history-rows"></div>
-  </details>
-  <p id="queue-notice" role="status" hidden></p>
-  <section class="yt-feed" aria-labelledby="yt-library-title">
-    <div class="yt-feed-heading"><h2 id="yt-library-title">Videos</h2><button id="yt-refresh" hidden>Refresh</button></div>
-    <p id="yt-library-status" role="status" hidden></p>
-    <div id="yt-results" class="yt-grid" aria-busy="false">
-      <button class="yt-empty welcome" type="button">
-        <svg aria-hidden="true" viewBox="0 0 48 48"><circle cx="20" cy="20" r="14"/><path d="m31 31 11 11M17 14l9 6-9 6z"/></svg>
-        <strong>Find a video</strong><span>Search by title, channel or topic</span>
-      </button>
-    </div>
-  </section>
-</section>
-<section id="jellyfin" hidden><div id="signin"><h2>Jellyfin</h2><p id="jf-signin-hint" role="status">Sign in to explore your library.</p><form id="login"><input name="username" placeholder="Username" aria-label="Jellyfin username" autocomplete="username" required><input name="password" type="password" placeholder="Password" aria-label="Jellyfin password" autocomplete="current-password" required><button>Sign in</button></form><div class="player-source-controls"><button id="quick-connect" class="secondary" type="button">Quick Connect</button></div><div id="quick-connect-status" role="status" hidden></div></div><div id="library" hidden><div class="section-head"><h2>Your library</h2><button id="logout" class="secondary">Sign out</button></div><form id="jf-search"><input name="q" maxlength="180" placeholder="Movies, series or episodes" aria-label="Search Jellyfin" required><button>Search</button></form><div id="jf-catalogue-nav" class="player-source-controls" hidden><button id="jf-back" type="button">← Back</button><button id="jf-home" type="button">All libraries</button><button id="jf-top" type="button" aria-label="Back to top">↑ Top</button></div><p id="jf-status" role="status"></p><div id="jf-catalogue"></div><button id="jf-more" class="secondary" hidden>Load more</button></div></section></div>
-<section class="player-panel"><div class="player-top"><div><span class="eyebrow">NOW PLAYING</span><h2 id="title">Your screen is ready</h2></div><span id="state" class="state">Ready</span></div><div class="screen"><canvas aria-label="Video playback"></canvas><div class="screen-empty" id="screen-empty"><div class="play-orb">▶</div><strong>Select a video to play</strong></div></div><div class="player-toolbar"><div id="player-source-controls" class="player-source-controls" hidden><span>YOUTUBE SOURCE</span><button id="player-source-back">−10 sec</button><button id="player-source-toggle">Play / pause source</button><button id="player-source-forward">+10 sec</button></div><div class="playback-timeline"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek video" disabled><span id="time">0:00 / 0:00</span><span id="playback-resolution" role="status" title="Video resolution" hidden></span></div><div class="controls">
-  <button id="skip-back" class="jump" aria-label="Back 10 seconds" disabled>−10<span>s</span></button>
-  <button id="toggle" class="round" aria-label="Play or pause">▶</button>
-  <button id="skip-forward" class="jump" aria-label="Forward 10 seconds" disabled>+10<span>s</span></button>
-  <button id="stop" class="stop">Stop</button><button id="next-queued" class="stop" hidden>Next</button><button id="play-firefox" class="stop" hidden>Play via Firefox</button>
-  <select id="movie-zoom" aria-label="Movie zoom" hidden>
-    <option value="1">Zoom · Fit</option>
-    <option value="1.1">Zoom 110%</option>
-    <option value="1.2">Zoom 120%</option>
-    <option value="1.3">Zoom 130%</option>
-    <option value="1.4">Zoom 140%</option>
-    <option value="1.5">Zoom 150%</option>
-  </select>
-  <button id="theater" class="stop" aria-pressed="false">Expand player</button></div><div id="audio-control" class="player-source-controls" hidden><button id="switch-audio">Use browser audio</button></div><details id="playback-diagnostics">
-  <summary>Playback diagnostics</summary>
-  <dl>
-    <div><dt>Server revision</dt><dd data-metric="revision">—</dd></div>
-    <div><dt>Playback route</dt><dd data-metric="route">—</dd></div>
-    <div><dt>Selection to first timed frame</dt><dd data-metric="selection">—</dd></div>
-    <div><dt>Source lookup and opening</dt><dd data-metric="lookup">—</dd></div>
-    <div><dt>Firefox playback confirmation</dt><dd data-metric="confirmation">—</dd></div>
-    <div><dt>Fullscreen and playlist preparation</dt><dd data-metric="playlist">—</dd></div>
-    <div><dt>Initial capture reserve</dt><dd data-metric="reserve">—</dd></div>
-    <div><dt>First frame after opening</dt><dd data-metric="firstFrame">—</dd></div>
-    <div><dt>Canvas resolution</dt><dd data-metric="resolution">—</dd></div>
-    <div><dt>Decoder preference</dt><dd data-metric="decoder">—</dd></div>
-    <div><dt>Frames drawn</dt><dd data-metric="framesDrawn">—</dd></div>
-    <div><dt>Late frames skipped</dt><dd data-metric="lateFrames">—</dd></div>
-    <div><dt>Average canvas draw rate</dt><dd data-metric="drawRate">—</dd></div>
-    <div><dt>Measured playback time</dt><dd data-metric="drawWindow">—</dd></div>
-    <div><dt>Longest gap between draws</dt><dd data-metric="longestFrameGap">—</dd></div>
-    <div><dt>Draw gaps of 250 ms or more</dt><dd data-metric="longFrameGaps">—</dd></div>
-    <div><dt>Longest subsequent frame wait</dt><dd data-metric="frameWait">—</dd></div>
-    <div><dt>Media requests</dt><dd data-metric="requests">—</dd></div>
-    <div><dt>Failed requests</dt><dd data-metric="failedRequests">—</dd></div>
-    <div><dt>Longest wait for headers</dt><dd data-metric="headerWait">—</dd></div>
-    <div><dt>Audio ahead</dt><dd data-metric="audioAhead">—</dd></div>
-  </dl>
-  <p>Selection time includes source preparation and excludes the still preview. Decoder measurements reset when a stream opens. Frame wait includes reading and decoding. Request counts and header times cover decoder fetches only. They exclude native browser audio and download time after headers.</p>
-  <button id="copy-playback-report" type="button" disabled>Copy playback report</button>
-  <p id="playback-report-status" role="status"></p>
-  <textarea id="playback-report" aria-label="Playback report" readonly hidden rows="7"></textarea>
-</details><div id="playback-status"><span id="network-wait" role="status" hidden>Connection interrupted · waiting to reconnect…</span><div id="message" role="status"></div><span id="playback-elapsed" aria-hidden="true" hidden></span></div></div></section></div><footer><span class="footer-parked">Enjoy while parked</span><span id="capabilities"></span></footer></main>`;
+$('#app').innerHTML = shell;
+const settings = $('#settings');
+const queuePanel = $('#play-queue');
+const trackPanel = $('#track-panel');
+const historyPanel = $('#local-history');
+const feeds = $('#yt-account');
+const moreFeeds = $('#more-feeds');
+function updateFeeds() {
+  moreFeeds.hidden = feeds.hidden || feeds.scrollWidth <= feeds.clientWidth + 1;
+  if (moreFeeds.hidden) return;
+  const end = feeds.scrollLeft + feeds.clientWidth >= feeds.scrollWidth - 2;
+  moreFeeds.textContent = end ? '‹' : '›';
+  moreFeeds.setAttribute('aria-label', end ? 'First YouTube feeds' : 'More YouTube feeds');
+}
+moreFeeds.onclick = () => {
+  const end = feeds.scrollLeft + feeds.clientWidth >= feeds.scrollWidth - 2;
+  feeds.scrollLeft = end ? 0 : feeds.scrollLeft + Math.max(100, feeds.clientWidth - 40);
+};
+feeds.addEventListener('scroll', updateFeeds, { passive: true });
+if (typeof ResizeObserver !== 'undefined') new ResizeObserver(updateFeeds).observe(feeds);
+$('#settings-open').onclick = () => {
+  queuePanel.open = historyPanel.open = false;
+  settings.showModal();
+};
+for (const dialog of [settings, trackPanel]) {
+  dialog.querySelector('[data-close]').onclick = () => dialog.close();
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right ||
+        event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+  });
+}
+document.addEventListener('pointerdown', event => {
+  for (const panel of [queuePanel, historyPanel]) {
+    if (panel.open && !panel.contains(event.target)) panel.open = false;
+  }
+});
+function updateSearch() {
+  $('#jf-search').hidden = $('#jellyfin').hidden || $('#library').hidden;
+  $('#yt-search').hidden = $('#youtube').hidden;
+}
 let captureAvailable = false;
 $('.welcome').onclick = () => $('#yt-search input').focus();
 let signedInYoutube = false;
@@ -201,7 +152,7 @@ let jellyfinLookup;
 let jellyfinWaitTimer;
 let jellyfinGrant;
 let jellyfinRelease;
-const unreleasedJellyfinGrants = new Set();
+const unreleasedJellyfinGrants = new Map();
 let jellyfinItem;
 let jellyfinResume;
 let jellyfinAuthRevision = 0;
@@ -229,6 +180,18 @@ let pendingJump;
 let lastVideoTap;
 const videoScreen = $('.screen');
 const qualitySelect = $('#playback-quality');
+const jellyfinQuality = $('#jf-quality');
+const persistSelect = select => {
+  const key = 'openplay-' + select.id;
+  try {
+    const value = storage?.getItem(key);
+    if ([...select.options].some(option => option.value === value)) select.value = value;
+  } catch {}
+  select.addEventListener('change', () => {
+    try { storage?.setItem(key, select.value); } catch {}
+  });
+};
+persistSelect(jellyfinQuality);
 const backgroundPlayback = $('#background-playback');
 const backgroundKey = 'openplay-background-playback';
 try { backgroundPlayback.checked = localStorage.getItem(backgroundKey) !== 'off'; } catch {}
@@ -261,6 +224,28 @@ async function api(url, options) {
   return data;
 }
 
+const tracks = createTrackControls({
+  post: jellyfinPost, persistSelect, position: () => player.position,
+  changeAudio(choices) {
+    if (jellyfinItem && jellyfinGrant && player.playing) {
+      void playJellyfin(jellyfinItem, player.position, choices, pendingQueue?.entry).catch(error => message(error.message));
+    } else message('Audio will change when you resume.');
+  },
+});
+const resumeCards = new WeakMap();
+const watchSync = createWatchSync({
+  storage, post: jellyfinPost,
+  refresh() {
+    catalogueTrail.length = 0;
+    catalogueLoaded = false;
+    if (!$('#jellyfin').hidden) void browseJellyfin(cataloguePath, 0, catalogueSearch);
+  },
+  updateCards(item, position, duration) {
+    for (const card of document.querySelectorAll('#jf-catalogue .jf-card')) {
+      resumeCards.get(card)?.(item.id, position, duration);
+    }
+  },
+});
 const player = new CanvasPlayer($('canvas'), {
   keepForNext: () => Boolean(((youtube.session || jellyfinItem) && listening.queue.length) || (listening.autoplay && jellyfinItem?.type === 'Episode')),
   onNetwork(waiting) { $('#network-wait').hidden = !waiting; },
@@ -289,6 +274,9 @@ const player = new CanvasPlayer($('canvas'), {
     }
     updateQualityControl();
     seekControl.disabled = !player.url || !player.duration || Boolean(player.options?.live);
+    const audioPoster = $('#audio-poster');
+    audioPoster.hidden = !player.options?.audioOnly || !['playing', 'paused', 'ended'].includes(state);
+    if (!audioPoster.hidden) audioPoster.querySelector('strong').textContent = $('#title').textContent;
     if (state === 'playing' && player.options?.audioOnly) {
       player.ctx.clearRect(0, 0, player.canvas.width, player.canvas.height);
       resolutionLabel.hidden = false;
@@ -319,6 +307,7 @@ const player = new CanvasPlayer($('canvas'), {
     const startup = player.options?.startup;
     if (startup && !player.options.audioOnly) startup.selectionMs ??= performance.now() - startup.selectedAt;
     youtube.markFrame();
+    if (jellyfinGrant) watchSync.frame(player.position, player.duration);
     if (pendingQueue?.request === playbackRequest) {
       listening.remove(pendingQueue.entry);
       pendingQueue = undefined;
@@ -331,6 +320,10 @@ const player = new CanvasPlayer($('canvas'), {
     updateQualityControl();
   },
   onTime(time, duration) {
+    if (jellyfinItem) {
+      tracks.render(time);
+      if (player.playing && jellyfinGrant) watchSync.tick(time);
+    }
     updateTimeline(time, duration);
     if (player.playing) saveProgress(false);
   },
@@ -452,9 +445,12 @@ function fmt(time) {
 
 function showAuth(user) {
   jellyfinAuthRevision++;
+  watchSync.account(user);
+  $('#quick-cancel').hidden = true;
   $('#jf-signin-hint').textContent = 'Sign in to explore your library.';
   $('#signin').hidden = !!user;
   $('#library').hidden = !user;
+  updateSearch();
   if (!user) {
     listening.queue = listening.queue.filter(row => row.service !== 'jellyfin');
     renderQueue();
@@ -486,11 +482,14 @@ function checkJellyfinSession(initial = false) {
   if (jellyfinAuthCheck?.revision === revision) return jellyfinAuthCheck.promise;
   const check = { revision };
   jellyfinAuthCheck = check;
-  check.promise = fetch('/api/jellyfin/me').then(res => {
+  check.promise = fetch('/api/jellyfin/me').then(async res => {
     if (revision !== jellyfinAuthRevision) return;
     if (initial) {
       if (res.status === 404) $('nav [data-tab="jellyfin"]').hidden = true;
-      else showAuth(res.ok);
+      else {
+        const user = res.ok && (await res.json()).user;
+        if (revision === jellyfinAuthRevision) showAuth(user || res.ok);
+      }
       return;
     }
     if (res.status !== 401 || $('#library').hidden) return;
@@ -527,6 +526,7 @@ function rememberBeforeSwitch() {
   lastVideoTap = undefined;
   nextEpisodeCheck?.abort();
   if (player.playing || player.paused) saveProgress(true);
+  pendingQueue = undefined;
 }
 
 function action(label, run) {
@@ -545,7 +545,7 @@ function withQueueActions(card, service, item) {
   function add(next) {
     const ok = listening.add(service, item, next);
     renderQueue();
-    const notice = service === 'youtube' ? $('#queue-notice') : $('#jf-status');
+    const notice = $('#queue-notice');
     notice.hidden = false;
     notice.textContent = !ok ? 'Queue full · remove an item first.' :
       (next ? 'Playing next · ' : 'Queued · ') + (item.title || item.name);
@@ -554,6 +554,12 @@ function withQueueActions(card, service, item) {
     queueNoticeTimer = setTimeout(() => { if (notice.textContent === text) notice.textContent = ''; }, 3000);
   }
   controls.append(action('Play next', () => add(true)), action('+ Queue', () => add(false)));
+  if (service === 'jellyfin') {
+    const restart = action('Start over', () => playJellyfin(item, 0).catch(error => message(error.message)));
+    restart.hidden = !item.resumeAt;
+    restart.className = 'start-over';
+    controls.append(restart);
+  }
   wrap.append(card, controls);
   return wrap;
 }
@@ -608,10 +614,8 @@ function renderQueue() {
 async function playQueued(entry = listening.queue[0]) {
   if (!entry || !listening.queue.includes(entry)) return;
   // A failed lookup must leave the entry available for another attempt.
-  const start = entry.service === 'youtube' ? playYouTube(entry.item)
-    : playJellyfin(entry.item, entry.item.resumeAt || 0);
-  pendingQueue = { request: playbackRequest, entry };
-  return start;
+  return entry.service === 'youtube' ? playYouTube(entry.item, {}, entry)
+    : playJellyfin(entry.item, entry.item.resumeAt || 0, undefined, entry);
 }
 
 async function finishSelection() {
@@ -619,6 +623,7 @@ async function finishSelection() {
   const episode = jellyfinItem;
   const session = youtube.session;
   if (!session && !episode) return;
+  const cleanup = episode ? releaseJellyfin(true).catch(() => {}) : undefined;
   if (session) {
     listening.record(session.item, 0, true);
     renderHistory();
@@ -629,7 +634,7 @@ async function finishSelection() {
     if (request === playbackRequest) setTheaterMode(false);
     return;
   }
-  await releaseJellyfin().catch(() => {});
+  await cleanup;
   if (request !== playbackRequest || !player.ended || !listening.autoplay || episode?.type !== 'Episode') return;
   const check = nextEpisodeCheck = new AbortController();
   message('Checking for the next episode…');
@@ -685,6 +690,8 @@ function renderYouTubeCards(items, view) {
     button.className = 'yt-card';
     const thumbnail = document.createElement('span');
     thumbnail.className = 'yt-thumbnail';
+    thumbnail.dataset.initial = Array.from(item.title?.trim() || '▶')[0].toUpperCase();
+    thumbnail.dataset.shade = item.id.charCodeAt(item.id.length - 1) % 5;
     const image = document.createElement('img');
     const base = 'https://i.ytimg.com/vi/' + encodeURIComponent(item.id);
     image.sizes = '(max-width: 490px) 92vw, (max-width: 740px) 46vw, (max-width: 1120px) 30vw, 23vw';
@@ -706,19 +713,12 @@ function renderYouTubeCards(items, view) {
     title.textContent = item.title;
     title.dir = 'auto';
     button.append(thumbnail, title);
-    if (item.uploader) {
+    if (item.uploader || item.metadata) {
       const channel = document.createElement('span');
       channel.className = 'yt-channel';
-      channel.textContent = item.uploader;
+      channel.textContent = [item.uploader, item.metadata].filter(Boolean).join(' · ');
       channel.dir = 'auto';
       button.append(channel);
-    }
-    if (item.metadata) {
-      const metadata = document.createElement('span');
-      metadata.className = 'yt-metadata';
-      metadata.textContent = item.metadata;
-      metadata.dir = 'auto';
-      button.append(metadata);
     }
     button.onclick = () => playYouTube(item).catch(error => {
       const status = $('#yt-library-status');
@@ -767,7 +767,8 @@ async function checkCaptureCapability() {
     if (!captureAvailable && qualitySelect.value === '720p15') qualitySelect.value = '720p30';
     if (data.signedInYoutube && !signedInYoutube) {
       signedInYoutube = true;
-      $('#yt-account').hidden = false;
+      feeds.hidden = false;
+      updateFeeds();
       $('#yt-account-name').hidden = false;
       $('#yt-account-setting').hidden = false;
       if (!libraryView) {
@@ -827,6 +828,7 @@ const youtube = new YouTubePlayback({
 captureCapability = checkCaptureCapability();
 
 $('#playback-check').onclick = async () => {
+  settings.close();
   rememberBeforeSwitch();
   const request = ++playbackRequest;
   try {
@@ -845,11 +847,12 @@ $('#playback-check').onclick = async () => {
   }
 };
 
-async function playYouTube(item, options = {}) {
+async function playYouTube(item, options = {}, queued) {
   rememberBeforeSwitch();
   savedAt = -Infinity;
   requireBrowserPlayback(window);
   ++playbackRequest;
+  if (queued) pendingQueue = { request: playbackRequest, entry: queued };
   $('#title').textContent = item.title;
   const previousRelease = leaveJellyfin();
   setTheaterMode(true);
@@ -866,7 +869,7 @@ lowerQualityButton.onclick = async () => {
   const position = player.position;
   try {
     if (jellyfinItem) {
-      await playJellyfin(jellyfinItem, position, { ...jellyfinResume, bandwidthSaver: true });
+      await playJellyfin(jellyfinItem, position, { ...jellyfinResume, automatic: false, bandwidthSaver: true });
     } else if (youtube.mode === 'direct' && youtube.session) {
       await playYouTube(youtube.session.item, { quality: '480p30', position, firefox: false });
     }
@@ -879,7 +882,7 @@ lowerQualityButton.onclick = async () => {
 $('#play-firefox').onclick = () => {
   const item = youtube.session?.item;
   const position = youtube.session?.started ? player.position : (youtube.session?.position ?? 0);
-  if (item) playYouTube(item, { firefox: true, position }).catch(error => message(error.message));
+  if (item) playYouTube(item, { firefox: true, position }, pendingQueue?.entry).catch(error => message(error.message));
 };
 for (const [id, action] of [['player-source-back', 'back'], ['player-source-toggle', 'toggle'],
   ['player-source-forward', 'forward']]) {
@@ -896,6 +899,7 @@ document.querySelectorAll('nav button').forEach(button => button.addEventListene
     b.setAttribute('aria-pressed', String(b === button));
   });
   for (const id of ['jellyfin', 'youtube']) $('#' + id).hidden = id !== source;
+  updateSearch();
   if (source === 'youtube') {
     catalogueRequest?.abort();
     catalogueRequest = undefined;
@@ -915,13 +919,15 @@ $('#login').addEventListener('submit', async event => {
   const hint = $('#jf-signin-hint');
   submit.disabled = true;
   $('#quick-connect').disabled = true;
+  quickConnectLookup?.abort();
   ++quickConnectRequest;
+  $('#quick-cancel').hidden = true;
   $('#quick-connect-status').hidden = true;
   hint.textContent = 'Signing in…';
   try {
-    await jellyfinPost('login', { username: data.get('username'), password: data.get('password') });
+    const result = await jellyfinPost('login', { username: data.get('username'), password: data.get('password') });
     form.reset();
-    showAuth(true);
+    showAuth(result.user || true);
   } catch (error) {
     form.elements.password.value = '';
     hint.textContent = error.message;
@@ -931,7 +937,15 @@ $('#login').addEventListener('submit', async event => {
     $('#quick-connect').disabled = false;
   }
 });
-let quickConnectRequest = 0;
+let quickConnectRequest = 0, quickConnectLookup;
+$('#quick-cancel').onclick = () => {
+  quickConnectLookup?.abort();
+  ++quickConnectRequest;
+  $('#quick-connect-status').hidden = true;
+  $('#quick-connect-status').textContent = '';
+  $('#quick-connect').textContent = 'Quick Connect';
+  $('#quick-cancel').hidden = true;
+};
 function jellyfinPost(path, body, options = {}) {
   return api('/api/jellyfin/' + path, {
     ...options, method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -939,27 +953,30 @@ function jellyfinPost(path, body, options = {}) {
 }
 
 $('#quick-connect').onclick = async () => {
+  quickConnectLookup?.abort();
+  const { signal } = quickConnectLookup = new AbortController();
   const request = ++quickConnectRequest;
   const status = $('#quick-connect-status');
   const button = $('#quick-connect');
   button.textContent = 'Get a new code';
+  $('#quick-cancel').hidden = false;
   status.hidden = false;
   status.textContent = 'Requesting a code…';
   try {
-    const challenge = await jellyfinPost('quick-connect/start', {});
+    const challenge = await jellyfinPost('quick-connect/start', {}, { signal });
     if (request !== quickConnectRequest) return;
     status.textContent = `Enter code ${challenge.code} in Settings → Quick Connect on a device already signed in to Jellyfin.`;
     const deadline = Date.now() + challenge.expiresIn * 1000;
     while (request === quickConnectRequest && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 2500));
       if (request !== quickConnectRequest) return;
-      const result = await jellyfinPost('quick-connect/poll', { handle: challenge.handle });
+      const result = await jellyfinPost('quick-connect/poll', { handle: challenge.handle }, { signal });
       if (request !== quickConnectRequest) return;
       if (result.user) {
         status.hidden = true;
         status.textContent = '';
         button.textContent = 'Quick Connect';
-        showAuth(true);
+        showAuth(result.user || true);
         return;
       }
     }
@@ -1002,7 +1019,7 @@ movieZoom.onchange = () => {
   showTheaterToolbar();
 };
 
-async function playJellyfin(item, startAt = 0, resume) {
+async function playJellyfin(item, startAt = 0, resume, queued) {
   rememberBeforeSwitch();
   requireBrowserPlayback(window);
   const zoom = jellyfinItem?.id === item.id ? movieZoom.value : '1';
@@ -1016,12 +1033,16 @@ async function playJellyfin(item, startAt = 0, resume) {
   jellyfinRetryPosition = startAt;
   setTheaterMode(true);
   const request = ++playbackRequest;
+  if (queued) pendingQueue = { request, entry: queued };
   const controller = jellyfinLookup = new AbortController();
   const started = performance.now();
-  let bandwidthSaver = resume?.bandwidthSaver ?? (qualitySelect.value === '480p30');
+  const automatic = resume?.automatic ?? (jellyfinQuality.value === 'auto');
+  let bandwidthSaver = resume?.bandwidthSaver ?? initialSaver(jellyfinQuality.value, qualitySelect.value, navigator.connection);
   let reducedOnStall = resume?.reducedOnStall ?? false;
+  let saverUnavailable = resume?.saverUnavailable ?? false;
   let alternateTried = false;
   let renewed = false;
+  let choices = resume ?? {};
   let attempts = 0;
   let phase = '';
   $('#title').textContent = item.name;
@@ -1061,6 +1082,8 @@ async function playJellyfin(item, startAt = 0, resume) {
       await releaseJellyfinGrant();
       if (request !== playbackRequest) return;
       const query = new URLSearchParams({ source });
+      if (choices.audioIndex != null) query.set('audio', choices.audioIndex);
+      else if (tracks.language) query.set('language', tracks.language);
       if (conversion) query.set('conversion', conversion);
       if (bandwidthSaver) query.set('quality', '480');
       const media = await api('/api/jellyfin/playback/' + encodeURIComponent(item.id) + '?' + query, {
@@ -1076,27 +1099,33 @@ async function playJellyfin(item, startAt = 0, resume) {
         position = 0;
         jellyfinRetryPosition = 0;
       }
-      jellyfinResume = {
-        bandwidthSaver, reducedOnStall, conversion, source: media.sourceIndex,
+      jellyfinResume = choices = {
+        audioIndex: media.audioIndex ?? choices.audioIndex, subtitleIndex: choices.subtitleIndex, delay: choices.delay,
+        automatic, bandwidthSaver, reducedOnStall, saverUnavailable, conversion, source: media.sourceIndex,
         alternateSource: media.nextSource ?? alternateSource,
       };
+      tracks.attach(media, jellyfinResume);
+      watchSync.attach(media.grant, item, media.duration);
       let played = false;
-      const canReduceQuality = !bandwidthSaver &&
+      const canReduceQuality = !bandwidthSaver && !saverUnavailable &&
         (media.serverTranscoding || media.sourceHeight > 480 || media.sourceBitrate > 2_100_000);
       begin(item.name, media.streamUrl, {
         startup: { selectedAt: started, lookupMs: performance.now() - started,
           route: media.serverTranscoding ? 'Jellyfin · converted' : 'Jellyfin · direct' },
         duration: media.duration, startAt: position, startupMs: 75_000, preserveAudioOnError: true,
         adaptOnLateFrames: canReduceQuality,
-        fetchFn: fetchJellyfinMedia,
+        fetchFn: fetchJellyfinMedia, audioOrdinal: media.audioOrdinal, onCaptionTime: tracks.render,
+        monitorDelivery: automatic && canReduceQuality && media.streamUrl.includes('.m3u8') ? monitorDelivery : undefined,
         onPlaybackStage(stage) {
           if (request !== playbackRequest) return;
           if (stage === 'playing') {
             const wasPlaying = played;
             played = true;
             clearJellyfinElapsed();
-            message(wasPlaying ? '' : reducedOnStall ? 'Playing · 480p bandwidth saver' :
-              'Playing · ' + (media.serverTranscoding ? 'Jellyfin converted stream' : 'Jellyfin direct stream'));
+            const route = media.serverTranscoding ? 'Jellyfin converted stream' : 'Jellyfin direct stream';
+            const quality = saverUnavailable ? '480p unavailable · using preferred quality' :
+              automatic && bandwidthSaver ? 'Auto selected 480p' : reducedOnStall ? '480p bandwidth saver' : route;
+            message(wasPlaying ? '' : 'Playing · ' + quality);
           } else {
             wait({
               opening: media.serverTranscoding ? 'Waiting for Jellyfin to prepare the stream' : 'Waiting for stream data',
@@ -1117,6 +1146,7 @@ async function playJellyfin(item, startAt = 0, resume) {
             return true;
           }
           if (error.code === 'PLAYBACK_MEDIA_STALLED' && played && canReduceQuality && attempts < 4) {
+            if (automatic && !document.hidden) rememberWeakConnection();
             bandwidthSaver = reducedOnStall = true;
             const position = player.position;
             wait('Switching Jellyfin to 480p bandwidth saver');
@@ -1153,6 +1183,14 @@ async function playJellyfin(item, startAt = 0, resume) {
     } catch (error) {
       if (request !== playbackRequest || controller.signal.aborted) return;
       clearJellyfinElapsed();
+      // Some servers cannot transcode to the lower profile. Auto gets one
+      // attempt at preferred quality without entering a downgrade loop.
+      if (automatic && bandwidthSaver && !saverUnavailable && error.status === 415 && attempts < 4) {
+        saverUnavailable = true;
+        bandwidthSaver = reducedOnStall = false;
+        wait('Trying preferred quality');
+        return open(conversion, source, alternateSource, position);
+      }
       if (attempts < 4 && tryAnother(alternateSource)) return;
       player.discardPreparedAudio();
       message(phase + ' · ' + error.message);
@@ -1162,6 +1200,7 @@ async function playJellyfin(item, startAt = 0, resume) {
     function tryAnother(nextSource) {
       if (alternateTried || !Number.isInteger(nextSource)) return false;
       alternateTried = true;
+      choices = {};
       void open(undefined, nextSource, null, position);
       return true;
     }
@@ -1181,15 +1220,18 @@ function cancelJellyfinWait() {
   clearJellyfinElapsed();
 }
 
-function releaseJellyfinGrant(grant) {
-  if (grant) unreleasedJellyfinGrants.add(grant);
+function releaseJellyfinGrant(grant, progress) {
+  if (grant) unreleasedJellyfinGrants.set(grant, progress);
   if (jellyfinRelease) return jellyfinRelease;
   if (!unreleasedJellyfinGrants.size) return Promise.resolve();
   jellyfinRelease = (async () => {
     try {
-      for (const pendingGrant of unreleasedJellyfinGrants) {
+      for (const [pendingGrant, progress] of unreleasedJellyfinGrants) {
         try {
-          await jellyfinPost('release', { grant: pendingGrant }, { keepalive: true, signal: AbortSignal.timeout(15_000) });
+          const result = await jellyfinPost('release', { grant: pendingGrant, ...progress }, {
+            keepalive: true, signal: AbortSignal.timeout(15_000),
+          });
+          watchSync.confirm(progress, result);
         } catch (error) {
           // Revoking the Jellyfin sign-in also revokes all of its stream grants.
           if (error.status !== 401 || error.message !== 'Sign in to Jellyfin.') throw error;
@@ -1203,13 +1245,15 @@ function releaseJellyfinGrant(grant) {
   return jellyfinRelease;
 }
 
-function releaseJellyfin() {
+function releaseJellyfin(ended = false) {
   const grant = jellyfinGrant;
+  if (grant) tracks.release();
   jellyfinGrant = undefined;
-  return releaseJellyfinGrant(grant);
+  return releaseJellyfinGrant(grant, grant ? watchSync.release(ended) : undefined);
 }
 
 function leaveJellyfin() {
+  tracks.clear();
   movieZoom.hidden = true;
   movieZoom.value = '1';
   applyMovieZoom();
@@ -1265,7 +1309,15 @@ document.addEventListener('visibilitychange', () => {
     saveProgress(true);
     suspendBrowsing();
     if (!backgroundPlayback.checked) suspendBackgroundPlayback();
-  } else resumeVisibleBrowsing();
+    else {
+      player.wakeAudioScheduler?.();
+      if (player.playing && jellyfinGrant) watchSync.tick(player.position, true);
+    }
+  } else {
+    player.syncOnDemandTime();
+    if (jellyfinItem) tracks.render(player.position);
+    resumeVisibleBrowsing();
+  }
 });
 window.addEventListener('pagehide', () => {
   rememberBeforeSwitch();
@@ -1307,17 +1359,6 @@ function addJellyfinCards(grid, items, path) {
       artwork.append(image);
       loadNearbyArtwork(image, () => { image.src = '/api/jellyfin/poster/' + encodeURIComponent(item.id); });
     }
-    const resumeAt = item.resumeAt > 0 && item.resumeAt < item.duration ? item.resumeAt : 0;
-    if (resumeAt) {
-      const progress = document.createElement('progress');
-      progress.max = item.duration;
-      progress.value = resumeAt;
-      const position = document.createElement('span');
-      position.className = 'resume-position';
-      position.textContent = '▶ ' + fmt(resumeAt);
-      artwork.append(position, progress);
-      card.title = 'Resume ' + item.name + ' at ' + fmt(resumeAt);
-    }
     card.append(label);
     let episode = '';
     if (Number.isInteger(item.episode)) {
@@ -1330,13 +1371,37 @@ function addJellyfinCards(grid, items, path) {
       meta.textContent = detail;
       card.append(meta);
     }
-    if (resumeAt) {
-      card.setAttribute('aria-label', [item.name, detail, 'Resume at ' + fmt(resumeAt)].filter(Boolean).join(' · '));
+    if (item.folder) {
+      card.onclick = () => browseJellyfin([...path, item]);
+      grid.append(card);
+      continue;
     }
-    card.onclick = () => item.folder ? browseJellyfin([...path, item]) : playJellyfin(item, resumeAt).catch(error => {
+    const wrap = withQueueActions(card, 'jellyfin', item);
+    const update = (id, position, duration) => {
+      if (id !== item.id) return;
+      item.duration = duration;
+      item.resumeAt = position >= 1 && position < duration ? position : 0;
+      wrap.querySelector('.start-over').hidden = !item.resumeAt;
+      artwork.querySelectorAll('.resume-position, progress').forEach(element => element.remove());
+      card.removeAttribute('aria-label');
+      card.removeAttribute('title');
+      if (!item.resumeAt) return;
+      const progress = document.createElement('progress');
+      progress.max = duration;
+      progress.value = position;
+      const badge = document.createElement('span');
+      badge.className = 'resume-position';
+      badge.textContent = '▶ ' + fmt(position);
+      artwork.append(badge, progress);
+      card.title = 'Resume ' + item.name + ' at ' + fmt(position);
+      card.setAttribute('aria-label', [item.name, detail, 'Resume at ' + fmt(position)].filter(Boolean).join(' · '));
+    };
+    resumeCards.set(card, update);
+    update(item.id, item.resumeAt, item.duration);
+    card.onclick = () => playJellyfin(item, item.resumeAt).catch(error => {
       $('#jf-status').textContent = error.message;
     });
-    grid.append(item.folder ? card : withQueueActions(card, 'jellyfin', item));
+    grid.append(wrap);
   }
 }
 
@@ -1376,7 +1441,7 @@ async function browseJellyfin(path, start = 0, search = '', restore = undefined)
   try {
     const route = search ? 'search?' + new URLSearchParams({ q: search, start }) :
       'catalogue' + (parent ? '?' + new URLSearchParams({ parent: parent.id, start }) : '?shelf=libraries');
-    const data = restore ?? await api('/api/jellyfin/' + route, { signal: request.signal });
+    const data = restore ?? await api('/api/jellyfin/' + route + watchSync.query, { signal: request.signal });
     if (request.signal.aborted) return;
     catalogueLoaded = true;
     if (data.libraries) {
@@ -1386,32 +1451,32 @@ async function browseJellyfin(path, start = 0, search = '', restore = undefined)
       if (data.shelf === 'libraries') {
         status.textContent = data.libraries.length ? '' : 'Loading recommendations…';
         content.setAttribute('aria-busy', 'false');
-        // Render each optional shelf when ready, keeping the order stable.
+        // Start optional shelf requests together, after rendering libraries.
         const collections = data.libraries.find(item => item.collections);
-        const shelves = collections ? ['resume', 'collections', 'latest'] : ['resume', 'latest'];
-        await Promise.all(shelves.map(async shelf => {
-          const slot = document.createElement('div');
-          content.append(slot);
-          try {
-            const categories = shelf === 'collections';
-            const query = categories ? 'parent=' + encodeURIComponent(collections.id) : 'shelf=' + shelf;
-            const result = await api('/api/jellyfin/catalogue?' + query, { signal: request.signal });
-            if (request.signal.aborted || catalogueRequest !== request) return;
-            const resume = shelf === 'resume';
-            const items = resume ? result.continuing : result.items;
-            if (categories && items?.length) {
-              const order = new Map([['Still Running', 0], ['Classics', 1]]);
-              items.sort((a, b) => (order.get(a.name) ?? 2) - (order.get(b.name) ?? 2));
-            }
-            if (items?.length) {
-              slot.replaceWith(categories
-                ? jellyfinShelf('Browse collections', items, [collections], 'jf-libraries')
-                : jellyfinShelf(resume ? 'Continue watching' : 'Recently added', items, [],
-                  resume ? 'jf-continuing' : ''));
-              status.textContent = '';
-            } else slot.remove();
-          } catch { slot.remove(); }
-        }));
+        const shelves = collections ? ['collections', 'resume', 'latest'] : ['resume', 'latest'];
+        const loads = shelves.map(shelf => {
+          const query = shelf === 'collections' ? 'parent=' + encodeURIComponent(collections.id) : 'shelf=' + shelf;
+          return api('/api/jellyfin/catalogue?' + query + watchSync.query, {
+            signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
+          }).catch(() => null);
+        });
+        // Commit in order so late results never move a button under a finger.
+        for (const [index, shelf] of shelves.entries()) {
+          const result = await loads[index];
+          if (request.signal.aborted || catalogueRequest !== request) return;
+          const resume = shelf === 'resume';
+          const items = resume ? result?.continuing : result?.items;
+          if (!items?.length) continue;
+          const categories = shelf === 'collections';
+          if (categories) {
+            const order = new Map([['Still Running', 0], ['Classics', 1]]);
+            items.sort((a, b) => (order.get(a.name) ?? 2) - (order.get(b.name) ?? 2));
+          }
+          content.append(categories
+            ? jellyfinShelf('Browse collections', items, [collections], 'jf-libraries')
+            : jellyfinShelf(resume ? 'Continue watching' : 'Recently added', items, [], resume ? 'jf-continuing' : ''));
+          status.textContent = '';
+        }
         if (!request.signal.aborted && catalogueRequest === request && !content.childElementCount) {
           status.textContent = 'Nothing to show here.';
         }
@@ -1420,7 +1485,7 @@ async function browseJellyfin(path, start = 0, search = '', restore = undefined)
     } else if (search) {
       const items = data.items.map(item => ({
         id: item.Id, name: item.Name, type: item.Type, episode: item.IndexNumber,
-        folder: item.Type === 'Series',
+        folder: item.Type === 'Series', resumeAt: item.resumeAt, duration: item.duration,
         year: item.ProductionYear, image: item.image, series: item.SeriesName, season: item.ParentIndexNumber,
       }));
       if (start) addJellyfinCards(content.querySelector('.jf-grid'), items, []);
@@ -1591,11 +1656,11 @@ $('#toggle').onclick = async () => {
   }
   if (jellyfinItem && !jellyfinGrant) {
     const position = player.url ? player.position : jellyfinRetryPosition;
-    return player.ended ? playJellyfin(jellyfinItem) : playJellyfin(jellyfinItem, position, jellyfinResume);
+    return player.ended ? playJellyfin(jellyfinItem) : playJellyfin(jellyfinItem, position, jellyfinResume, pendingQueue?.entry);
   }
   if (youtube.mode === 'failed' && youtube.session) {
     const { item, firefox, quality, position } = youtube.session;
-    return playYouTube(item, { firefox, quality, position }).catch(error => message(error.message));
+    return playYouTube(item, { firefox, quality, position }, pendingQueue?.entry).catch(error => message(error.message));
   }
   if (!player.url) {
     message('Select a video to begin.');
@@ -1670,7 +1735,7 @@ function seekTo(seconds) {
   cancelJump();
   if (jellyfinWaitTimer || seekControl.disabled || !(player.duration > 0)) return;
   const position = Math.max(0, Math.min(player.duration, seconds));
-  if (jellyfinItem && !jellyfinGrant && !player.paused && position < player.duration) void playJellyfin(jellyfinItem, position, jellyfinResume);
+  if (jellyfinItem && !jellyfinGrant && !player.paused && position < player.duration) void playJellyfin(jellyfinItem, position, jellyfinResume, pendingQueue?.entry);
   else void player.seek(position);
   showTheaterToolbar();
 }
@@ -1683,7 +1748,7 @@ function cancelJump() {
 
 function jumpBy(delta) {
   if (seekControl.disabled || scrubbing) return;
-  if (youtube.mode !== 'direct' || !player.playing) return seekTo(player.position + delta);
+  if ((!jellyfinItem && youtube.mode !== 'direct') || !player.playing) return seekTo(player.position + delta);
   // A running seek reopens the decoder. Preview the whole burst before opening once.
   const origin = pendingJump?.origin ?? player.position;
   const target = Math.max(0, Math.min(player.duration, (pendingJump?.target ?? origin) + delta));
@@ -1715,10 +1780,15 @@ function showTheaterToolbar() {
 function setTheaterMode(enabled) {
   if (theaterPanel.classList.contains('theater') === enabled) return;
   lastVideoTap = undefined;
-  if (enabled) theaterReturnFocus = document.activeElement;
+  if (enabled) {
+    settings.close();
+    const origin = queuePanel.open ? queuePanel : historyPanel.open ? historyPanel : null;
+    theaterReturnFocus = origin?.querySelector('summary') ?? document.activeElement;
+    queuePanel.open = historyPanel.open = false;
+  } else trackPanel.close();
   theaterPanel.classList.toggle('theater', enabled);
   document.body.classList.toggle('theater-open', enabled);
-  for (const element of document.querySelectorAll('.topbar, .library-panel, .playback-preference, footer')) {
+  for (const element of document.querySelectorAll('.topbar, .library-panel, .playback-preference, #play-queue, footer')) {
     element.inert = enabled;
   }
   syncArtworkActivity();
@@ -1728,14 +1798,16 @@ function setTheaterMode(enabled) {
   if (enabled) $('#theater').focus({ preventScroll: true });
   else {
     diagnosticsPanel.open = false;
-    theaterReturnFocus?.focus({ preventScroll: true });
+    const target = theaterReturnFocus?.isConnected && theaterReturnFocus.getClientRects().length
+      ? theaterReturnFocus : $('nav button.active');
+    target?.focus({ preventScroll: true });
   }
 }
 
 videoScreen.addEventListener('click', event => {
   if (!theaterPanel.classList.contains('theater')) return;
   showTheaterToolbar();
-  if (youtube.mode !== 'direct' || seekControl.disabled || !event.detail) return;
+  if ((!jellyfinItem && youtube.mode !== 'direct') || seekControl.disabled || !event.detail) return;
   const bounds = videoScreen.getBoundingClientRect();
   const x = (event.clientX - bounds.left) / bounds.width;
   const side = x < 0.35 ? -1 : x > 0.65 ? 1 : 0;
@@ -1755,7 +1827,11 @@ theaterPanel.addEventListener('pointermove', event => {
 $('.player-toolbar').addEventListener('pointerdown', showTheaterToolbar);
 $('#theater').onclick = () => setTheaterMode(!theaterPanel.classList.contains('theater'));
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') setTheaterMode(false);
+  if (trackPanel.open || settings.open) return;
+  if (event.key === 'Escape') {
+    queuePanel.open = historyPanel.open = false;
+    setTheaterMode(false);
+  }
   if (!theaterPanel.classList.contains('theater') || event.defaultPrevented ||
       event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
       event.target.closest('input, textarea, select, [contenteditable]')) return;

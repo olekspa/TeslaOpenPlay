@@ -59,7 +59,7 @@ function register(play, target) {
 }
 
 export function createJellyfinHls(base, itemId, key, value, {
-  deviceId, playSessionId, quality = jellyfinQuality.preferred, encodeVideo = false,
+  deviceId, playSessionId, audioIndex, quality = jellyfinQuality.preferred, encodeVideo = false,
 } = {}) {
   const server = new URL(base.endsWith('/') ? base : base + '/');
   const scope = { root: server.pathname, itemId: canonicalId(itemId) };
@@ -75,6 +75,7 @@ export function createJellyfinHls(base, itemId, key, value, {
     EnableSubtitlesInManifest: 'false',
   });
   const identity = {};
+  if (Number.isInteger(audioIndex)) identity.AudioStreamIndex = audioIndex;
   if (deviceId) identity.DeviceId = deviceId;
   if (!sessionIdPattern.test(playSessionId ?? '')) {
     playSessionId = [...master.searchParams].find(([key]) => key.toLowerCase() === 'playsessionid')?.[1];

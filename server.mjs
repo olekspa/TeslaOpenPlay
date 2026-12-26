@@ -1,3 +1,4 @@
+import { playbackTracks, readSubtitles, reportProgress, validPosition } from './jellyfin-playback.mjs';
 import { searchYouTube, getYouTubeStreams, getSponsors, proxyYouTube } from './youtube.mjs';
 import { createJellyfinHls, jellyfinHlsRoute, jellyfinQuality, rewriteJellyfinPlaylist } from './jellyfin-hls.mjs';
 import { hashSessionId, openSessionStore } from './jellyfin-sessions.mjs';
@@ -193,6 +194,9 @@ async function releaseMedia(session, key) {
   const grant = session.media.get(key);
   if (!grant) return;
   if (grant.release) return grant.release;
+  if (grant.lastPosition !== undefined && !grant.stopping) {
+    void reportProgress(jellyfinBase, authHeader(session), session, grant, grant.lastPosition, true);
+  }
   grant.controller.abort();
   if (!grant.started) {
     session.media.delete(key);
@@ -270,6 +274,7 @@ async function jellyfinCatalogue(req, res, url) {
   const session = sessionFor(req);
   if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
   const user = encodeURIComponent(session.userId);
+  const progress = url.searchParams.get('progress') === '1';
   const controller = new AbortController();
   res.once('close', () => controller.abort());
   const options = { headers: { Authorization: authHeader(session) }, signal: controller.signal };
@@ -286,7 +291,7 @@ async function jellyfinCatalogue(req, res, url) {
       shelf && shelf !== 'libraries' ? {} : requestJson(jellyfinBase + '/UserViews?userId=' + user, options),
       shelf && shelf !== 'latest' ? [] : requestJson(jellyfinBase + '/Items/Latest?' + new URLSearchParams({
         userId: session.userId, includeItemTypes: 'Movie,Episode,Video', limit: '8', groupItems: 'true',
-        enableUserData: 'false', enableImageTypes: 'Primary',
+        enableUserData: String(progress), enableImageTypes: 'Primary',
       }), { ...options, timeout: 4000 }).catch(() => []),
       shelf && shelf !== 'resume' ? null : requestJson(jellyfinBase + '/UserItems/Resume?' + new URLSearchParams({
         userId: session.userId, mediaTypes: 'Video', includeItemTypes: 'Movie,Episode,Video',
@@ -297,7 +302,7 @@ async function jellyfinCatalogue(req, res, url) {
     const libraries = catalogueCards(session, (views.Items || []).filter(item =>
       [undefined, null, '', 'movies', 'tvshows', 'homevideos', 'boxsets', 'mixed'].includes(item.CollectionType)));
     const continuing = catalogueCards(session, resume?.Items, true).filter(card => card.resumeAt);
-    return send(res, 200, { libraries, continuing, items: catalogueCards(session, latest), shelf });
+    return send(res, 200, { libraries, continuing, items: catalogueCards(session, latest, progress), shelf });
   }
   if (!jellyfinId.test(parent) || !/^\d{1,7}$/.test(start)) {
     return send(res, 400, { error: 'Invalid Jellyfin catalogue request.' });
@@ -311,13 +316,13 @@ async function jellyfinCatalogue(req, res, url) {
     userId: session.userId, parentId: parent, startIndex: start, limit: String(folder.library === 'boxsets' ? 48 : cataloguePageSize),
     includeItemTypes: folder.library === 'tvshows' ? 'Series' : folder.library === 'boxsets' ? 'BoxSet' : catalogueTypes,
     sortBy: ['Series', 'Season'].includes(folder.type) ? 'IndexNumber,SortName' : 'SortName',
-    sortOrder: 'Ascending', enableUserData: 'false', enableImageTypes: 'Primary',
+    sortOrder: 'Ascending', enableUserData: String(progress), enableImageTypes: 'Primary',
   });
   const data = await requestJson(jellyfinBase + '/Items?' + query, options);
   if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
   const items = data.Items || [];
   const next = Number(start) + items.length;
-  return send(res, 200, { items: catalogueCards(session, items), next: items.length && next < (data.TotalRecordCount ?? 0) ? next : null });
+  return send(res, 200, { items: catalogueCards(session, items, progress), next: items.length && next < (data.TotalRecordCount ?? 0) ? next : null });
 }
 
 async function jellyfinPoster(req, res, id) {
@@ -439,7 +444,8 @@ async function route(req, res) {
     }
     return send(res, 200, { ok: true }, { 'set-cookie': `media_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${cookieSecure ? '; Secure' : ''}` });
   }
-  if (url.pathname === '/api/jellyfin/release' && req.method === 'POST') {
+  if (req.method === 'POST' && /^\/api\/jellyfin\/(release|progress|subtitles)$/.test(url.pathname)) {
+    const action = url.pathname.split('/').at(-1);
     const session = sessionFor(req);
     if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
     let body;
@@ -447,9 +453,32 @@ async function route(req, res) {
     if (typeof body?.grant !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(body.grant)) {
       return send(res, 400, { error: 'Invalid playback grant.' });
     }
+    const grant = session.media.get(body.grant);
+    const active = grant && !grant.controller.signal.aborted && !session.revoked;
+    if (!active && action !== 'release') return send(res, 404, { error: 'Playback is no longer active.' });
+    if (action === 'subtitles') {
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      try {
+        const vtt = await readSubtitles(jellyfinBase, authHeader(session), grant, body.index, controller.signal);
+        if (vtt === null) return send(res, 400, { error: 'Choose a text subtitle track for this video.' });
+        return send(res, 200, { vtt });
+      } catch {
+        return send(res, 502, { error: 'Jellyfin could not deliver this subtitle track.' });
+      }
+    }
+    const canSync = active && body.userId === session.userId && validPosition(grant, body.position);
+    if (action === 'progress') {
+      if (!canSync) return send(res, 400, { error: 'Invalid playback position or account.' });
+      const synced = await reportProgress(jellyfinBase, authHeader(session), session, grant, body.position);
+      return send(res, 200, { synced });
+    }
+    // Never hold an encoder open waiting for watch history.
+    const reporting = canSync && reportProgress(jellyfinBase, authHeader(session), session, grant, body.position, true);
     try { await releaseMedia(session, body.grant); }
     catch { return send(res, 502, { error: 'Playback stopped locally. Jellyfin encoding cleanup could not be confirmed.' }); }
-    return send(res, 200, { ok: true });
+    const synced = reporting ? await Promise.race([reporting, new Promise(resolve => setTimeout(resolve, 350))]) : undefined;
+    return send(res, 200, { ok: true, synced });
   }
   if (url.pathname === '/api/jellyfin/me') {
     const session = sessionFor(req);
@@ -504,6 +533,7 @@ async function route(req, res) {
   if (url.pathname === '/api/jellyfin/search') {
     const session = sessionFor(req);
     if (!session) return send(res, 401, { error: 'Sign in to Jellyfin.' });
+    const progress = url.searchParams.get('progress') === '1';
     const term = (url.searchParams.get('q') || '').trim();
     if (!term) return send(res, 200, { items: [] });
     if (term.length > 180) return send(res, 400, { error: 'Search is limited to 180 characters.' });
@@ -512,7 +542,7 @@ async function route(req, res) {
     const query = new URLSearchParams({
       userId: session.userId, SearchTerm: term, Recursive: 'true', IncludeItemTypes: 'Movie,Series,Episode',
       EnableImageTypes: 'Primary',
-      StartIndex: start, Limit: '30', EnableUserData: 'false',
+      StartIndex: start, Limit: '30', EnableUserData: String(progress),
     });
     const controller = new AbortController();
     res.once('close', () => controller.abort());
@@ -524,10 +554,10 @@ async function route(req, res) {
     // complete upstream DTO (media sources, provider IDs or server paths).
     const results = data.Items || [];
     const next = Number(start) + results.length;
-    const items = catalogueCards(session, results).map(card => ({
+    const items = catalogueCards(session, results, progress).map(card => ({
       Id: card.id, Name: card.name, Type: card.type, IndexNumber: card.episode,
       ProductionYear: card.year, SeriesName: card.series, ParentIndexNumber: card.season,
-      image: card.image,
+      image: card.image, resumeAt: card.resumeAt, duration: card.duration,
     }));
     return send(res, 200, { items, next: results.length && next < data.TotalRecordCount ? next : null });
   }
@@ -541,6 +571,13 @@ async function route(req, res) {
     if (conversion && !['aac', 'opus'].includes(conversion)) return send(res, 400, { error: 'Invalid Jellyfin conversion.' });
     const firstSource = url.searchParams.get('source') ?? '0';
     if (!/^\d{1,6}$/.test(firstSource)) return send(res, 400, { error: 'Invalid Jellyfin source.' });
+    const audio = url.searchParams.get('audio');
+    const language = url.searchParams.get('language');
+    if ((audio !== null && (!/^\d{1,5}$/.test(audio) || Number(audio) > 65535)) ||
+        (language !== null && !/^[a-z]{3}$/.test(language))) {
+      return send(res, 400, { error: 'Invalid audio track.' });
+    }
+    const requested = audio === null ? undefined : Number(audio);
     const quality = url.searchParams.get('quality');
     if (quality !== null && quality !== '480') return send(res, 400, { error: 'Invalid playback quality.' });
     const bandwidthSaver = quality === '480';
@@ -574,7 +611,7 @@ async function route(req, res) {
     try {
       data = await requestJson(`${jellyfinBase}/Items/${encodeURIComponent(itemId)}/PlaybackInfo?UserId=${encodeURIComponent(session.userId)}`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'Authorization': authHeader(session) },
-        body: JSON.stringify({ DeviceProfile: profile, MaxStreamingBitrate: bitrate, MaxAudioChannels: 2, ...force }),
+        body: JSON.stringify({ DeviceProfile: profile, MaxStreamingBitrate: bitrate, MaxAudioChannels: 2, AudioStreamIndex: requested, ...force }),
         timeout: 65_000, signal: controller.signal, limit: maxPlaybackInfoBytes,
       });
     } catch (error) {
@@ -599,13 +636,17 @@ async function route(req, res) {
     for (let index = Number(firstSource); index < sources.length; index++) {
       const source = sources[index];
       if (!canUse(source)) continue;
-      const direct = canDirect(source);
+      const tracks = playbackTracks(source, requested, language);
+      if (requested !== undefined && tracks.audioIndex === undefined) {
+        return send(res, 400, { error: 'This audio track is no longer available.' });
+      }
+      const direct = canDirect(source) && !(tracks.audioIndex != null && tracks.audioOrdinal == null);
       const remote = source.IsRemote || source.Protocol === 'Http';
       let hls;
       if ((!direct || remote) && source.SupportsTranscoding && source.TranscodingUrl) {
         try {
           hls = createJellyfinHls(jellyfinBase, itemId, key, source.TranscodingUrl, {
-            deviceId: session.deviceId, playSessionId: data.PlaySessionId, quality: limits,
+            deviceId: session.deviceId, playSessionId: data.PlaySessionId, audioIndex: tracks.audioIndex, quality: limits,
             encodeVideo: Boolean(conversion || bandwidthSaver || !fits(source)),
           });
           // Jellyfin needs this identity to stop only this stream's encoder.
@@ -617,6 +658,7 @@ async function route(req, res) {
       if (!hls && !direct) continue;
       const nextSource = sources.findIndex((candidate, slot) => slot > index && canUse(candidate));
       const selection = {
+        ...tracks, audioOrdinal: hls ? undefined : tracks.audioOrdinal,
         itemId, grant: key, sourceIndex: index, nextSource: nextSource < 0 ? null : nextSource,
         duration: Number(source.RunTimeTicks || 0) / 10_000_000,
         sourceHeight: source.MediaStreams?.find(stream => stream.Type === 'Video')?.Height,
@@ -628,7 +670,12 @@ async function route(req, res) {
           return send(res, 503, { error: 'Waiting for Jellyfin to release an earlier stream. Try again.' }, { 'retry-after': '3' });
         }
       }
-      const grant = { controller: new AbortController(), activeReads: 0, idleSince: Date.now() };
+      const grant = {
+        controller: new AbortController(), activeReads: 0, idleSince: Date.now(),
+        itemId: hls?.play.itemId ?? itemId, mediaSourceId: source.Id, duration: selection.duration,
+        playSessionId: hls?.play.playSessionId ?? data.PlaySessionId,
+        subtitleTracks: tracks.subtitleTracks, audioIndex: tracks.audioIndex,
+      };
       if (hls) {
         session.media.set(key, { ...hls.play, ...grant });
         return send(res, 200, { ...selection, streamUrl: hls.streamUrl, serverTranscoding: true });

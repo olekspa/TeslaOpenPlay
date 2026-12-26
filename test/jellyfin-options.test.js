@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import http from 'node:http';
+import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { parseCaptions, captionAt } from '../src/player/captions.js';
+import { DeliveryWindow, initialSaver, segmentDurations } from '../src/player/jellyfin-quality.js';
+import { playbackTracks } from '../jellyfin-playback.mjs';
+
+test('captions handle overlap, end boundaries, reverse seeks, Unicode and literal markup', () => {
+  const cues = parseCaptions('WEBVTT\r\n\r\nNOTE do not display\n00:01.000 --> 00:30.000\nignored\n\n' +
+    'cue-01\n00:00:02.000 --> 00:00:07.000 align:center\n<i>Їжак</i> &amp; світ\n二\n\n' +
+    '00:03.000 --> 00:05.000\n&lt;img&gt;<b>!</b>\n\n00:04.000 --> 00:03.000\nbad\n\n' +
+    '01:01:00.125 --> 01:02:00.000\nسفر');
+  assert.equal(captionAt(cues, 7), '');
+  assert.equal(captionAt(cues, 3660.125), 'سفر');
+  assert.equal(captionAt(cues, 3.5), 'Їжак & світ\n二\n<img>!');
+  assert.equal(captionAt(cues, 5), 'Їжак & світ\n二');
+  assert.equal(captionAt(cues, 1.99), '');
+});
+
+test('Auto uses connection hints only when selected and needs both slow segments and low audio', () => {
+  assert.equal(initialSaver('inherit', '480p30', {}), true);
+  assert.equal(initialSaver('inherit', 'audio', { saveData: true }), false);
+  assert.equal(initialSaver('720p30', '480p30', { downlink: 1 }), false);
+  assert.equal(initialSaver('auto', '720p30', { downlink: 2 }), true);
+  assert.equal(initialSaver('auto', '720p30', { saveData: true }), true);
+  assert.equal(initialSaver('auto', '720p30', {}), false);
+  const entries = segmentDurations('#EXTM3U\n#EXTINF:2.0,\na.m4s\n#EXTINF:4.1,title\n/b.ts\n#EXTINF:5,\nhttps://other.invalid/c.ts',
+    'https://example.test/s/main.m3u8');
+  assert.deepEqual([...entries], [['https://example.test/s/a.m4s', 2000], ['https://example.test/b.ts', 4100]]);
+  const w = new DeliveryWindow();
+  w.record(2000, 2275);
+  assert.equal(w.shouldReduce(0, false, 30), false);
+  w.record(4100, 5200);
+  assert.equal(w.shouldReduce(600, false, 30), true);
+  assert.equal(w.shouldReduce(600, true, 30), false);
+  assert.equal(w.shouldReduce(600, false, 3), false);
+  assert.equal(w.shouldReduce(null, false, 30), false);
+  assert.equal(w.shouldReduce(1900, false, 30), false);
+  w.record(2000, 500);
+  assert.equal(w.shouldReduce(300, false, 30), false);
+});
+
+const streams = [
+  { Type: 'Video', Index: 0, Height: 720, Width: 1280 },
+  { Type: 'Audio', Index: 1, Language: 'en', Channels: 2, Codec: 'aac', Path: 'private' },
+  { Type: 'Subtitle', Index: 2, Language: 'eng', Codec: 'pgssub', IsTextSubtitleStream: false },
+  { Type: 'Subtitle', Index: 3, Language: 'ukr', Codec: 'srt', Title: 'private', DeliveryUrl: 'private' },
+  { Type: 'Audio', Index: 4, Language: 'uk', Codec: 'aac', DisplayTitle: 'private' },
+  { Type: 'Audio', Index: 6, Language: 'fr', IsExternal: true },
+];
+test('direct playback maps the audio ordinal separately from the Jellyfin index', () => {
+  const source = { DefaultAudioStreamIndex: 4, MediaStreams: streams };
+  assert.equal(playbackTracks(source).audioOrdinal, 1);
+  assert.equal(playbackTracks(source, 1, 'ukr').audioOrdinal, 0);
+  assert.equal(playbackTracks(source, undefined, 'fra').audioOrdinal, undefined);
+  assert.equal(playbackTracks(source, 9).audioIndex, undefined);
+});
+
+test('Jellyfin grants isolate tracks, text delivery and ordered watch reports', { timeout: 20_000 }, async t => {
+  const id = 'a'.repeat(32), playSession = 'b'.repeat(32), sourceId = 'video-source';
+  const posts = [], subtitlePaths = [], manifests = [], selections = [];
+  const delaying = Promise.withResolvers(), resume = Promise.withResolvers();
+  let subtitle = 'WEBVTT\n\n00:00.500 --> 00:01.500\nКиїв';
+  let rejectProgress = false;
+  const upstream = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://fixture.invalid');
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const send = data => res.end(JSON.stringify(data));
+    if (url.pathname === '/Users/AuthenticateByName') return send({ AccessToken: 'private', User: { Id: 'account', Name: 'User' } });
+    assert.match(req.headers.authorization, /private/);
+    if (url.pathname.endsWith('/PlaybackInfo')) {
+      const body = JSON.parse(text);
+      selections.push(body.AudioStreamIndex);
+      return send({ PlaySessionId: playSession, MediaSources: [{
+        Id: sourceId, RunTimeTicks: 1200_000_000, SupportsDirectPlay: true, Container: 'mp4', MediaStreams: streams,
+        SupportsTranscoding: true, TranscodingUrl: '/Videos/' + id + '/master.m3u8?audioStreamIndex=1&api_key=private',
+      }] });
+    }
+    if (url.pathname.endsWith('/master.m3u8')) {
+      manifests.push(url);
+      return res.end('#EXTM3U\n#EXTINF:4,\npart.m4s\n#EXT-X-ENDLIST\n');
+    }
+    if (url.pathname === '/Videos/ActiveEncodings') return res.writeHead(204).end();
+    if (url.pathname.includes('/Subtitles/')) {
+      subtitlePaths.push(url.pathname);
+      return res.end(subtitle);
+    }
+    if (url.pathname.startsWith('/Sessions/Playing')) {
+      posts.push([url.pathname, JSON.parse(text)]);
+      if (url.pathname.endsWith('/Progress')) {
+        delaying.resolve();
+        await resume.promise;
+      }
+      return res.writeHead(rejectProgress ? 503 : 204).end();
+    }
+    if (url.pathname === '/Items') {
+      return send({ Items: [{ Id: id, Name: 'Film', Type: 'Movie', UserData: {
+        PlaybackPositionTicks: 555_000_000, Key: 'private' }, RunTimeTicks: 1200_000_000 }] });
+    }
+    res.writeHead(404).end();
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => { resume.resolve(); upstream.closeAllConnections(); upstream.close(); });
+  const socket = http.createServer();
+  socket.listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const port = socket.address().port;
+  await new Promise(resolve => socket.close(resolve));
+  const child = spawn(process.execPath, ['server.mjs', '--api-only'], { env: { ...process.env,
+    HOST: '127.0.0.1', PORT: String(port), OPENPLAY_SESSION_DIRECTORY: '',
+    JELLYFIN_URL: 'http://127.0.0.1:' + upstream.address().port }, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => child.kill());
+  await once(child.stdout, 'data');
+  const base = 'http://127.0.0.1:' + port;
+  const post = (path, data, cookie = '') => fetch(base + '/api/jellyfin/' + path, {
+    method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(data),
+  });
+  const login = async () => (await post('login', { username: 'test', password: 'fixture' })).headers.get('set-cookie').split(';')[0];
+  const cookie = await login(), other = await login();
+  const get = path => fetch(base + path, { headers: { cookie } });
+  const open = options => get('/api/jellyfin/playback/' + id + '?' + options);
+  const search = progress => get('/api/jellyfin/search?q=test' + progress).then(r => r.json());
+  assert.equal((await search('')).items[0].resumeAt, undefined);
+  assert.equal((await search('&progress=1')).items[0].resumeAt, 55.5);
+  assert.doesNotMatch(JSON.stringify(await search('&progress=1')), /private/);
+  assert.equal((await open('audio=-1')).status, 400);
+  assert.equal((await open('audio=2')).status, 400);
+  const direct = await (await open('language=ukr')).json();
+  assert.doesNotMatch(JSON.stringify(direct), /private|video-source|DisplayTitle/);
+  assert.equal(direct.audioIndex, 4);
+  assert.equal(direct.audioOrdinal, 1);
+  assert.equal(direct.bitmapCount, 1);
+  assert.deepEqual(direct.subtitleTracks.map(t => t.index), [3]);
+  const { grant } = direct;
+  const subs = index => post('subtitles', { grant, index }, cookie);
+  assert.equal((await post('subtitles', { grant, index: 3 }, other)).status, 404);
+  assert.equal((await subs(2)).status, 400);
+  assert.equal((await subs('3')).status, 400);
+  assert.equal((await (await subs(3)).json()).vtt, subtitle);
+  assert.deepEqual(subtitlePaths, ['/Videos/' + id + '/' + sourceId + '/Subtitles/3/Stream.vtt']);
+  subtitle = '<html>not text</html>';
+  assert.equal((await subs(3)).status, 502);
+  subtitle = 'WEBVTT\n\n' + 'x'.repeat(2 * 1024 * 1024);
+  assert.equal((await subs(3)).status, 502);
+  await post('release', { grant }, cookie);
+  assert.equal((await subs(3)).status, 404);
+  assert.deepEqual(posts, []);
+
+  const hls = await (await open('audio=4&conversion=aac')).json();
+  assert.equal(selections.at(-1), 4);
+  assert.equal(hls.audioOrdinal, undefined);
+  assert.ok((await get(hls.streamUrl)).ok);
+  assert.equal(manifests[0].searchParams.get('AudioStreamIndex'), '4');
+  assert.equal(manifests[0].searchParams.has('audioStreamIndex'), false);
+  const report = { grant: hls.grant, userId: 'account', position: 5.5 };
+  assert.equal((await post('progress', report)).status, 401);
+  assert.equal((await post('progress', report, other)).status, 404);
+  assert.equal((await post('progress', { ...report, userId: 'wrong' }, cookie)).status, 400);
+  assert.equal((await post('progress', { ...report, position: 121 }, cookie)).status, 400);
+  assert.equal((await (await post('progress', report, cookie)).json()).synced, true);
+  const late = post('progress', { ...report, position: 17 }, cookie);
+  await delaying.promise;
+  const released = await post('release', { ...report, position: 19 }, cookie);
+  assert.ok(released.ok);
+  assert.equal(posts.length, 2);
+  const fresh = await (await open('audio=1')).json();
+  const restarted = post('progress', { ...report, grant: fresh.grant, position: 1 }, cookie);
+  resume.resolve();
+  await Promise.all([late, restarted]);
+  assert.deepEqual(posts.map(([path, body]) => [path, body.PositionTicks]), [
+    ['/Sessions/Playing', 55_000_000], ['/Sessions/Playing/Progress', 170_000_000],
+    ['/Sessions/Playing/Stopped', 190_000_000], ['/Sessions/Playing', 10_000_000],
+  ]);
+  assert.equal(posts[0][1].PlayMethod, 'Transcode');
+  assert.equal(posts[0][1].AudioStreamIndex, 4);
+  assert.equal(posts[0][1].PlaySessionId, playSession);
+  assert.equal(posts[0][1].MediaSourceId, sourceId);
+  assert.equal(posts[0][1].ItemId, id);
+  assert.equal((await post('progress', report, cookie)).status, 404);
+  assert.ok((await post('release', report, cookie)).ok);
+  assert.equal(posts.length, 4);
+  rejectProgress = true;
+  assert.equal((await (await post('progress', { ...report, grant: fresh.grant }, cookie)).json()).synced, false);
+  assert.ok((await post('release', { ...report, grant: fresh.grant }, cookie)).ok);
+})

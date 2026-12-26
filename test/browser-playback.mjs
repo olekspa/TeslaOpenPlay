@@ -1,3 +1,6 @@
+import { checkInterface, checkAutoFallback } from './browser-interface.mjs';
+import { checkJellyfinOptions } from './browser-jellyfin.mjs';
+import { checkControls } from './browser-controls.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, X509Certificate } from 'node:crypto';
@@ -58,6 +61,10 @@ try {
     await checkResumeAndDock(await context.newPage());
     await checkYouTubeRetry(await context.newPage());
     await checkYouTubeJumps(await context.newPage());
+    await checkInterface(await context.newPage(), app);
+    await checkJellyfinOptions(await context.newPage(), app);
+    await checkAutoFallback(await context.newPage(), app);
+    for (const service of ['jellyfin', 'youtube']) await checkControls(await context.newPage(), app, service);
   } finally {
     await context.close();
   }
@@ -469,6 +476,7 @@ async function checkDecoderRecovery(page) {
     };
   });
   await page.goto(app.href);
+  await page.locator('#settings-open').click();
   await page.locator('#playback-quality').selectOption('720p30');
   await page.getByRole('button', { name: 'Run playback check' }).click();
   try {
@@ -604,6 +612,7 @@ async function checkDecoderOverlap(page) {
     await page.locator('#stop').press('Space');
     await page.getByText('Jellyfin cleanup was not confirmed.', { exact: true }).waitFor({ timeout: 8000 });
     const retried = page.waitForResponse(response => response.url().endsWith('/api/jellyfin/release') && response.ok());
+    await page.locator('#settings-open').click();
     await page.getByRole('button', { name: 'Run playback check' }).click();
     await retried;
     await page.waitForFunction(() => document.querySelector('.player-panel').dataset.state === 'playing');
@@ -611,7 +620,9 @@ async function checkDecoderOverlap(page) {
     console.log('Chrome retried Jellyfin cleanup before starting the next playback.');
     await page.setViewportSize({ width: 390, height: 620 });
     await page.goto(app.href);
+    await page.locator('#settings-open').click();
     await page.locator('#playback-quality').selectOption('720p30');
+    await page.locator('#settings [data-close]').click();
     await page.locator('nav [data-tab=jellyfin]').click();
     await card.click();
     const lowerQuality = page.getByRole('button', { name: 'Switch to 480p' });
@@ -647,6 +658,7 @@ async function checkPlayback(page, { quality, width, height }) {
   });
 
   await page.goto(app.href);
+  await page.locator('#settings-open').click();
   await page.locator('#playback-quality').selectOption(quality);
   const resolution = page.locator('#playback-resolution');
   assert.equal(await resolution.isVisible(), false);

@@ -2,7 +2,7 @@
 
 TeslaOpenPlay is a self-hosted, touch-friendly media browser for watching while parked. It brings YouTube search and Jellyfin browsing together in a web app that draws video on a canvas with WebCodecs and supports Web Audio playback.
 
-In the expanded Jellyfin player, tap the picture to show the controls and select **Zoom · Fit**. Try **110%** or **120%** to reduce the black bars on a widescreen movie. Zoom crops the picture evenly around the center, including any subtitles near the edges. Choose **Fit** to restore the full frame. Each new title starts at Fit.
+In the expanded Jellyfin player, tap the picture to show the controls and select **Zoom · Fit**. Try **110%** or **120%** to reduce the black bars on a widescreen movie. Zoom crops the picture evenly around the center. Burned-in text near the edges may be cropped. OpenPlay’s separate text subtitle layer stays within the screen. Choose **Fit** to restore the full frame. Each new title starts at Fit.
 
 ## Run locally
 
@@ -56,21 +56,28 @@ Jellyfin search includes movies and episodes. Use **Load more** to continue the 
 
 This browser stores YouTube queue entries and the last 40 non-live videos with their resume positions. Anyone using the same browser profile on the same site can see them. Clear the queue and history separately, or turn off history to erase saved positions and stop recording them. A failed offline media read waits up to eight seconds for the network before retrying once. A working LAN stream keeps running even if the browser reports being offline.
 
-**Continue watching** reads up to six saved positions from Jellyfin. Pick a card there to resume or pick its regular library or search card to start from the beginning. OpenPlay keeps pause and seek positions in the current player and does not write watch history back to Jellyfin. The library stays available if its optional resume or recently added requests fail.
+**Continue watching** reads up to six saved positions from Jellyfin. Tap the card to resume or **Start over** to begin at zero. With sync off, regular library and search cards start at the beginning. The library stays available if its optional shelves fail.
 
-Use **−10s** and **+10s** in the expanded player, or the left and right arrow keys when the timeline is unfocused. With playback paused you can move to a new position before pressing **Play**. **Back to library** keeps a compact player within reach as you browse. **Expand player** brings back the timeline and diagnostics.
+**Settings → Jellyfin → Sync watch progress with Jellyfin** is off by default for each account in this browser. When enabled, library and search cards also show available resume positions. OpenPlay starts reporting on the first timed frame, updates about every ten seconds and sends the last position when releasing the stream on pause, stop, a title change or page exit. A natural end reports the full duration. Jellyfin applies its own resume and watched thresholds. Progress reports are best effort. Network or server failures can leave another device showing an older position. No offline watch-history journal is stored.
+
+Choose preferred audio and subtitle languages in **Settings → Jellyfin**. In the expanded player, use **Audio & subtitles** to pick a different track, turn subtitles off, change text size, color or background, or adjust timing in 0.1-second steps. Changing audio reopens at the current position. While paused the change waits for Play. OpenPlay displays plain text from Jellyfin’s WebVTT conversion, up to 2 MiB per track. Image subtitles such as PGS, custom ASS positioning and server burn-in controls are unavailable. A missing or failed text track leaves video playback running.
+
+The header keeps source selection, search, **Up next** and **Settings** available while browsing. **On this device** opens local YouTube history. The signed-in **History** feed comes from the server account.
+
+Use **−10s** and **+10s** in the expanded player, or the left and right arrow keys when the timeline is unfocused. For Jellyfin and direct YouTube video you can also double-tap either side of the picture. Rapid taps combine into a single seek. With playback paused you can move to a new position before pressing **Play**. **Back to library** keeps a compact player within reach as you browse. **Expand player** brings back the timeline and diagnostics.
 
 OpenPlay allows two concurrent Jellyfin source lookups and reads up to 12 MiB per lookup. An additional request gets a busy message and can be retried with **Play**. Media ranges and segments for current streams do not use lookup slots. These limits apply to this app only.
 
-Pause releases Jellyfin's stream and any active transcode. Play opens a fresh stream at the current position. Background playback is on by default for YouTube and Jellyfin. Switching tabs keeps audio and playback running including canvas updates while the browser allows them. Turn off Background playback beside the quality selector to pause when hidden. This preference is saved per browser. Closing or leaving the page still releases playback. The browser or operating system can suspend a background tab. For established Firefox capture, OpenPlay requests a stop using the lease for that selection. If a background stop fails and the browser returns, the next selection waits while OpenPlay retries that same lease. The adapter ignores stale leases and still stops an abandoned capture when its media lease expires.
+Pause releases Jellyfin's stream and any active transcode. Play opens a fresh stream at the current position. Background playback is on by default for YouTube and Jellyfin. Switching tabs keeps audio and playback running including canvas updates while the browser allows them. For on-demand Web Audio, the player tries to schedule up to 12 seconds of sound while hidden, then returns to its usual two-second window. This allows for delayed timers without adding a startup wait. Turn off **Settings → Background playback** to pause when hidden. This preference is saved per browser. Closing or leaving the page still releases playback. The browser or operating system can suspend a background tab. For established Firefox capture, OpenPlay requests a stop using the lease for that selection. If a background stop fails and the browser returns, the next selection waits while OpenPlay retries that same lease. The adapter ignores stale leases and still stops an abandoned capture when its media lease expires.
 
 - **YouTube** uses yt-dlp for search and stream negotiation. Direct playback selects compatible media, proxies byte ranges through short-lived same-origin URLs, and can use SponsorBlock as a source of skip intervals. Upstream restrictions can prevent playback for individual titles.
 
 Public YouTube search and direct playback each allow one active lookup. The playback limit includes media checks, and disconnecting cancels work tied to that request. The optional Docker extractor requires `flock` and GNU `timeout` inside the container to limit work if the Docker client disconnects.
 
 The direct YouTube selector keeps a distinct 480p alternative when YouTube lists many 720p variants. Among otherwise comparable formats, it prefers estimated bitrates within 4 Mb/s in preferred mode or 2.1 Mb/s in bandwidth saver. These figures guide selection because YouTube bitrate metadata is approximate and some titles only offer higher-bitrate compatible formats.
+- **Settings → Jellyfin → Video quality** follows the shared playback quality by default. Choose **Auto** to use connection hints and a two-minute per-tab memory of congestion. During foreground HLS playback, two slow segment transfers with less than 1.15 seconds of scheduled audio can trigger an early 480p restart. Audio and video may pause briefly during this transition. If the server rejects the lower profile as unsupported, Auto tries preferred quality once. New selections can try 720p again after the cooldown. A manual Jellyfin setting overrides the shared quality selection.
 - **Auto · YouTube** starts at 480p when the browser reports data saver, a slow mobile connection, or a recent playback stall. Otherwise it starts at 720p preferred. A sustained stall can trigger a 480p restart for prerecorded content. Auto retries higher quality on a later selection after a two-minute cooldown.
-- **Audio only · YouTube on demand** uses a separate AAC track and skips video downloads and Firefox. Live titles and titles without compatible audio cannot use this setting. Both YouTube-specific modes leave Jellyfin at its preferred quality.
+- **Audio only · YouTube on demand** uses a separate AAC track and skips video downloads and Firefox. Live titles and titles without compatible audio cannot use this setting. With the default Jellyfin setting, both YouTube-specific modes leave Jellyfin at preferred quality.
 - **Background playback** keeps the full Firefox reserve (10 seconds on the public Funnel endpoint, 4 seconds elsewhere). With background playback off, a healthy foreground capture lasting over a minute can shorten the next start by two seconds. The two-segment readiness check remains in place. A preview appears before the audio clock starts.
 - **Firefox resume** reopens prerecorded titles using consumed playback time and recent source samples. The estimate can vary around source jumps, sponsor skips and stalls. Live streams return to the live source.
 - **Playback quality** is saved per browser and applies when a stream opens. **720p preferred** seeks a compatible source of at least 480p and asks Jellyfin for up to 1280 × 720 with a 4 Mb/s encoding budget. **480p bandwidth saver** limits direct YouTube to 480p, selects 480p30 for Firefox capture, and asks Jellyfin for up to 854 × 480 with a 2.1 Mb/s encoding budget. Jellyfin can direct-play compatible files within the selected limits. Preferred mode accepts Jellyfin's direct-play decision when source metadata is missing. OpenPlay identifies a lower-resolution YouTube fallback when the preferred formats are unavailable. A low-resolution source can still contain less detail than the capture canvas.
@@ -98,6 +105,15 @@ The playback report also includes media request counts, failed requests and the 
 Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
 
 To run the same browser smoke check as Ubuntu CI, start OpenPlay with the playback-check fixtures and run `npm run test:browser -- http://127.0.0.1:8787` with Google Chrome installed. The check plays both resolutions in the real browser and verifies Web Audio, pause, and the copyable playback diagnostics.
+
+Use a disposable Chrome profile to verify a real tab switch with the local playback fixtures. The Jellyfin and YouTube commands simulate service endpoints while decoding real local HLS. The timer test delays callbacks for four seconds during playback. The capture test uses a growing playlist and a simulated lease. None of these commands needs a live account. Set `CHROME_PATH` to the Chrome executable outside the default Windows installation. Omit `--headless` to test window minimization instead.
+
+```sh
+node test/background-playback.mjs http://127.0.0.1:8787 --headless
+node test/background-playback.mjs http://127.0.0.1:8787 --headless --jellyfin-fixture
+node test/background-playback.mjs http://127.0.0.1:8787 --headless --youtube-fixture --delay-timers
+node test/background-playback.mjs http://127.0.0.1:8787 --headless --capture-fixture
+```
 
 For a longer Firefox recovery test, use an idle, signed-in capture server through loopback or an SSH tunnel. Run `node test/stream-soak.mjs http://127.0.0.1:19879 360 VIDEO_ID "Video title"` with a real YouTube ID and a video longer than the test. This uses the server's shared Firefox and can add to its watch history. A disposable headless Chrome profile supplies one fixed library result, starts real capture, changes tabs, and returns for the last 40 seconds. Set `SOAK_LOCAL_BUILD=1` after building to test a new app shell against the server before deployment. The decoder chunk and CSS must already be available on the server.
 
@@ -147,6 +163,8 @@ Use the primary checkout for media development. Keep the local Windows game prev
 
 Firefox can reuse up to eight successful stream selections for five minutes. Each reuse checks the media tracks and issues new handles. A stale track triggers fresh extraction. After two consecutive lookups where every probe returned HTTP 403, Firefox goes straight to the signed-in page for that title and quality for 45 seconds. Direct client refreshes bypass both reuse and cooldown. The app logs aggregate lookup time, extraction time, probe count and HTTP 403 count. The capture service logs attempts, height and fallback decisions. A retry can mean a usable lower-resolution result or an upstream failure.
 
+Deploy the corresponding gateway changes with any release that enables watch sync or text subtitles. The public and tailnet gateways are managed separately from the media archive. Both need the same-origin JSON POST routes for Jellyfin progress and subtitles.
+
 The release helper targets an existing Linux OpenPlay installation with the user services, loopback app on port 18787 and a working Node runtime. It packages committed media code and a fresh Vite build. It excludes local profiles, game sources, environment files and the checkout's existing dist and public directories.
 
 1. From a clean checkout run `npm ci`, the relevant tests and `python tools/media_release.py build output/media.zip` with an unused path in an existing directory. Record the printed Git revision and SHA-256.
@@ -171,7 +189,7 @@ This target adds two synthetic one-minute clips and uses FFmpeg during the build
 
 For a source installation, run `python tools/build_playback_check.py` after `npm run build` with FFmpeg and the `libx264` encoder available. This adds the clips to `dist/assets`. The next frontend build clears them.
 
-When both clips are installed, **Run playback check** appears next to the quality selector. The check uses the same player and HTTP path as regular playback and needs no media account.
+When both clips are installed, **Run playback check** appears under **Settings**. The check uses the same player and HTTP path as regular playback and needs no media account.
 
 While parked, select **720p preferred** and run the check. Look for a white flash and a short tone together every five seconds, and try Pause, seek, and Replay. Playback diagnostics show first-frame time, canvas size, and late frames. Repeat with **480p bandwidth saver** to compare. The clip checks the browser and network path. Provider negotiation and automatic recovery can be checked separately with a YouTube or Jellyfin stream.
 

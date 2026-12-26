@@ -19,6 +19,14 @@ export function initialReserve(normal, backgroundEnabled, hidden, proven, metric
     metrics.headerWaitMaxMs != null && metrics.headerWaitMaxMs < 500 ? normal - 2 : normal;
 }
 
+// Hidden tabs can lose several seconds of timer delivery while the Web
+// Audio clock keeps running. Only extend on-demand scheduling once hidden.
+// This queues decoded audio without adding delay to playback startup.
+export function audioHorizon(live, hidden, reserve = captureReserve) {
+  if (live) return 4 + reserve;
+  return hidden ? 12 : 2;
+}
+
 export function audioStarved(metrics, now, clock, pending, state) {
   return state === 'running' && pending && metrics.audioEnd != null &&
     clock > metrics.audioEnd + 1 && now - metrics.lastAudioAt > 12000;
@@ -162,8 +170,9 @@ export class CanvasPlayer {
         attempt < (options.live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;
       // Measure only requests made by the decoder, without buffering the
       // response or retaining request URLs, headers, or media contents.
-      const fetchMedia = options.fetchFn || globalThis.fetch;
       const reads = this.reads = new AbortController();
+      const monitor = options.monitorDelivery?.(options.fetchFn, reads.signal);
+      const fetchMedia = monitor?.fetch ?? options.fetchFn ?? globalThis.fetch;
       let waiting = 0;
       const network = delta => {
         waiting += delta;
@@ -197,7 +206,10 @@ export class CanvasPlayer {
         audioInput = new Input({ formats: ALL_FORMATS, source: new UrlSource(options.audioUrl, sourceOptions) });
         this.inputs.push(audioInput);
       }
-      const track = options.browserAudio ? null : await audioInput.getPrimaryAudioTrack();
+      const selectedAudio = Number.isInteger(options.audioOrdinal);
+      const track = options.browserAudio ? null : selectedAudio
+        ? (await audioInput.getAudioTracks())[options.audioOrdinal] : await audioInput.getPrimaryAudioTrack();
+      if (selectedAudio && !track) throw codecError('audio');
       if (options.audioUrl && !options.browserAudio && !track) throw new Error('The separate audio stream has no audio track.');
       if (track && !(await track.canDecode())) throw codecError('audio');
       if (options.audioOnly && !track) throw codecError('audio');
@@ -274,6 +286,7 @@ export class CanvasPlayer {
         const now = performance.now();
         const current = clock();
         const hidden = Boolean(globalThis.document?.hidden);
+        if (hidden) this.syncOnDemandTime();
         // Browser audio is the video clock too. A hidden tab normally skips
         // stall detection, so recover a stopped clock separately. An explicit
         // player pause, navigation or stop always retires this generation.
@@ -314,6 +327,11 @@ export class CanvasPlayer {
           } else {
             this.fail(Object.assign(new Error('Background audio delivery stopped.'), { code: 'PLAYBACK_MEDIA_STALLED' }), generation);
           }
+          return;
+        }
+        if (monitor && metrics.firstFrameMs !== null &&
+            monitor.delivery.shouldReduce(this.getDiagnostics(now).audioAheadMs, hidden, this.duration - this.position)) {
+          this.fail(Object.assign(new Error('Slow media delivery.'), { code: 'PLAYBACK_MEDIA_STALLED' }), generation);
           return;
         }
         const stalled = progress.check(now, current, !hidden);
@@ -391,7 +409,10 @@ export class CanvasPlayer {
             this.onFirstFrame();
           }
         }
-        this.position = time;
+        // Late video frames can arrive after the audio heartbeat advanced
+        // the hidden playhead. Only a new seek may move it backwards.
+        this.position = options.live ? time : Math.max(this.position, time);
+        if (!late) options.onCaptionTime?.(time);
         if (options.adaptOnLateFrames && progress.recordFrame(now, late, !globalThis.document?.hidden)) {
           throw Object.assign(new Error('Video could not keep up with the playback clock.'), {
             code: 'PLAYBACK_MEDIA_STALLED',
@@ -399,7 +420,7 @@ export class CanvasPlayer {
         }
         if (now >= nextTimelineUpdate) {
           nextTimelineUpdate = now + timelineUpdateIntervalMs;
-          this.onTime(time, this.duration);
+          this.onTime(this.position, this.duration);
         }
         frameEnd = time + (frame.duration || 0);
       }
@@ -444,11 +465,22 @@ export class CanvasPlayer {
   async scheduleAudio(buffers, origin, start, base, generation) {
     let audioEnd = base;
     const live = this.options?.live;
-    const lookAhead = live ? 4 + captureReserve : 2;
     for await (const item of buffers) {
       if (generation !== this.generation) break;
       const relative = item.timestamp - origin;
-      while (generation === this.generation && base + relative - start > this.audio.currentTime + lookAhead) await delay(50);
+      while (generation === this.generation &&
+          base + relative - start > this.audio.currentTime + audioHorizon(live, globalThis.document?.hidden)) {
+        // A queued timer may already be throttled on a tab switch. Allow
+        // visibilitychange to resume the scheduler in the same event turn.
+        await new Promise(resolve => {
+          const wake = this.wakeAudioScheduler = () => {
+            clearTimeout(timer);
+            this.wakeAudioScheduler = undefined;
+            resolve();
+          };
+          const timer = setTimeout(wake, 50);
+        });
+      }
       if (generation !== this.generation) break;
       const target = base + relative - start;
       // AAC packet timestamps from PulseAudio jitter slightly around the
@@ -559,6 +591,19 @@ export class CanvasPlayer {
     this.cleanup();
     this.onState('ended', true);
   }
+  syncOnDemandTime() {
+    if (!this.playing || this.options?.live || !this.duration) return;
+    // A running context can advance through silence. Never report audio
+    // beyond the last scheduled sample, even if decoding is far behind.
+    const clock = this.browserAudio?.audio?.currentTime ?? (this.audio && this.metrics?.audioEnd != null
+      ? Math.min(this.audio.currentTime, this.metrics.audioEnd) : undefined);
+    if (!Number.isFinite(clock)) return;
+    const consumed = Math.min(this.duration, this.start + Math.max(0, clock - this.base));
+    if (consumed > this.position) {
+      this.position = consumed;
+      this.onTime(consumed, this.duration);
+    }
+  }
   consumedCaptureTime() {
     // Video decoding may be catching up after timer throttling. Use the
     // scheduled audio timeline, capped at the last delivered sample.
@@ -642,6 +687,7 @@ export class CanvasPlayer {
     this.onState('stopped');
   }
   cleanup() {
+    this.wakeAudioScheduler?.();
     this.reads?.abort();
     this.reads = null;
     this.onNetwork(false);

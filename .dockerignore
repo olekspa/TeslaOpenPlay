@@ -10,6 +10,7 @@
 !youtube.mjs
 !extractor-command.mjs
 !jellyfin-hls.mjs
+!jellyfin-playback.mjs
 !jellyfin-sessions.mjs
 !LICENSE
 !tools/

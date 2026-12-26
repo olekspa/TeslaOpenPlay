@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { initialReserve, audioStarved, CanvasPlayer, captureReserveSeconds } from '../src/player/canvas-player.js';
+import { initialReserve, audioHorizon, audioStarved, CanvasPlayer, captureReserveSeconds } from '../src/player/canvas-player.js';
 
 test('playback diagnostics expose timing and scheduled audio, without retaining mutable output', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
@@ -279,6 +279,61 @@ test('Jellyfin recovery codes survive a decoder fetching error', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) }, { onError: e => { received = e; } });
   player.fail(Object.assign(new Error('Error fetching segment'), { code: 'JELLYFIN_MEDIA_GONE' }), player.generation);
   assert.equal(received.code, 'JELLYFIN_MEDIA_GONE');
+});
+
+test('hidden on-demand playback extends scheduled audio without altering live capture reserves', () => {
+  for (const reserve of [4, 10]) {
+    assert.equal(audioHorizon(true, true, reserve), 4 + reserve);
+    assert.equal(audioHorizon(true, false, reserve), 4 + reserve);
+    assert.equal(audioHorizon(false, true, reserve), 12);
+    assert.equal(audioHorizon(false, false, reserve), 2);
+  }
+});
+
+test('a tab switch can wake a waiting scheduler before its throttled timer fires', async t => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  const starts = [];
+  const original = globalThis.document;
+  globalThis.document = { hidden: false };
+  t.after(() => {
+    if (original === undefined) delete globalThis.document;
+    else globalThis.document = original;
+  });
+  player.metrics = {};
+  player.audio = { currentTime: 0, async close() {}, createBufferSource: () => ({
+    connect() {}, disconnect() {}, start(when) { starts.push(when); },
+  }) };
+  const pending = player.scheduleAudio([3, 6, 13].map(timestamp => ({ timestamp, buffer: { duration: 0.1 } })),
+    0, 0, 0, player.generation);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, []);
+  document.hidden = true;
+  player.wakeAudioScheduler();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, [3, 6]);
+  await player.stop();
+  await pending;
+  assert.equal(player.wakeAudioScheduler, undefined);
+  assert.deepEqual(starts, [3, 6]);
+});
+
+test('hidden VOD time follows consumed audio when video lags and never counts future or missing audio', () => {
+  const times = [];
+  const player = new CanvasPlayer({ getContext: () => ({}) }, { onTime: t => times.push(t) });
+  Object.assign(player, { playing: true, position: 12, duration: 60, start: 10, base: 1,
+    audio: { currentTime: 15 }, metrics: { audioEnd: 25 } });
+  player.syncOnDemandTime();
+  assert.equal(player.position, 24);
+  player.audio.currentTime = 40;
+  player.syncOnDemandTime();
+  assert.equal(player.position, 34);
+  player.options = { live: true };
+  player.metrics.audioEnd = 58;
+  player.syncOnDemandTime();
+  player.options.live = false;
+  player.playing = false;
+  player.syncOnDemandTime();
+  assert.deepEqual(times, [24, 34]);
 });
 
 test('extra capture buffering is confined to the public Funnel endpoint', () => {
