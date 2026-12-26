@@ -2,7 +2,9 @@ import { hash } from 'node:crypto';
 
 export const jellyfinHlsRoute = /^\/jf\/hls\/([\w-]{32})\/([\w-]{24}\.(?:m3u8|mp4|m4s|ts))$/;
 const mediaResource = /^[\w/-]+\.(?:m3u8|mp4|m4s|ts)$/;
-const playlistLimit = 1024 * 1024;
+// Jellyfin repeats transcode parameters on each four-second segment. A
+// feature-length playlist can exceed 1 MiB before its URLs are shortened.
+const playlistLimit = 4 * 1024 * 1024;
 const sessionIdPattern = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
 
 export const jellyfinQuality = Object.freeze({

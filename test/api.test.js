@@ -34,6 +34,23 @@ test('playlist resources replace mixed-case identity and drop tokens without los
   assert.doesNotMatch(result, /private|old/);
 });
 
+test('movie-length Jellyfin playlists with long segment queries fit within a bounded buffer', async () => {
+  const base = 'https://example.test';
+  const id = 'a'.repeat(32);
+  const path = '/videos/' + id + '/main.m3u8';
+  const { play } = createJellyfinHls(base, id, 'b'.repeat(32), path);
+  const params = 'api_key=private&options=' + 'x'.repeat(780);
+  const body = '#EXTM3U\n' + Array.from({ length: 1700 }, (_, i) =>
+    '#EXTINF:4,\n' + i + '.m4s?' + params + '\n').join('') + '#EXT-X-ENDLIST\n';
+  assert.ok(Buffer.byteLength(body) > 1024 * 1024);
+  const rewritten = await rewriteJellyfinPlaylist(new Response(body), base + path, play);
+  assert.equal(rewritten.match(/\.m4s\n/g).length, 1700);
+  assert.equal(play.resources.size, 1701);
+  assert.doesNotMatch(rewritten, /private|options/);
+  await assert.rejects(rewriteJellyfinPlaylist(new Response(body.repeat(4)), base + path, play), /too large/);
+  assert.equal(play.resources.size, 1701);
+});
+
 test('authenticated proxy, session and SponsorBlock contracts', { timeout: 20000 }, async t => {
   let seenRange, seenAuth, seenMediaQuery, approved = false;
   let holdQuickConnect = false;
