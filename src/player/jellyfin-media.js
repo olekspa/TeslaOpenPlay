@@ -1,7 +1,7 @@
 // A seek can land on the last few packets in an HLS segment. Jellyfin may
 // need to restart its transcoder to serve the next segment. Wait for a
-// segment's worth of decoded sound before starting the playback clock.
-export async function* bufferJellyfinSeek(buffers, signal) {
+// segment's worth of decoded sound, or the longer public-route reserve.
+export async function* bufferJellyfinSeek(buffers, signal, targetSeconds = 4) {
   let pending = [];
   let seconds = 0;
   for await (const packet of buffers) {
@@ -12,7 +12,8 @@ export async function* bufferJellyfinSeek(buffers, signal) {
     }
     pending.push(packet);
     seconds += packet.buffer.duration;
-    if (seconds >= 4 || pending.length >= 256) {
+    // Limit packet count even if a decoder supplies zero-duration buffers.
+    if (seconds >= targetSeconds || pending.length >= 64 * targetSeconds) {
       yield* pending;
       pending = null;
     }

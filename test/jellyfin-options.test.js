@@ -8,6 +8,20 @@ import { DeliveryWindow, initialSaver, segmentDurations } from '../src/player/je
 import { playbackTracks } from '../jellyfin-playback.mjs';
 import { bufferJellyfinSeek } from '../src/player/jellyfin-media.js';
 
+test('a public Jellyfin seek queues ten seconds of AAC before the playback clock starts', async () => {
+  let decoded = 0;
+  async function* packets() {
+    for (let i = 0; i < 500; ++i) {
+      decoded++;
+      yield { timestamp: i * 1024 / 48000, buffer: { duration: 1024 / 48000 } };
+    }
+  }
+  const output = bufferJellyfinSeek(packets(), new AbortController().signal, 10);
+  assert.equal((await output.next()).value.timestamp, 0);
+  assert.equal(decoded, 469);
+  assert.equal((await Array.fromAsync(output)).length, 499);
+});
+
 test('a Jellyfin seek waits past a short segment tail and preserves the packet sequence', async () => {
   const gate = Promise.withResolvers();
   const waiting = Promise.withResolvers();

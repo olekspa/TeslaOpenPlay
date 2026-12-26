@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { initialReserve, audioHorizon, audioStarved, CanvasPlayer, captureReserveSeconds } from '../src/player/canvas-player.js';
+import { initialReserve, audioHorizon, audioStarved, CanvasPlayer, captureReserveSeconds, publicJellyfinReserve } from '../src/player/canvas-player.js';
 
 test('playback diagnostics expose timing and scheduled audio, without retaining mutable output', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
@@ -279,6 +279,17 @@ test('Jellyfin recovery codes survive a decoder fetching error', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) }, { onError: e => { received = e; } });
   player.fail(Object.assign(new Error('Error fetching segment'), { code: 'JELLYFIN_MEDIA_GONE' }), player.generation);
   assert.equal(received.code, 'JELLYFIN_MEDIA_GONE');
+});
+
+test('only public transcoded Jellyfin with background playback enabled needs the extra reserve', () => {
+  const options = { jellyfinHls: true, backgroundEnabled: true };
+  const site = new URL('https://media.example.ts.net:10000/');
+  assert.equal(publicJellyfinReserve(options, site), 10);
+  assert.equal(publicJellyfinReserve({ ...options, backgroundEnabled: false }, site), 0);
+  assert.equal(publicJellyfinReserve({ jellyfinHls: false }, site), 0);
+  assert.equal(publicJellyfinReserve({ live: true }, site), 0);
+  assert.equal(publicJellyfinReserve(options, new URL('https://media.example.ts.net:8444/')), 0);
+  assert.equal(publicJellyfinReserve(options, new URL('https://example.org:10000/')), 0);
 });
 
 test('hidden on-demand playback extends scheduled audio without altering live capture reserves', () => {

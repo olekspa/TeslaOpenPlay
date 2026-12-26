@@ -739,7 +739,7 @@ function begin(title, url, options = {}) {
   if (!options.onPlaybackStage) message('');
   $('#screen-empty').hidden = true;
   $('#title').textContent = title;
-  if (options.live) options = { ...options, backgroundEnabled: backgroundPlayback.checked };
+  if (options.live || options.jellyfinHls) options = { ...options, backgroundEnabled: backgroundPlayback.checked };
   void player.play(url, $('#skip-sponsors').checked ? options : { ...options, sponsors: [] });
 }
 

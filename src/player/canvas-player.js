@@ -4,13 +4,17 @@ import { audioTimelineOrigin } from './timeline.js';
 import { PlaybackProgress } from './playback-progress.js';
 import { bufferJellyfinSeek } from './jellyfin-media.js';
 
+function publicGateway(location) {
+  return location?.protocol === 'https:' && location.port === '10000' &&
+    location.hostname.endsWith('.ts.net');
+}
+
 // Allow two additional two-second HLS segments for variable delivery latency.
 // Keep the scheduling horizon ahead of the initial playback offset.
 // The public gateway on port 10000 can briefly pause delivery for several
 // more seconds. Keep this extra delay off the LAN and direct playback.
 export function captureReserveSeconds(location = globalThis.location) {
-  return location?.protocol === 'https:' && location.port === '10000' &&
-    location.hostname.endsWith('.ts.net') ? 10 : 4;
+  return publicGateway(location) ? 10 : 4;
 }
 const captureReserve = captureReserveSeconds();
 // Only shorten foreground-only sessions after sustained healthy delivery.
@@ -20,9 +24,13 @@ export function initialReserve(normal, backgroundEnabled, hidden, proven, metric
     metrics.headerWaitMaxMs != null && metrics.headerWaitMaxMs < 500 ? normal - 2 : normal;
 }
 
-// Hidden tabs can lose several seconds of timer delivery while the Web
-// Audio clock keeps running. Only extend on-demand scheduling once hidden.
-// This queues decoded audio without adding delay to playback startup.
+// The public route can take several seconds to deliver the next HLS
+// fragment. Build the reserve before the tab switch and keep it on return.
+export function publicJellyfinReserve(options, location = globalThis.location) {
+  return options?.jellyfinHls && options.backgroundEnabled !== false && publicGateway(location) ? 10 : 0;
+}
+
+// A hidden tab can lose timer delivery while the Web Audio clock keeps running.
 export function audioHorizon(live, hidden, reserve = captureReserve) {
   if (live) return 4 + reserve;
   return hidden ? 12 : 2;
@@ -237,7 +245,7 @@ export class CanvasPlayer {
       const frames = sink?.canvases(videoOrigin + start);
       const decoded = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
       const audioBuffers = decoded && options.jellyfinHls && start > 0
-        ? bufferJellyfinSeek(decoded, reads.signal) : decoded;
+        ? bufferJellyfinSeek(decoded, reads.signal, publicJellyfinReserve(options) || 4) : decoded;
       const firstFrame = frames?.next().catch(error => { trackVideoError(error); throw error; });
       const [first, firstAudio] = await Promise.all([firstFrame, audioBuffers?.next()]);
       if (generation !== this.generation) return;
@@ -468,11 +476,12 @@ export class CanvasPlayer {
   async scheduleAudio(buffers, origin, start, base, generation) {
     let audioEnd = base;
     const live = this.options?.live;
+    const reserve = publicJellyfinReserve(this.options);
     for await (const item of buffers) {
       if (generation !== this.generation) break;
       const relative = item.timestamp - origin;
       while (generation === this.generation &&
-          base + relative - start > this.audio.currentTime + audioHorizon(live, globalThis.document?.hidden)) {
+          base + relative - start > this.audio.currentTime + Math.max(reserve, audioHorizon(live, globalThis.document?.hidden))) {
         // A queued timer may already be throttled on a tab switch. Allow
         // visibilitychange to resume the scheduler in the same event turn.
         await new Promise(resolve => {
