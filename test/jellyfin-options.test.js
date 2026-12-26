@@ -6,6 +6,31 @@ import { spawn } from 'node:child_process';
 import { parseCaptions, captionAt } from '../src/player/captions.js';
 import { DeliveryWindow, initialSaver, segmentDurations } from '../src/player/jellyfin-quality.js';
 import { playbackTracks } from '../jellyfin-playback.mjs';
+import { bufferJellyfinSeek } from '../src/player/jellyfin-media.js';
+
+test('a Jellyfin seek waits past a short segment tail and preserves the packet sequence', async () => {
+  const gate = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  const packets = Array.from({ length: 6 }, (_, i) => ({ timestamp: i, buffer: { duration: i ? 1 : 0.05 } }));
+  async function* read() {
+    yield packets[0];
+    waiting.resolve();
+    await gate.promise;
+    yield* packets.slice(1);
+  }
+  const controller = new AbortController();
+  const output = bufferJellyfinSeek(read(), controller.signal);
+  let started = false;
+  const first = output.next().then(result => { started = true; return result.value; });
+  await waiting.promise;
+  assert.equal(started, false);
+  gate.resolve();
+  assert.deepEqual([await first, ...await Array.fromAsync(output)], packets);
+  const tail = packets.slice(0, 2);
+  assert.deepEqual(await Array.fromAsync(bufferJellyfinSeek(tail, controller.signal)), tail);
+  controller.abort();
+  assert.deepEqual(await Array.fromAsync(bufferJellyfinSeek(tail, controller.signal)), []);
+});
 
 test('captions handle overlap, end boundaries, reverse seeks, Unicode and literal markup', () => {
   const cues = parseCaptions('WEBVTT\r\n\r\nNOTE do not display\n00:01.000 --> 00:30.000\nignored\n\n' +

@@ -2,6 +2,7 @@ import { resilientRead } from './continuity.js';
 import { normalizeSegments, segmentAt } from './sponsors.js';
 import { audioTimelineOrigin } from './timeline.js';
 import { PlaybackProgress } from './playback-progress.js';
+import { bufferJellyfinSeek } from './jellyfin-media.js';
 
 // Allow two additional two-second HLS segments for variable delivery latency.
 // Keep the scheduling horizon ahead of the initial playback offset.
@@ -234,7 +235,9 @@ export class CanvasPlayer {
       const start = this.position;
       const sink = video && new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration } });
       const frames = sink?.canvases(videoOrigin + start);
-      const audioBuffers = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
+      const decoded = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
+      const audioBuffers = decoded && options.jellyfinHls && start > 0
+        ? bufferJellyfinSeek(decoded, reads.signal) : decoded;
       const firstFrame = frames?.next().catch(error => { trackVideoError(error); throw error; });
       const [first, firstAudio] = await Promise.all([firstFrame, audioBuffers?.next()]);
       if (generation !== this.generation) return;

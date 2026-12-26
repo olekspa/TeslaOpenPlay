@@ -1114,7 +1114,8 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
           route: media.serverTranscoding ? 'Jellyfin · converted' : 'Jellyfin · direct' },
         duration: media.duration, startAt: position, startupMs: 75_000, preserveAudioOnError: true,
         adaptOnLateFrames: canReduceQuality,
-        fetchFn: fetchJellyfinMedia, audioOrdinal: media.audioOrdinal, onCaptionTime: tracks.render,
+        fetchFn: fetchJellyfinMedia, jellyfinHls: media.serverTranscoding,
+        audioOrdinal: media.audioOrdinal, onCaptionTime: tracks.render,
         monitorDelivery: automatic && canReduceQuality && media.streamUrl.includes('.m3u8') ? monitorDelivery : undefined,
         onPlaybackStage(stage) {
           if (request !== playbackRequest) return;
