@@ -28,6 +28,151 @@ def fetch(path, timeout=12):
         return json.load(response)
 
 
+_AUDIO_NAMES = {
+    'ru': 'Russian', 'rus': 'Russian', 'russian': 'Russian', 'en': 'English', 'eng': 'English',
+    'uk': 'Ukrainian', 'ukr': 'Ukrainian', 'de': 'German', 'deu': 'German', 'ger': 'German',
+    'fr': 'French', 'fra': 'French', 'fre': 'French', 'es': 'Spanish', 'spa': 'Spanish',
+    'it': 'Italian', 'ita': 'Italian', 'ja': 'Japanese', 'jpn': 'Japanese',
+}
+
+
+def _language(code):
+    token = re.split('[-_]', str(code or '').strip().lower())[0]
+    if token in _AUDIO_NAMES:
+        return _AUDIO_NAMES[token]
+    if token in ('und', 'mul', 'zxx') or not re.fullmatch('[a-z]{2,3}', token):
+        return 'Unverified'
+    return token.upper()
+
+
+def _version_group(stream):
+    """Only compare files in the same availability tier. Leave notices in place."""
+    if not isinstance(stream, dict):
+        return None
+    url, name = stream.get('url'), stream.get('name')
+    if not isinstance(url, str) or not url.startswith(('https://', 'http://')) or not isinstance(name, str):
+        return None
+    return next((marker for marker in ('🎫', '🎟') if marker in name), None)
+
+
+def _release_key(hints, season, episode):
+    if not isinstance(hints, dict):
+        return None
+    group, filename = hints.get('bingeGroup'), hints.get('filename')
+    if not isinstance(group, str) or not group or not isinstance(filename, str):
+        return None
+    # Groups can span several encodes. Require the same filename with only the
+    # expected episode number substituted, within this series and season.
+    name = re.split(r'[/\\]', filename)[-1].casefold()
+    template, count = re.subn(rf'(?<![a-z0-9])s0*{season}e0*{episode}(?![0-9])', '{episode}', name)
+    if count == 1:
+        return group, template
+    return None
+
+
+def _russian_releases(db, path):
+    match = re.fullmatch(r'/stream/series/(tt\d+|tmdb:\d+):(\d{1,4}):(\d{1,5})\.json',
+                         urllib.parse.unquote(path))
+    if not match:
+        return set(), 0, 0
+    title, season, episode = match.groups()
+    season, episode = int(season), int(episode)
+    previous = [f'gelato://stub/{title}:{season}:{n}' for n in range(max(1, episode-4), episode)]
+    if not previous:
+        return set(), season, episode
+    marks = ','.join('?' for _ in previous)
+    evidence = {}
+    for parent, hints, languages in db.execute(f"""
+        SELECT p.Path, b.ExternalId, group_concat(m.Language)
+        FROM BaseItems p JOIN BaseItems b ON b.PrimaryVersionId=p.Id
+        JOIN MediaStreamInfos m ON m.ItemId=b.Id
+        WHERE p.Path IN ({marks}) AND m.StreamType=0 AND m.IsExternal=0
+        GROUP BY b.Id
+    """, previous):
+        try:
+            key = _release_key(json.loads(hints or '{}'), season, int(parent.rsplit(':', 1)[1]))
+        except (TypeError, ValueError, RecursionError):
+            continue
+        tracks = {_language(lang) for lang in (languages or '').split(',')}
+        if key and tracks != {'Unverified'}:
+            evidence.setdefault(key, set()).add('Russian' in tracks)
+    return {key for key, results in evidence.items() if results == {True}}, season, episode
+
+
+def _audio_by_url(db, urls):
+    # Jellyfin StreamType 0 is audio. Ignore subtitles and external tracks.
+    languages = {}
+    for start in range(0, len(urls), 400):
+        batch = urls[start:start+400]
+        marks = ','.join('?' for _ in batch)
+        for url, code in db.execute(f"""
+            SELECT b.Path, m.Language FROM BaseItems b JOIN MediaStreamInfos m ON m.ItemId=b.Id
+            WHERE b.Path IN ({marks}) AND b.PrimaryVersionId IS NOT NULL
+            AND m.StreamType=0 AND m.IsExternal=0
+        """, batch):
+            languages.setdefault(url, set()).add(_language(code))
+    return languages
+
+
+def _audio_label(stream, label):
+    # Replace the mixed language line in the description, preserving all media fields.
+    description = stream.get('description') or ''
+    if not isinstance(description, str):
+        return stream
+    lines = [line for line in description.splitlines()
+             if not line.lstrip().startswith(('🌎', '🔊 Audio:'))]
+    return dict(stream, description='\n'.join([f'🔊 Audio: {label}', *lines]))
+
+
+def prefer_russian_audio(streams, path=''):
+    """Rank all versions stably, with actual audio evidence ahead of release history."""
+    if not isinstance(streams, list):
+        return streams
+    groups = {}
+    for index, stream in enumerate(streams):
+        group = _version_group(stream)
+        if group:
+            groups.setdefault(group, []).append(index)
+    if not groups:
+        return streams
+    try:
+        db = sqlite3.connect(DATABASE.as_uri() + '?mode=ro', uri=True, timeout=0.1)
+        try:
+            # The adapter has no viewer ID. Only apply this single-user preference
+            # while it agrees with the account, even if more users are added later.
+            prefs = db.execute('SELECT AudioLanguagePreference, PlayDefaultAudioTrack FROM Users LIMIT 2')
+            if prefs.fetchall() != [('rus', 0)]:
+                return streams
+            urls = list(dict.fromkeys(streams[i]['url'] for indexes in groups.values() for i in indexes))
+            known = _audio_by_url(db, urls)
+            releases, season, episode = _russian_releases(db, path)
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error):
+        return streams
+    result = streams.copy()
+    for indexes in groups.values():
+        ranked = []
+        for i in indexes:
+            stream = streams[i]
+            tracks = known.get(stream['url'])
+            if tracks:
+                label = ' • '.join(sorted(tracks, key=lambda lang: (lang != 'Russian', lang)))
+                rank = 0 if 'Russian' in tracks else 2 if 'Unverified' in tracks else 3
+            elif releases and _release_key(stream.get('behaviorHints'), season, episode) in releases:
+                rank, label = 1, 'Russian likely'
+            else:
+                rank, label = 2, 'Unverified'
+            ranked.append((rank, _audio_label(stream, label)))
+        # Preserve the default when no version has evidence of Russian audio.
+        # Otherwise each refresh could rotate a new unprobed file into first place.
+        if any(rank < 2 for rank, _ in ranked):
+            ranked.sort(key=lambda pair: pair[0])
+        for i, (_, stream) in zip(indexes, ranked):
+            result[i] = stream
+    return result
+
+
 def year(item):
     raw = str(item.get('releaseInfo') or item.get('year') or item.get('released') or '')
     return int(raw[:4]) if raw[:4].isdigit() else 0
@@ -258,6 +403,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 value = {'metas': json.loads(OUTPUT.read_text())['metas'][start:start + 100]}
             elif p.path.split('/')[1] in ('catalog', 'meta', 'stream', 'subtitles', 'addon_catalog'):
                 value = fetch(path)
+                if p.path.startswith(('/stream/movie/', '/stream/series/')) and isinstance(value, dict) and 'streams' in value:
+                    value['streams'] = prefer_russian_audio(value['streams'], p.path)
             else:
                 self.send_error(404)
                 return
