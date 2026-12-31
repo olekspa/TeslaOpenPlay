@@ -35,5 +35,24 @@ export async function fetchJellyfinMedia(input, options) {
       code: 'JELLYFIN_MEDIA_GONE',
     });
   }
-  return response;
+  return wholeJellyfinFragment(response);
+}
+
+// The decoder requests bytes=0- even for small, standalone HLS fragments.
+// Seeking between audio at the tail and video near the start then cancels
+// and reopens overlapping ranges. Give its sequential reader the same body
+// when we have the entire fragment and it fits inside the decoder cache.
+export function wholeJellyfinFragment(response, origin = globalThis.location?.origin) {
+  if (response.status !== 206 || !response.body || !response.url || response.headers.has('content-encoding')) return response;
+  const url = new URL(response.url);
+  if (url.origin !== origin || !/^\/jf\/hls\/[\w-]{32}\/[\w-]{24}\.(?:mp4|m4s|ts)$/.test(url.pathname)) return response;
+  const match = /^bytes 0-(\d+)\/(\d+)$/i.exec(response.headers.get('content-range') || '');
+  if (!match) return response;
+  const size = Number(match[2]);
+  if (size > 8 * 1024 * 1024 || size !== Number(match[1]) + 1 ||
+      size !== Number(response.headers.get('content-length'))) return response;
+  const headers = new Headers(response.headers);
+  headers.delete('content-range');
+  headers.delete('accept-ranges');
+  return new Response(response.body, { headers });
 }

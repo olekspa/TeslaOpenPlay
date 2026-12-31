@@ -6,7 +6,59 @@ import { spawn } from 'node:child_process';
 import { parseCaptions, captionAt } from '../src/player/captions.js';
 import { DeliveryWindow, initialSaver, segmentDurations } from '../src/player/jellyfin-quality.js';
 import { playbackTracks } from '../jellyfin-playback.mjs';
-import { bufferJellyfinSeek } from '../src/player/jellyfin-media.js';
+import { bufferJellyfinSeek, fetchJellyfinMedia, wholeJellyfinFragment } from '../src/player/jellyfin-media.js';
+
+const origin = 'https://player.example';
+const segment = origin + '/jf/hls/' + 'a'.repeat(32) + '/' + 'b'.repeat(24) + '.mp4';
+
+function fragment({ url = segment, status = 206, body = 'abcd', headers } = {}) {
+  const response = new Response(body, { status, headers: {
+    'Content-Type': 'video/mp4', 'Content-Length': '4', 'Content-Range': 'bytes 0-3/4',
+    'Accept-Ranges': 'bytes', 'Server-Timing': 'jellyfin;dur=35', ...headers,
+  } });
+  Object.defineProperty(response, 'url', { value: url });
+  return response;
+}
+
+test('a complete small Jellyfin HLS fragment reaches the sequential reader as one cancellable stream', async () => {
+  let cancelled;
+  const body = new ReadableStream({ cancel(reason) { cancelled = reason; } });
+  const original = fragment({ body });
+  const result = wholeJellyfinFragment(original, origin);
+  assert.equal(result.status, 200);
+  assert.equal(result.body, body);
+  assert.equal(body.locked, false);
+  assert.equal(result.headers.get('content-range'), null);
+  assert.equal(result.headers.get('accept-ranges'), null);
+  assert.equal(result.headers.get('content-length'), '4');
+  assert.equal(result.headers.get('server-timing'), 'jellyfin;dur=35');
+  assert.equal(result.headers.get('content-type'), 'video/mp4');
+  await result.body.cancel('seek');
+  assert.equal(cancelled, 'seek');
+  for (const ext of ['mp4', 'm4s', 'ts']) {
+    const media = wholeJellyfinFragment(fragment({ url: segment.replace(/mp4$/, ext) }), origin);
+    assert.equal(media.status, 200);
+    assert.equal(await media.text(), 'abcd');
+  }
+});
+
+test('partial reads, large or uncertain lengths, other routes and playlists retain range semantics', () => {
+  for (const options of [
+    { headers: { 'Content-Range': 'bytes 2-5/6' } },
+    { headers: { 'Content-Range': 'bytes 0-3/8' } },
+    { headers: { 'Content-Range': 'bytes 0-3/*' } },
+    { headers: { 'Content-Range': 'bytes 0-8388608/8388609', 'Content-Length': '8388609' } },
+    { headers: { 'Content-Length': '3' } },
+    { headers: { 'Content-Encoding': 'gzip' } },
+    { status: 200 }, { status: 416 }, { body: null },
+    { url: segment.replace(origin, 'https://other.example') },
+    { url: segment.replace('mp4', 'm3u8') },
+    { url: origin + '/jf/Videos/12345678/stream' },
+  ]) {
+    const original = fragment(options);
+    assert.equal(wholeJellyfinFragment(original, origin), original);
+  }
+});
 
 test('a public Jellyfin seek queues ten seconds of AAC before the playback clock starts', async () => {
   let decoded = 0;
@@ -124,7 +176,7 @@ test('Jellyfin grants isolate tracks, text delivery and ordered watch reports', 
     }
     if (url.pathname.endsWith('.m4s')) {
       const fragment = Buffer.from('000000246d6f6f660000001c74726166000000147466647401000000fffffffffffff800', 'hex');
-      res.writeHead(206, { 'content-range': 'bytes 0-35/36' });
+      res.writeHead(206, { 'content-range': 'bytes 0-35/36', 'content-length': fragment.length });
       return res.end(fragment);
     }
     if (url.pathname === '/Videos/ActiveEncodings') return res.writeHead(204).end();
@@ -207,7 +259,16 @@ test('Jellyfin grants isolate tracks, text delivery and ordered watch reports', 
   assert.match(first.headers.get('server-timing'), /^jellyfin;dur=\d+$/);
   assert.equal(first.headers.get('content-range'), 'bytes 0-35/36');
   assert.equal(Buffer.from(await first.arrayBuffer()).readBigInt64BE(28), 0n);
-  const second = await get(fragments[1]);
+  const previousLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { value: new URL(base), configurable: true });
+  t.after(() => {
+    if (previousLocation) Object.defineProperty(globalThis, 'location', previousLocation);
+    else delete globalThis.location;
+  });
+  const second = await fetchJellyfinMedia(base + fragments[1], { headers: { cookie, range: 'bytes=0-' } });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('content-range'), null);
+  assert.match(second.headers.get('server-timing'), /^jellyfin;dur=\d+$/);
   assert.equal(Buffer.from(await second.arrayBuffer()).readBigInt64BE(28), -2048n);
   assert.equal(manifests[0].searchParams.get('AudioStreamIndex'), '4');
   assert.equal(manifests[0].searchParams.has('audioStreamIndex'), false);
