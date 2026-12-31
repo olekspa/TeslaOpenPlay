@@ -17,7 +17,9 @@ export async function checkControls(page, app, service) {
     await r.fulfill({ json });
   });
   await page.route('**/api/youtube/search?*', r => r.fulfill({ json: {
-    items: [{ id: 'abcdefghijk', title: 'Fixture', duration: 60 }],
+    // The earlier jump test saves its resume point in this browser context.
+    // Reusing its ID can turn the three jumps below into a seek to the end.
+    items: [{ id: 'QueueSeek01', title: 'Fixture', duration: 60 }],
   } }));
   await page.route('https://i.ytimg.com/**', r => r.abort());
   const lookup = r => ++opens === 1 ? r.fulfill({ status: 503, json: { error: 'Fixture busy' } }) :
@@ -62,6 +64,7 @@ export async function checkControls(page, app, service) {
     const button = page.locator('#skip-forward');
     const box = await button.boundingBox();
     const start = Number(await page.inputValue('#seek'));
+    if (service === 'youtube') assert.ok(start < 35, 'The queued video should start without a saved position');
     for (let i = 0; i < 3; i++) {
       await page.mouse.click(box.x + 24, box.y + 22);
       if (i < 2) await page.waitForTimeout(75);
