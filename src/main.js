@@ -1341,6 +1341,7 @@ document.addEventListener('visibilitychange', () => {
       if (player.playing && jellyfinGrant) watchSync.tick(player.position, true);
     }
   } else {
+    player.wakeVideoClock?.();
     player.syncOnDemandTime();
     if (jellyfinItem) tracks.render(player.position);
     resumeVisibleBrowsing();

@@ -85,7 +85,14 @@ try {
     window.copies = 0;
     const draw = CanvasRenderingContext2D.prototype.drawImage;
     CanvasRenderingContext2D.prototype.drawImage = function(...args) {
-      if (this.canvas.isConnected) window.copies++;
+      if (this.canvas.isConnected) {
+        window.copies++;
+        const left = window.delayedUntil - performance.now();
+        // Exclude the edges of the delay, when normal timers may still fire.
+        if (document.hidden && left > 250 && left < 3000) {
+          window.framesWhileDelayed = (window.framesWhileDelayed || 0) + 1;
+        }
+      }
       return draw.apply(this, args);
     };
     window.maxAudioGap = 0;
@@ -118,6 +125,7 @@ try {
         const elapsed = performance.now() - hiddenAt;
         if (elapsed >= 7000 && elapsed < 11000) {
           window.timerDelayed = true;
+          window.delayedUntil = performance.now() + 11000 - elapsed;
           delay = Math.max(delay || 0, 11000 - elapsed);
         }
         return native(callback, delay, ...args);
@@ -174,7 +182,12 @@ try {
   await wait(25000);
   const hidden = await sample();
   console.log({ before, hidden });
-  if (delayTimers) assert.ok(await js('window.timerDelayed'), 'The timer delay must actually be exercised');
+  if (delayTimers) {
+    assert.ok(await js('window.timerDelayed'), 'The timer delay must actually be exercised');
+    const draws = await js('window.framesWhileDelayed || 0');
+    console.log('Canvas frames during timer delay', draws);
+    assert.ok(draws >= 3, 'video must follow the audio clock during the timer delay');
+  }
   assert.ok(hidden.frames > before.frames + 30, 'canvas must advance in the background');
   assert.equal(hidden.state, 'playing');
   assert.equal(hidden.audio, 'running');

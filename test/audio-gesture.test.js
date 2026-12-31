@@ -346,6 +346,45 @@ test('a tab switch can wake a waiting scheduler before its throttled timer fires
   assert.deepEqual(starts, [3, 6]);
 });
 
+test('hidden audio completions wake overdue frame and audio waits and stop retires both', async t => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  const original = globalThis.document;
+  globalThis.document = { hidden: true };
+  t.after(() => {
+    if (original === undefined) delete globalThis.document;
+    else globalThis.document = original;
+  });
+  const starts = [];
+  player.metrics = {};
+  const audio = player.audio = { currentTime: 0, async close() {}, createBufferSource: () => ({
+    connect() {}, disconnect() {}, stop() {}, start(when) { starts.push(when); },
+  }) };
+  const generation = player.generation;
+  const packets = [0, 1, 2, 12.5, 24].map(timestamp => ({ timestamp, buffer: { duration: 1 } }));
+  const schedule = player.scheduleAudio(packets, 0, 0, 0, generation);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, [0, 1, 2]);
+  let ready = false;
+  const frame = player.waitForClock(() => audio.currentTime, 1.95, generation).then(() => { ready = true; });
+  const [early, due] = [...player.nodes];
+  audio.currentTime = 1;
+  early.onended();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ready, false);
+  assert.deepEqual(starts, [0, 1, 2, 12.5]);
+  audio.currentTime = 2.1;
+  due.onended();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ready, true);
+  await frame;
+  const pending = player.waitForClock(() => audio.currentTime, 5, generation);
+  await player.stop();
+  await Promise.all([pending, schedule]);
+  assert.equal(player.wakeAudioScheduler, undefined);
+  assert.equal(player.wakeVideoClock, undefined);
+  assert.deepEqual(starts, [0, 1, 2, 12.5]);
+});
+
 test('hidden VOD time follows consumed audio when video lags and never counts future or missing audio', () => {
   const times = [];
   const player = new CanvasPlayer({ getContext: () => ({}) }, { onTime: t => times.push(t) });

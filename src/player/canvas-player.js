@@ -530,7 +530,18 @@ export class CanvasPlayer {
       const node = this.audio.createBufferSource();
       node.buffer = item.buffer;
       this.nodes.add(node);
-      node.onended = () => this.releaseAudioNode(node);
+      node.onended = () => {
+        this.releaseAudioNode(node);
+        if (generation !== this.generation || !globalThis.document?.hidden || !this.audio) return;
+        // Chrome can defer page timers while Web Audio still delivers
+        // buffer completions. Only nudge an overdue wait, never restart
+        // playback or advance the clock past audio actually consumed.
+        const now = this.audio.currentTime;
+        if (now >= this.videoWakeAt) this.wakeVideoClock?.();
+        if (audioEnd - now < Math.max(reserve, audioHorizon(live, true)) - 1) {
+          this.wakeAudioScheduler?.();
+        }
+      };
       node.connect(this.audio.destination);
       const stats = this.metrics;
       if (stats.audioBuffers && begin - audioEnd > 0.010) {
@@ -599,7 +610,18 @@ export class CanvasPlayer {
     while (generation === this.generation) {
       const remaining = (target - clock()) * 1000;
       if (remaining <= 0) return;
-      await delay(Math.min(250, remaining));
+      // A delayed timer can leave every frame late, even after switching
+      // back. Audio completions provide a second wake-up before the 250 ms
+      // late-frame threshold. The normal timer still handles silent video.
+      await new Promise(resolve => {
+        this.videoWakeAt = target + 0.12;
+        const wake = this.wakeVideoClock = () => {
+          clearTimeout(timer);
+          this.wakeVideoClock = this.videoWakeAt = undefined;
+          resolve();
+        };
+        const timer = setTimeout(wake, Math.min(250, remaining));
+      });
     }
   }
   fail(error, generation) {
@@ -730,6 +752,7 @@ export class CanvasPlayer {
     this.onState('stopped');
   }
   cleanup() {
+    this.wakeVideoClock?.();
     this.wakeAudioScheduler?.();
     this.reads?.abort();
     this.reads = null;
