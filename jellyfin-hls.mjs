@@ -139,22 +139,35 @@ export async function* normalizeJellyfinFragment(source) {
   // Bound buffering to the header of the initial segment. Keep byte
   // counts and HTTP range offsets identical to Jellyfin's response.
   const head = Buffer.allocUnsafe(64 * 1024);
-  let used = 0;
+  let used = 0, box = 0, flushed = false;
   for await (const chunk of source) {
-    if (used === head.length) {
+    if (flushed) {
       yield chunk;
       continue;
     }
     const take = Math.min(chunk.length, head.length - used);
     head.set(chunk.subarray(0, take), used);
     used += take;
-    if (used === head.length) {
-      correctPreroll(head);
-      yield head;
+    // Stop collecting bytes as soon as the media payload begins. Advance
+    // only through complete top-level boxes, including split headers.
+    while (box + 8 <= used) {
+      const size = head.readUInt32BE(box);
+      if (size < 8 || head.toString('latin1', box + 4, box + 8) === 'mdat') {
+        flushed = true;
+        break;
+      }
+      if (box + size > used) break;
+      box += size;
+    }
+    if (flushed || used === head.length) {
+      flushed = true;
+      const bytes = head.subarray(0, used);
+      correctPreroll(bytes);
+      yield bytes;
       if (chunk.length > take) yield chunk.subarray(take);
     }
   }
-  if (used && used < head.length) {
+  if (used && !flushed) {
     const bytes = head.subarray(0, used);
     correctPreroll(bytes);
     yield bytes;

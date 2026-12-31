@@ -19,12 +19,30 @@ test('playback diagnostics expose timing and scheduled audio, without retaining 
     longestFrameGapMs: null, longFrameGaps: 0,
     drawWindowMs: 2000, drawFps: 3.5,
     requests: 0, failedRequests: 0, headerWaitMaxMs: null,
+    audioBuffers: 0, activeBuffers: 0, audioGaps: 0, maxAudioGapMs: 0,
     width: 640, height: 360, audioAheadMs: 500, audioOutput: 'Web Audio', hardwareAcceleration: 'prefer-hardware',
   });
   stats.framesDrawn = 0;
   player.audio = null;
   assert.equal(player.getDiagnostics().framesDrawn, 8);
   assert.equal(player.getDiagnostics().audioAheadMs, null);
+});
+
+test('quiet packets, signal activity and gaps in the audio schedule are separate measurements', async () => {
+  const player = new CanvasPlayer({ getContext: () => ({}) });
+  player.audio = { currentTime: 0, createBufferSource: () => ({ connect() {}, start() {} }) };
+  player.metrics = { audioBuffers: 0, activeBuffers: 0, audioGaps: 0, maxAudioGapMs: 0 };
+  const packet = (timestamp, level) => ({ timestamp, buffer: {
+    getChannelData: channel => Float32Array.of(channel === 1 ? level : 0),
+    duration: 0.25, sampleRate: 48000, numberOfChannels: 2,
+  } });
+  await player.scheduleAudio([packet(0, 0), packet(0.25, 0), packet(0.5, 0.1), packet(0.8, 0)],
+    0, 0, 0, player.generation);
+  const stats = player.getDiagnostics();
+  assert.equal(stats.audioBuffers, 4);
+  assert.equal(stats.activeBuffers, 1);
+  assert.equal(stats.audioGaps, 1);
+  assert.equal(Math.round(stats.maxAudioGapMs), 50);
 });
 
 test('seeking into an audio buffer aligns the trimmed sample with the video clock', async () => {

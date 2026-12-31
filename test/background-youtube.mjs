@@ -4,7 +4,7 @@ export function installYouTubeFixture(capture) {
   const nativeFetch = window.fetch;
   window.openings = 0;
   window.stops = [];
-  let started, playlist;
+  let started, playlist, owner;
   window.fetch = async (input, options) => {
     const path = new URL(input.url ?? input, location.href).pathname;
     if (path === '/api/capabilities') return Response.json({
@@ -19,15 +19,23 @@ export function installYouTubeFixture(capture) {
       window.openings++;
       return Response.json({ streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, height: 720 });
     }
-    if (path === '/capture/control') return Response.json({ sourcePlaying: true, positionConfirmed: true });
+    if (path === '/capture/control') {
+      const body = JSON.parse(options.body);
+      if (body.action === 'open') owner = body.lease;
+      if (!/^[0-9a-f]{32}$/.test(owner) || body.lease !== owner || 'title' in body) throw new Error('Invalid capture owner');
+      return Response.json({ sourcePlaying: true, positionConfirmed: true });
+    }
     if (path === '/capture/start') {
+      if (!owner || JSON.parse(options.body).lease !== owner) throw new Error('Stale capture start');
       window.openings++;
       started = performance.now();
-      return Response.json({ lease: 'local-test', tag: 'fixture' });
+      return Response.json({ lease: owner, tag: 'fixture' });
     }
     if (path === '/capture/status') return Response.json({ state: 'ready', tag: 'fixture' });
     if (path === '/capture/stop') {
-      window.stops.push(JSON.parse(options.body).lease);
+      if (!owner || JSON.parse(options.body).lease !== owner) throw new Error('Stale capture stop');
+      window.stops.push('local-test');
+      owner = undefined;
       return Response.json({ sourcePaused: true });
     }
     if (path === '/capture/index.m3u8') {

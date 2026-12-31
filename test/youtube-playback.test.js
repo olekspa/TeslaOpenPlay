@@ -296,15 +296,15 @@ test('page exit cancels a pending direct lookup', async () => {
   assert.ok(!calls.some(call => call[0] === 'capture:open'));
 });
 
-test('page exit leaves cleanup to the timeout for older Firefox adapters', async () => {
+test('page exit retains the opening lease if the adapter omits the start token', async () => {
   const { playback, calls } = fixture();
   await playback.select(first, { firefox: true });
   assert.equal(playback.mode, 'capture');
   playback.suspendForPageHide();
   assert.equal(playback.mode, 'idle');
-  assert.equal(playback.sourceOwned, false);
   await playback.stop();
-  assert.ok(!calls.some(call => call[0] === 'capture:stop'));
+  assert.equal(playback.sourceOwned, false);
+  assert.match(calls.find(call => call[0] === 'capture:stop')[1], /^[0-9a-f]{32}$/);
 });
 
 test('page exit releases only the established Firefox lease, even when both lifecycle events fire', async () => {
@@ -378,7 +378,29 @@ test('page exit cancels an opening Firefox source and stops it after its pending
   finish.resolve();
   await Promise.all([selected, playback.pending]);
   assert.equal(playback.sourceOwned, false);
-  assert.deepEqual(calls.filter(call => ['capture:stop', 'begin'].includes(call[0])), [['capture:stop']]);
+  const cleanup = calls.filter(call => ['capture:stop', 'begin'].includes(call[0]));
+  assert.equal(cleanup.length, 1);
+  assert.equal(cleanup[0][0], 'capture:stop');
+  assert.match(cleanup[0][1], /^[0-9a-f]{32}$/);
+  assert.deepEqual(cleanup[0][2], { keepalive: true });
+});
+
+test('Firefox recovery preserves consumed time across source, idle and transport errors', async () => {
+  for (const reason of ['source-error', 'idle', 'transport']) {
+    const { playback, player, calls } = fixture({ captureLease: 'current' });
+    player.consumedCaptureTime = () => 12;
+    await playback.select(first, { firefox: true, position: 50 });
+    playback.session.samples = [{ capture: 8, source: 58 }, { capture: 16, source: 100 }];
+    playback.capture.tag = 'mine';
+    playback.capture.status = async () => ({ state: reason, tag: 'mine', firefoxFailedAt: 70 });
+    if (reason === 'transport') playback.handlePlayerError(new Error('Interrupted'));
+    else await playback.checkCapture(playback.session, 'current');
+    await playback.pending;
+    assert.equal(playback.session.position, 62);
+    if (reason === 'source-error') assert.equal(calls.at(-1)[2].startAt, 62);
+    else assert.equal(playback.mode, 'failed');
+    assert.equal(calls.filter(c => c[0] === 'capture:stop').length, 1);
+  }
 });
 
 test('repeated Firefox errors resume direct media only for the active lease', async () => {
@@ -528,9 +550,11 @@ test('live broadcasts resume without replaying the capture timestamp', async () 
   const { playback, player, calls } = fixture();
   await playback.select({ ...first, live: true });
   player.position = 90;
+  const previous = playback.captureLease;
   await playback.toggleCapture();
   await playback.toggleCapture();
-  assert.equal(calls.filter(c => c[0] === 'capture:open').length, 1);
+  assert.notEqual(playback.captureLease, previous);
+  assert.equal(calls.filter(c => c[0] === 'capture:open').length, 2);
   assert.deepEqual(calls.filter(c => c[0] === 'capture:play').at(-1), ['capture:play', first.id, 0]);
 });
 

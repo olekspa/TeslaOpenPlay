@@ -41,9 +41,10 @@ STOPPING = threading.Event()
 capture_process = None
 capture_run_id = None
 capture_started_at = 0
-monitor_sample = None
+capture_monitor = None
 capture_quality = None
 capture_lease = None
+source_owner = None
 native_relay = None
 source_video_id = None
 source_idle_at = None
@@ -363,18 +364,19 @@ def capture_status():
 def capture_details():
     lease = capture_lease
     status = {'state': capture_status()}
+    if source_owner and not lease and source_idle_at is not None:
+        status['opening'] = True
     if lease and lease == capture_lease and status['state'] in ('ready', 'starting'):
         status['tag'] = capture_tag(lease)
-        if monitor_end and monitor_end[0] == lease:
-            status['endedAtCapture'] = monitor_end[1]
-        sample = monitor_sample
-        if sample and sample[0] == lease:
-            status.update(sourceSeconds=sample[1], captureSeconds=sample[2])
-    # Encoder readiness alone cannot distinguish a working video from
-    # Firefox streaming a static error screen. Never expose the lease.
-    if (lease and lease == capture_lease == monitor_lease and monitor_retries >= 2
-            and status['state'] == 'ready'):
-        status.update(state='source-error', firefoxFailedAt=monitor_position)
+        monitor = capture_monitor
+        if monitor and monitor.lease == lease:
+            status['reloads'] = monitor.total
+            if monitor.ended is not None:
+                status['endedAtCapture'] = monitor.ended
+            if monitor.sample:
+                status.update(sourceSeconds=monitor.sample[0], captureSeconds=monitor.sample[1])
+            if monitor.failed and status['state'] == 'ready':
+                status.update(state='source-error', firefoxFailedAt=monitor.position)
     return status
 
 
@@ -398,43 +400,68 @@ def unload_idle_video(video_id):
     return position
 
 
-monitor_end = None
-monitor_lease = None
-monitor_position = monitor_retries = monitor_next = 0
+class CaptureMonitor:
+    """One Firefox selection, including the pending reload and its deadline."""
+
+    def __init__(self, lease, position=0):
+        self.lease = lease
+        self.position = position
+        self.next_poll = self.retries = self.total = self.advances = 0
+        self.deadline = self.sample = self.ended = None
+        self.failed = False
+
+    @property
+    def can_retry(self):
+        # Keep a hard ceiling even if brief recoveries repeatedly reset the streak.
+        return self.retries < 2 and self.total < 4
+
+    def observe(self, now, value, elapsed):
+        if value == 'ended':
+            self.deadline = None
+            if self.ended is None:
+                self.ended = elapsed
+        elif type(value) is int and value >= 0:
+            self.ended = None
+            if value != self.position:
+                self.deadline = None
+            self.advances = self.advances + 1 if value > self.position else 0
+            if self.advances >= 2:
+                self.retries = 0
+            self.position = value
+            self.sample = (value, elapsed)
+        elif value in ('native-error', 'watch-error'):
+            self.failed = True
+        elif value == 'retried' and self.can_retry:
+            self.retries += 1
+            self.total += 1
+            self.advances = 0
+            self.deadline = now + 30
+            self.next_poll = now + 15
+            print(f'Firefox player error: retry {self.retries} at {self.position}s', flush=True)
+        if self.deadline is not None and now >= self.deadline:
+            self.failed = True
 
 
 def monitor_capture(now):
     # Caller holds CONTROL_LOCK, but never hold CAPTURE_LOCK over Docker I/O.
-    global monitor_lease, monitor_position, monitor_retries, monitor_next, monitor_sample, monitor_end
+    global capture_monitor
     if not VM_LOCAL or not capture_lease or not source_video_id:
         return
-    if monitor_lease != capture_lease:
-        monitor_lease = capture_lease
-        monitor_position = monitor_retries = monitor_next = 0
-    if now < monitor_next or monitor_retries >= 2:
+    if not capture_monitor or capture_monitor.lease != capture_lease:
+        capture_monitor = CaptureMonitor(capture_lease)
+    monitor = capture_monitor
+    if now < monitor.next_poll or monitor.failed:
         return
-    monitor_next = now + 4
+    monitor.next_poll = now + 4
     cmd = HOP + 'docker exec -i --user 1000:1000 ' + CONTAINER + ' python3 - check-capture '
-    cmd += source_video_id + ' ' + str(monitor_position) + ' 1'
+    cmd += f'{source_video_id} {monitor.position} {int(monitor.can_retry)}'
     try:
         result = subprocess.run(SSH + [cmd], input=pathlib.Path(__file__).with_name('vm_youtube_feed.py').read_bytes(),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, check=True)
         value = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
-        return
-    if value == 'ended':
-        if not monitor_end or monitor_end[0] != monitor_lease:
-            monitor_end = (monitor_lease, round(time.monotonic() - capture_started_at, 2))
-    elif type(value) is int and value >= 0:
-        monitor_end = None
-        monitor_position = value
-        monitor_sample = (monitor_lease, value, round(time.monotonic() - capture_started_at, 2))
-    elif value == 'native-error':
-        monitor_retries = 2
-    elif value == 'retried':
-        monitor_retries += 1
-        monitor_next = now + 15
-        print(f'Firefox player error: retry {monitor_retries} at {monitor_position}s', flush=True)
+        value = None
+    monitor.observe(now, value, round(time.monotonic() - capture_started_at, 2))
 
 
 def check_idle_source(now):
@@ -615,7 +642,7 @@ def control_commands(action, video_id=None, start_at=0):
     return [xdotool+'key '+key]
 
 
-def open_source(video_id, start_at, title=None, *, live=False, skip=True, quality=None):
+def open_source(video_id, start_at, *, live=False, skip=True, quality=None):
     global native_relay
     commands = control_commands('open', video_id, start_at)
     close_native()
@@ -673,10 +700,9 @@ def confirm_source_position(video_id, start_at):
     return False
 
 
-def normalize_source_title(expected):
-    if not isinstance(expected, str) or not expected.strip() or len(expected) > 200 or not expected.isprintable():
-        raise ValueError('Invalid source title')
-    return ' '.join(expected.casefold().split())
+def owns_source(lease, video_id):
+    return (source_owner is not None and secrets.compare_digest(lease, source_owner)
+            and video_id is not None and video_id == source_video_id)
 
 
 def wait_for_source_video(video_id):
@@ -723,7 +749,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(payload))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.write_payload(payload)
 
     def do_POST(self):
-        global capture_lease
+        global capture_lease, source_owner, capture_monitor
         if self.path not in ('/capture/control', '/capture/start', '/capture/stop'):
             self.send_error(404); return
         if self.headers.get('Origin') not in ORIGINS or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
@@ -736,32 +762,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError('Expected an object')
+            # A single-use lease exists before opening Firefox, so even a
+            # cancelled open or a lost start response has scoped cleanup.
+            lease = body.get('lease')
+            if not isinstance(lease, str) or not re.fullmatch(r'[0-9a-f]{32}', lease):
+                raise ValueError('Missing capture lease')
+            video_id = body.get('videoId')
             if self.path == '/capture/start':
-                if set(body) - {'quality', 'videoId'} or ('quality' in body and not isinstance(body['quality'], str)):
+                if set(body) - {'quality', 'videoId', 'lease'} or ('quality' in body and not isinstance(body['quality'], str)):
                     raise ValueError('Unexpected capture arguments')
                 with capture_controls():
-                    video_id = body.get('videoId')
+                    if not owns_source(lease, video_id):
+                        self.json_error(409, 'This Firefox session has been replaced.')
+                        return
                     require_video_fullscreen(video_id)
                     start_capture(body.get('quality'), video_id)
                     remember_source(video_id)
-                    capture_lease = secrets.token_hex(16)
+                    capture_lease = lease
                     response['lease'] = capture_lease
                     response['tag'] = capture_tag(capture_lease)
                     print('Firefox capture started with fullscreen video confirmed.', flush=True)
             elif self.path == '/capture/stop':
-                lease = body.get('lease')
-                if set(body) - {'lease'} or ('lease' in body and
-                        (not isinstance(lease, str) or not re.fullmatch(r'[0-9a-f]{32}', lease))):
+                if set(body) != {'lease'}:
                     raise ValueError('Unexpected capture arguments')
                 # Also wait for Firefox control to finish if its client timed out.
                 with capture_controls():
-                    if lease is not None and (not capture_lease or not secrets.compare_digest(lease, capture_lease)):
+                    if not source_owner or not secrets.compare_digest(lease, source_owner):
                         response['released'] = False
                     else:
                         stop_capture()
                         try:
                             outcome = pause_source()
-                            capture_lease = None
+                            capture_lease = source_owner = None
+                            capture_monitor = None
                             response['sourcePaused'] = outcome != 'closed'
                             if outcome == 'closed':
                                 response['sourceClosed'] = True
@@ -777,10 +810,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if 'startAt' in body and (action not in ('open', 'play') or type(start_at) is not int
                                           or not 0 <= start_at <= 604800):
                     raise ValueError('Invalid playback position')
-                video_id = body.get('videoId')
-                title = body.get('title')
-                if action == 'open' and 'title' in body:
-                    normalize_source_title(title)
                 if action in ('open', 'play'):
                     if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
                         raise ValueError('Invalid YouTube video ID')
@@ -788,26 +817,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     commands = control_commands(action)
                 with capture_controls():
                     if action == 'open':
+                        if capture_lease:
+                            # A new selection needs a fresh encoder timeline.
+                            stop_capture()
                         capture_lease = None
+                        source_owner = lease
+                        capture_monitor = CaptureMonitor(lease, start_at)
                         remember_source(video_id)
                         source_preferences.update(live=body.get('live') is True,
                             skip=body.get('skipSponsors') is not False, quality=body.get('quality'))
-                        open_source(video_id, start_at, title, **source_preferences)
+                        open_source(video_id, start_at, **source_preferences)
                         response['sourceKind'] = 'relay' if native_relay else 'watch'
                     elif action == 'play':
+                        if not owns_source(lease, video_id) or capture_lease:
+                            self.json_error(409, 'This Firefox session has been replaced.')
+                            return
                         if source_video_id == video_id and source_resume_at is not None:
                             wait_for_blank_title(timeout=1)
                             start_at = start_at or min(source_resume_at, 604800)
                             open_source(video_id, start_at, **source_preferences)
+                            capture_monitor = CaptureMonitor(lease, start_at)
                         remember_source(video_id)
                         response['sourcePlaying'] = ensure_source_playing(video_id)
-                        capture_lease = None
                         if start_at and response['sourcePlaying']:
                             response['positionConfirmed'] = confirm_source_position(video_id, start_at)
                     else:
-                        lease = body.get('lease')
-                        if not isinstance(lease, str) or not re.fullmatch(r'[0-9a-f]{32}', lease):
-                            raise ValueError('Missing capture lease')
                         if not capture_lease or not secrets.compare_digest(lease, capture_lease):
                             self.json_error(409, 'This Firefox session has been replaced.')
                             return

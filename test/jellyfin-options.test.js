@@ -204,6 +204,7 @@ test('Jellyfin grants isolate tracks, text delivery and ordered watch reports', 
   const fragments = (await playlist.text()).split('\n').filter(row => row.startsWith('/jf/'));
   const first = await get(fragments[0]);
   assert.equal(first.status, 206);
+  assert.match(first.headers.get('server-timing'), /^jellyfin;dur=\d+$/);
   assert.equal(first.headers.get('content-range'), 'bytes 0-35/36');
   assert.equal(Buffer.from(await first.arrayBuffer()).readBigInt64BE(28), 0n);
   const second = await get(fragments[1]);

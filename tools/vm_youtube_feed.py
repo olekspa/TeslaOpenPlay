@@ -399,8 +399,9 @@ if (api.getVideoData?.()?.video_id !== id) return null;
 if (v.ended && !v.error) return 'ended';
 if (!v.paused && v.readyState >= 2) return Math.floor(v.currentTime);
 const error = p.querySelector('.ytp-error-content-wrap');
-if (retry && !v.ended && v.readyState === 0 && api.getPlayerState?.() === -1 &&
+if (!v.ended && v.readyState === 0 && api.getPlayerState?.() === -1 &&
     error?.getClientRects().length && error.textContent.trim() && typeof api.loadVideoById === 'function') {
+  if (!retry) return 'watch-error';
   api.loadVideoById(id, position);
   return 'retried';
 }

@@ -1,4 +1,4 @@
-import { playbackTracks, readSubtitles, reportProgress, validPosition } from './jellyfin-playback.mjs';
+import { audioLanguage, hasLighterSource, playbackSources, readSubtitles, reportProgress, validPosition } from './jellyfin-playback.mjs';
 import { searchYouTube, getYouTubeStreams, getSponsors, proxyYouTube } from './youtube.mjs';
 import { createJellyfinHls, jellyfinHlsRoute, jellyfinQuality, normalizeJellyfinFragment, rewriteJellyfinPlaylist } from './jellyfin-hls.mjs';
 import { hashSessionId, openSessionStore } from './jellyfin-sessions.mjs';
@@ -47,6 +47,7 @@ const maxBodyBytes = 32 * 1024;
 const maxPlaybackInfoBytes = 12 * 1024 * 1024;
 const maxPlaybackLookups = 2;
 let playbackLookups = 0;
+let lastYouTubeRead = -Infinity;
 const cataloguePageSize = 12;
 const jellyfinId = /^[a-f0-9]{32}$|^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const catalogueTypes = 'Movie,Series,Season,Episode,BoxSet,Folder,Video';
@@ -254,7 +255,10 @@ function catalogueCards(session, items, includeResume = false) {
     const folder = item.IsFolder === true || ['CollectionFolder', 'Series', 'Season', 'BoxSet', 'Folder'].includes(item.Type);
     const imageTag = typeof item.ImageTags?.Primary === 'string' ? item.ImageTags.Primary : '';
     session.catalogue.delete(item.Id);
-    while (session.catalogue.size >= 512) session.catalogue.delete(session.catalogue.keys().next().value);
+    while (session.catalogue.size >= 512) {
+      session.catalogue.delete(session.catalogue.keys().next().value);
+      session.catalogueEvicted = true;
+    }
     session.catalogue.set(item.Id, { folder, imageTag, type: item.Type, library: item.CollectionType });
     const ticks = item.UserData?.PlaybackPositionTicks;
     const duration = item.RunTimeTicks;
@@ -307,7 +311,22 @@ async function jellyfinCatalogue(req, res, url) {
   if (!jellyfinId.test(parent) || !/^\d{1,7}$/.test(start)) {
     return send(res, 400, { error: 'Invalid Jellyfin catalogue request.' });
   }
-  const folder = session.catalogue?.get(parent);
+  let folder = session.catalogue?.get(parent);
+  if (!folder && session.catalogueEvicted) {
+    // Older cards remain visible in long searches. Re-establish membership
+    // and type through Jellyfin under the current user's token.
+    const item = await requestJson(jellyfinBase + '/Items/' + parent + '?' +
+      new URLSearchParams({ userId: session.userId, enableUserData: 'false' }),
+    { ...options, timeout: 6000 }).catch(error => {
+      if (![403, 404].includes(error.status)) throw error;
+    });
+    if (session.revoked) return send(res, 401, { error: 'Sign in to Jellyfin.' });
+    if (jellyfinId.test(item?.Id) && item.Id.replaceAll('-', '').toLowerCase() === parent.replaceAll('-', '').toLowerCase()
+        && ['CollectionFolder', 'Series', 'Season', 'BoxSet', 'Folder'].includes(item.Type)) {
+      catalogueCards(session, [{ ...item, Id: parent }]);
+      folder = session.catalogue.get(parent);
+    }
+  }
   if (!folder?.folder) return send(res, 404, { error: 'Open the Jellyfin library again to browse this folder.' });
   // Keep a folder in the bounded cache while its children are paged in.
   session.catalogue.delete(parent);
@@ -355,7 +374,13 @@ async function route(req, res) {
   if (req.method === 'POST' && url.pathname.startsWith('/api/jellyfin/') && !sameOriginRequest(req)) {
     return send(res, 403, { error: 'Same-origin request required.' });
   }
-  if (url.pathname === '/api/health') return send(res, 200, { ok: true, revision, renderer: 'mediabunny-canvas', youtubeBackend: 'yt-dlp', jellyfinConfigured: Boolean(jellyfinBase) });
+  if (url.pathname === '/api/health') {
+    // A buffered player may have no open TCP connection between segments.
+    const playbackActive = playbackLookups > 0 || performance.now() - lastYouTubeRead < 30_000 ||
+      Array.from(sessions.values()).some(session => session.media.size > 0);
+    return send(res, 200, { ok: true, revision, renderer: 'mediabunny-canvas',
+      youtubeBackend: 'yt-dlp', jellyfinConfigured: Boolean(jellyfinBase), playbackActive });
+  }
   if (url.pathname === '/api/capabilities') {
     const playbackCheck = !apiOnly && (await Promise.all([480, 720].map(height => staticFile(path.join(dist, 'assets', `openplay-check-${height}.m3u8`))))).every(Boolean);
     return send(res, 200, { revision, secureContext: Boolean(req.socket.encrypted) || host === '127.0.0.1' || host === 'localhost', webCodecs: 'browser-detected', canvasRenderer: true, localCapture, signedInYoutube, playbackCheck, notes: ['WebCodecs decode mode depends on the browser and codec.', 'No <video> element is used by the custom renderer.'] });
@@ -572,11 +597,18 @@ async function route(req, res) {
     const firstSource = url.searchParams.get('source') ?? '0';
     if (!/^\d{1,6}$/.test(firstSource)) return send(res, 400, { error: 'Invalid Jellyfin source.' });
     const audio = url.searchParams.get('audio');
-    const language = url.searchParams.get('language');
+    const preference = url.searchParams.get('language');
+    const version = url.searchParams.get('version');
+    const exclude = url.searchParams.get('exclude');
+    const lighter = url.searchParams.get('lighter') === '1';
+    if ([version, exclude].some(v => v !== null && !/^[A-Za-z0-9_-]{24}$/.test(v)) || (lighter && !version)) {
+      return send(res, 400, { error: 'Invalid Jellyfin version.' });
+    }
     if ((audio !== null && (!/^\d{1,5}$/.test(audio) || Number(audio) > 65535)) ||
-        (language !== null && !/^[a-z]{3}$/.test(language))) {
+        (preference !== null && !/^[a-z]{2,3}(?:[-_][a-z0-9]{2,8}){0,2}$/i.test(preference))) {
       return send(res, 400, { error: 'Invalid audio track.' });
     }
+    const language = preference ? audioLanguage(preference) : undefined;
     const requested = audio === null ? undefined : Number(audio);
     const quality = url.searchParams.get('quality');
     if (quality !== null && quality !== '480') return send(res, 400, { error: 'Invalid playback quality.' });
@@ -611,7 +643,8 @@ async function route(req, res) {
     try {
       data = await requestJson(`${jellyfinBase}/Items/${encodeURIComponent(itemId)}/PlaybackInfo?UserId=${encodeURIComponent(session.userId)}`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'Authorization': authHeader(session) },
-        body: JSON.stringify({ DeviceProfile: profile, MaxStreamingBitrate: bitrate, MaxAudioChannels: 2, AudioStreamIndex: requested, ...force }),
+        body: JSON.stringify({ DeviceProfile: profile, MaxStreamingBitrate: bitrate, MaxAudioChannels: 2,
+          AudioStreamIndex: version ? undefined : requested, ...force }),
         timeout: 65_000, signal: controller.signal, limit: maxPlaybackInfoBytes,
       });
     } catch (error) {
@@ -633,11 +666,11 @@ async function route(req, res) {
     const canDirect = candidate => !conversion && candidate.SupportsDirectPlay && candidate.Id && fits(candidate);
     const canUse = candidate => Boolean(canDirect(candidate) ||
       (candidate.SupportsTranscoding && candidate.TranscodingUrl));
-    for (let index = Number(firstSource); index < sources.length; index++) {
-      const source = sources[index];
-      if (!canUse(source)) continue;
-      const tracks = playbackTracks(source, requested, language);
-      if (requested !== undefined && tracks.audioIndex === undefined) {
+    const candidates = playbackSources(sources, { session, itemId, first: Number(firstSource),
+      version, exclude, lighter, requested, language, canUse });
+    for (const [slot, candidate] of candidates.entries()) {
+      const { source, index, tracks } = candidate;
+      if (!version && requested !== undefined && tracks.audioIndex === undefined) {
         return send(res, 400, { error: 'This audio track is no longer available.' });
       }
       const direct = canDirect(source) && !(tracks.audioIndex != null && tracks.audioOrdinal == null);
@@ -656,10 +689,12 @@ async function route(req, res) {
         }
       }
       if (!hls && !direct) continue;
-      const nextSource = sources.findIndex((candidate, slot) => slot > index && canUse(candidate));
+      const next = candidates[slot + 1];
       const selection = {
         ...tracks, audioOrdinal: hls ? undefined : tracks.audioOrdinal,
-        itemId, grant: key, sourceIndex: index, nextSource: nextSource < 0 ? null : nextSource,
+        itemId, grant: key, sourceIndex: index, version: candidate.key,
+        nextSource: next?.index ?? null, nextVersion: next?.key,
+        hasLighter: Boolean(hls && !lighter && hasLighterSource(candidates, candidate)),
         duration: Number(source.RunTimeTicks || 0) / 10_000_000,
         sourceHeight: source.MediaStreams?.find(stream => stream.Type === 'Video')?.Height,
         sourceBitrate: source.Bitrate,
@@ -686,6 +721,7 @@ async function route(req, res) {
       session.media.set(key, { ...grant, path: streamPath, url: jellyfinBase + streamPath + '?' + query });
       return send(res, 200, { ...selection, streamUrl: '/jf' + streamPath + '?play=' + key, serverTranscoding: false });
     }
+    if (lighter) return send(res, 409, { error: 'No lighter version with compatible audio is available.' });
     return send(res, 415, { error: bandwidthSaver
       ? 'Jellyfin could not prepare a stream within the 480p limit. Try 720p preferred.'
       : 'Jellyfin could not prepare a compatible stream within the 720p preference.' });
@@ -748,6 +784,7 @@ async function route(req, res) {
     return;
   }
   if (url.pathname.startsWith('/api/youtube/media/')) {
+    lastYouTubeRead = performance.now();
     return proxyYouTube(req, res, url.pathname.split('/').at(-1));
   }
   if (url.pathname.startsWith('/jf/')) {
@@ -781,6 +818,7 @@ async function route(req, res) {
     const signals = [controller.signal, stream.controller.signal];
     if (hls) signals.push(AbortSignal.timeout(70_000));
     const signal = AbortSignal.any(signals);
+    const lookupStart = performance.now();
     let upstream;
     try {
       upstream = await fetch(streamUrl, { method: req.method, headers, redirect: 'manual', signal });
@@ -799,6 +837,8 @@ async function route(req, res) {
       return res.end(rewritten);
     }
     const responseHeaders = { 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': mediaPolicy };
+    // Separate upstream segment preparation from time spent delivering it to the browser.
+    if (hls && upstream.ok) responseHeaders['server-timing'] = 'jellyfin;dur=' + Math.round(performance.now() - lookupStart);
     for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) if (upstream.headers.has(key)) responseHeaders[key] = upstream.headers.get(key);
     if (upstream.headers.has('content-encoding')) delete responseHeaders['content-length']; // Fetch decodes the body.
     res.writeHead(upstream.status, responseHeaders);

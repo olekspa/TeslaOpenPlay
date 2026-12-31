@@ -154,6 +154,9 @@ export const shell = `<header class="topbar">
     <div><dt>Failed requests</dt><dd data-metric="failedRequests">—</dd></div>
     <div><dt>Longest wait for headers</dt><dd data-metric="headerWait">—</dd></div>
     <div><dt>Audio ahead</dt><dd data-metric="audioAhead">—</dd></div>
+    <div><dt>Firefox source position</dt><dd data-metric="sourceTime">—</dd></div>
+    <div><dt>Audio buffers with sound / scheduled</dt><dd data-metric="audioActivity">—</dd></div>
+    <div><dt>Audio gaps over 10 ms · longest</dt><dd data-metric="audioGaps">—</dd></div>
   </dl>
   <p>Selection time includes source preparation and excludes the still preview. Decoder measurements reset when a stream opens. Frame wait includes reading and decoding. Request counts and header times cover decoder fetches only. They exclude native browser audio and download time after headers.</p>
   <button id="copy-playback-report" type="button" disabled>Copy playback report</button>

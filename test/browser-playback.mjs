@@ -1,5 +1,5 @@
 import { checkInterface, checkAutoFallback } from './browser-interface.mjs';
-import { checkJellyfinOptions } from './browser-jellyfin.mjs';
+import { checkJellyfinOptions, checkIndependentShelves, checkSlowSource } from './browser-jellyfin.mjs';
 import { checkControls } from './browser-controls.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -63,7 +63,9 @@ try {
     await checkYouTubeJumps(await context.newPage());
     await checkInterface(await context.newPage(), app);
     await checkJellyfinOptions(await context.newPage(), app);
+    await checkIndependentShelves(await context.newPage(), app);
     await checkAutoFallback(await context.newPage(), app);
+    await checkSlowSource(await context.newPage(), app);
     for (const service of ['jellyfin', 'youtube']) await checkControls(await context.newPage(), app, service);
   } finally {
     await context.close();
@@ -692,6 +694,8 @@ async function checkPlayback(page, { quality, width, height }) {
   assert.ok(copied.includes(`Canvas resolution: ${width} × ${height}`));
   assert.match(copied, /Media requests: [1-9]\d*/);
   assert.match(copied, /Failed requests: 0/);
+  assert.match(copied, /Audio buffers with sound \/ scheduled: [1-9]\d* \/ [1-9]\d*/);
+  assert.match(copied, /Audio gaps over 10 ms · longest: 0 · 0 ms/);
   assert.match(copied, /Longest wait for headers: \d+ ms/);
   assert.ok(copied.includes(`Longest gap between draws: ${gap}`));
   assert.match(copied, /Draw gaps of 250 ms or more: \d+/);

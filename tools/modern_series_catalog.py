@@ -385,9 +385,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             if path == '/manifest.json':
-                # Cold catalog pages can take longer than 12 seconds. Stay under
-                # the plugin's 30-second deadline without slowing interactive lookups.
-                value = fetch(path, timeout=26 if p.path.startswith('/catalog/') else 12)
+                value = fetch(path)
                 value['catalogs'].append({'id': CATALOG, 'type': 'series', 'name': NAME, 'extra': [{'name': 'skip', 'isRequired': False}]})
                 value['catalogs'].insert(0,{'id':SEARCH, 'type':'series','name':'Series search','extra':[{'name':'search','isRequired':True}]})
             elif p.path.startswith('/catalog/series/'+SEARCH+'/'):
@@ -402,7 +400,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 start = int(match[1] or 0)
                 value = {'metas': json.loads(OUTPUT.read_text())['metas'][start:start + 100]}
             elif p.path.split('/')[1] in ('catalog', 'meta', 'stream', 'subtitles', 'addon_catalog'):
-                value = fetch(path)
+                # Give cold catalogue pages more time within the plugin's
+                # 30-second deadline. Keep interactive lookups short.
+                value = fetch(path, timeout=26 if p.path.startswith('/catalog/') else 12)
                 if p.path.startswith(('/stream/movie/', '/stream/series/')) and isinstance(value, dict) and 'streams' in value:
                     value['streams'] = prefer_russian_audio(value['streams'], p.path)
             else:

@@ -1,5 +1,136 @@
 import assert from 'node:assert/strict';
 
+export async function checkIndependentShelves(page, app) {
+  const allowCollections = Promise.withResolvers();
+  const id = 'a'.repeat(32), version = 'r'.repeat(24);
+  const opens = [];
+  page.setDefaultTimeout(8000);
+  await page.addInitScript(() => localStorage.setItem('openplay-jf-audio-language', 'rus'));
+  await page.route('**/api/jellyfin/me', r => r.fulfill({ json: { user: { id: 'fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue?*', async r => {
+    const query = new URL(r.request().url()).searchParams;
+    if (query.has('parent')) {
+      await allowCollections.promise;
+      return r.fulfill({ json: { items: [{ id, folder: true, name: 'Late collection' }] } });
+    }
+    if (query.get('shelf') === 'resume') return r.fulfill({ json: {
+      continuing: [{ id, name: 'Ready film', type: 'Movie', duration: 60, resumeAt: 10 }],
+    } });
+    if (query.get('shelf') === 'latest') return r.fulfill({ status: 502, json: { error: 'Delayed feed' } });
+    return r.fulfill({ json: { shelf: 'libraries', items: [],
+      libraries: [{ id, name: 'Collections', collections: true, folder: true }] } });
+  });
+  await page.route('**/api/jellyfin/playback/*', r => {
+    const query = Object.fromEntries(new URL(r.request().url()).searchParams);
+    opens.push(query);
+    const reordered = opens.length > 1;
+    const correct = !reordered || (query.version === version && query.language === 'rus');
+    const index = reordered ? 5 : 1;
+    return r.fulfill({ json: {
+      version, sourceIndex: reordered ? 1 : 0, duration: 60, audioIndex: index,
+      audioTracks: [{ index, language: correct ? 'rus' : 'eng' }], grant: 'b'.repeat(32),
+      streamUrl: '/assets/openplay-check-480.m3u8',
+    } });
+  });
+  await page.route('**/api/jellyfin/release', r => r.fulfill({ json: { ok: true } }));
+  try {
+    await page.goto(app.href);
+    await page.click('[data-tab=jellyfin]');
+    const film = page.getByText('Ready film', { exact: true });
+    await film.waitFor({ timeout: 3000 });
+    const before = await film.boundingBox();
+    allowCollections.resolve();
+    await page.getByText('Late collection', { exact: true }).waitFor();
+    assert.deepEqual(await film.boundingBox(), before);
+    await film.click();
+    await page.waitForSelector('#playback-resolution');
+    await page.click('#toggle');
+    await page.waitForSelector('.player-panel[data-state=paused]');
+    await page.click('#toggle');
+    await page.waitForSelector('.player-panel[data-state=playing]');
+    assert.equal(opens.length, 2);
+    assert.equal(opens[1].version, version);
+    assert.equal(opens[1].language, 'rus');
+    assert.match(await page.textContent('#audio-track option:checked'), /Russian.*#5/);
+    await page.click('#stop');
+    console.log('Independent shelves stayed fixed and resumed Russian audio after a version reorder.');
+  } finally {
+    allowCollections.resolve();
+    await page.close();
+  }
+}
+
+export async function checkSlowSource(page, app) {
+  // Real HLS playback with synthetic upstream timings. Hold the next
+  // segment so the audio reserve actually falls below the Auto threshold.
+  const gate = Promise.withResolvers();
+  const opens = [], releases = [];
+  let previousPosition;
+  const key = 'a'.repeat(24);
+  await page.addInitScript(() => {
+    localStorage.setItem('openplay-jf-quality', 'auto');
+    localStorage.setItem('openplay-jf-audio-language', 'rus');
+    Object.defineProperty(navigator, 'connection', { value: { saveData: true } });
+    const Observer = window.PerformanceObserver;
+    window.PerformanceObserver = class extends Observer {
+      constructor(callback) {
+        super(list => callback({ getEntries: () => list.getEntries().map(e =>
+          e.name.includes('openplay-check-480-') ? { name: e.name, transferSize: 1024, duration: 2600,
+            responseStatus: 200, serverTiming: [{ name: 'jellyfin', duration: 2490 }] } : e) }));
+      }
+    };
+  });
+  await page.route('**/api/jellyfin/me', r => r.fulfill({ json: { user: { id: 'fixture' } } }));
+  await page.route('**/api/jellyfin/catalogue?*', r => r.fulfill({ json: {
+    libraries: [], items: [{ id: 'c'.repeat(32), name: 'Slow file', type: 'Movie' }],
+  } }));
+  await page.route('**/api/jellyfin/release', r => {
+    releases.push(r.request().postDataJSON().grant);
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/api/jellyfin/playback/*', async r => {
+    const query = Object.fromEntries(new URL(r.request().url()).searchParams);
+    opens.push(query);
+    const alternate = query.lighter === '1';
+    if (alternate) {
+      previousPosition = Number(await page.inputValue('#seek'));
+      gate.resolve();
+    }
+    return r.fulfill({ json: {
+      sourceIndex: alternate ? 0 : 1, version: alternate ? 'b'.repeat(24) : key,
+      audioTracks: [{ index: 5, language: 'rus' }], audioIndex: 5, duration: 60,
+      sourceHeight: alternate ? 720 : 2160, serverTranscoding: true, hasLighter: true,
+      grant: String(opens.length).padStart(32, '0'), streamUrl: '/assets/openplay-check-480.m3u8',
+    } });
+  });
+  await page.route('**/assets/openplay-check-480-002.m4s', async r => {
+    await gate.promise;
+    await r.continue();
+  });
+  try {
+    await page.goto(app.href);
+    await page.click('[data-tab=jellyfin]');
+    await page.click('.jf-card');
+    await page.waitForFunction(() => document.querySelector('#message').textContent.includes('lighter version') &&
+      document.querySelector('.player-panel').dataset.state === 'playing', null, { timeout: 14000 });
+    assert.ok(previousPosition > 25, 'expected a mid-stream transition');
+    assert.ok(Number(await page.inputValue('#seek')) >= previousPosition - 2, 'the replacement lost the current position');
+    await page.waitForFunction(() => Number(document.querySelector('#seek').value) > 72, null, { timeout: 5000 });
+    assert.equal(opens.length, 2);
+    assert.deepEqual(releases, ['1'.padStart(32, '0')]);
+    assert.equal(opens[1].version, key);
+    assert.equal(opens[1].lighter, '1');
+    assert.equal(opens[1].language, 'rus');
+    assert.equal(opens[1].quality, '480');
+    assert.equal(opens[1].audio, undefined);
+    await page.click('#stop');
+    console.log('Jellyfin Auto switched input once during slow preparation at 480p and retained Russian audio.');
+  } finally {
+    gate.resolve();
+    await page.close();
+  }
+}
+
 // Exercise the real decoder with local HLS, and optionally a synthetic MP4
 // carrying a 330 Hz first track and an 880 Hz second track.
 export async function checkJellyfinOptions(page, app, dualAudio) {

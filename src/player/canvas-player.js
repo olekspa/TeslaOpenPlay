@@ -46,6 +46,18 @@ const timelineUpdateIntervalMs = 250;
 const longFrameGapMs = 250;
 const videoDecoderErrors = new Set(['NotSupportedError', 'OperationError', 'EncodingError']);
 
+// Approximate signal activity for diagnostics only. No samples are retained,
+// and quiet content never participates in stall detection or recovery.
+function hasSignal(buffer, offset) {
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const samples = buffer.getChannelData(channel);
+    for (let i = Math.floor(offset * buffer.sampleRate); i < samples.length; i += 16) {
+      if (Math.abs(samples[i]) > 0.002) return true;
+    }
+  }
+  return false;
+}
+
 let decoderModule;
 function loadDecoder() {
   return decoderModule ??= import('mediabunny')
@@ -122,6 +134,7 @@ export class CanvasPlayer {
       lastDrawAt: null, longestFrameGapMs: null, longFrameGaps: 0,
       drawIntervals: 0, drawElapsedMs: 0, requests: 0, failedRequests: 0, headerWaitMaxMs: null,
       framesDrawn: 0, lateFrames: 0, width: 0, height: 0, audioEnd: null, audioOutput: null,
+      audioBuffers: 0, activeBuffers: 0, audioGaps: 0, maxAudioGapMs: 0,
       hardwareAcceleration,
     };
     this.ended = false;
@@ -340,10 +353,19 @@ export class CanvasPlayer {
           }
           return;
         }
-        if (monitor && metrics.firstFrameMs !== null &&
-            monitor.delivery.shouldReduce(this.getDiagnostics(now).audioAheadMs, hidden, this.duration - this.position)) {
-          this.fail(Object.assign(new Error('Slow media delivery.'), { code: 'PLAYBACK_MEDIA_STALLED' }), generation);
-          return;
+        if (monitor && metrics.firstFrameMs !== null) {
+          const action = monitor.delivery.action(this.getDiagnostics(now).audioAheadMs, hidden,
+            this.duration - this.position, options.adaptOnLateFrames, options.canSwitchVersion);
+          if (action === 'limit') {
+            if (!metrics.deliveryWarning) options.onDeliveryLimit?.();
+            metrics.deliveryWarning = true;
+          } else if (action) {
+            this.syncOnDemandTime();
+            this.fail(Object.assign(new Error('Slow media delivery.'), {
+              code: action === 'lighter' ? 'JELLYFIN_SOURCE_SLOW' : 'PLAYBACK_MEDIA_STALLED',
+            }), generation);
+            return;
+          }
         }
         const stalled = progress.check(now, current, !hidden);
         if (!stalled) return;
@@ -510,6 +532,13 @@ export class CanvasPlayer {
       this.nodes.add(node);
       node.onended = () => this.releaseAudioNode(node);
       node.connect(this.audio.destination);
+      const stats = this.metrics;
+      if (stats.audioBuffers && begin - audioEnd > 0.010) {
+        stats.audioGaps++;
+        stats.maxAudioGapMs = Math.max(stats.maxAudioGapMs, (begin - audioEnd) * 1000);
+      }
+      stats.audioBuffers = (stats.audioBuffers ?? 0) + 1;
+      if (hasSignal(item.buffer, offset)) stats.activeBuffers = (stats.activeBuffers ?? 0) + 1;
       // A buffer that straddles a seek must begin on the new playback
       // clock, even when its original timestamp predates the seek.
       node.start(begin, offset);
@@ -559,6 +588,8 @@ export class CanvasPlayer {
       }
     }
     return { firstFrameMs, frameWaitMaxMs, framesDrawn, lateFrames, drawWindowMs, drawFps, width, height, audioAheadMs, audioOutput, hardwareAcceleration,
+      audioBuffers: this.metrics.audioBuffers ?? 0, activeBuffers: this.metrics.activeBuffers ?? 0,
+      audioGaps: this.metrics.audioGaps ?? 0, maxAudioGapMs: this.metrics.maxAudioGapMs ?? 0,
       requests: this.metrics.requests ?? 0, failedRequests: this.metrics.failedRequests ?? 0,
       headerWaitMaxMs: this.metrics.headerWaitMaxMs ?? null,
       longestFrameGapMs: gapInProgress ? Math.max(longestFrameGapMs ?? 0, currentGap) : longestFrameGapMs,

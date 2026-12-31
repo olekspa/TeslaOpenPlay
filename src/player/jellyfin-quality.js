@@ -31,12 +31,24 @@ export function segmentDurations(playlist, base, durations = new Map()) {
 
 export class DeliveryWindow {
   slow = 0;
-  record(duration, transfer) {
+  slowSource = 0;
+  record(duration, transfer, upstreamMs) {
     if (!duration || !Number.isFinite(transfer)) return;
     this.slow = transfer > duration * 0.95 ? this.slow + 1 : 0;
+    // A segment taking longer to prepare than its own duration leaves no
+    // margin for delivery. Don't infer this from network latency alone.
+    this.slowSource = upstreamMs > duration && upstreamMs >= transfer * 0.75 ? this.slowSource + 1 : 0;
   }
   shouldReduce(audioAhead, hidden, remaining) {
     return !hidden && remaining > 5 && this.slow >= 2 && audioAhead != null && audioAhead < 1150;
+  }
+  action(audioAhead, hidden, remaining, canReduce, canSwitch) {
+    if (!this.shouldReduce(audioAhead, hidden, remaining)) return;
+    if (this.slowSource >= 2) {
+      if (canSwitch) return 'lighter';
+      if (!canReduce) return 'limit';
+    }
+    if (canReduce) return 'saver';
   }
 }
 
@@ -47,13 +59,14 @@ export function monitorDelivery(fetchMedia, signal) {
   const durations = new Map();
   const requests = new Set();
   const delivery = new DeliveryWindow();
-  const reset = () => { requests.clear(); delivery.slow = 0; };
+  const reset = () => { requests.clear(); delivery.slow = delivery.slowSource = 0; };
   document.addEventListener('visibilitychange', reset, { signal });
   const observer = new PerformanceObserver(list => {
     for (const entry of list.getEntries()) {
       if (!requests.delete(entry.name) || document.hidden || !entry.transferSize ||
           (entry.responseStatus && entry.responseStatus !== 200 && entry.responseStatus !== 206)) continue;
-      delivery.record(durations.get(entry.name), entry.duration);
+      const upstream = entry.serverTiming?.find(t => t.name === 'jellyfin');
+      delivery.record(durations.get(entry.name), entry.duration, upstream?.duration);
     }
   });
   observer.observe({ type: 'resource' });

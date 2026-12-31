@@ -5,6 +5,17 @@ from tools import modern_series_catalog as catalog
 
 
 class SeriesSearch(unittest.TestCase):
+    def test_cold_catalogue_timeout_does_not_slow_interactive_requests(self):
+        import io
+        from unittest.mock import Mock
+        for path, timeout in [('/catalog/movie/popular.json', 26), ('/stream/movie/tt1.json', 12),
+                              ('/meta/movie/tt1.json', 12), ('/manifest.json', 12)]:
+            handler = Mock(path=path, wfile=io.BytesIO())
+            with patch.object(catalog, 'fetch', return_value={'catalogs': []}) as fetch:
+                catalog.Handler.do_GET(handler)
+            handler.send_response.assert_called_once_with(200)
+            self.assertEqual(fetch.call_args.kwargs.get('timeout', 12), timeout)
+
     city = ('tmdb:255570', 'This City Is Ours', None, 2025, 'Drama|Crime', 'United Kingdom', 'BBC One')
 
     def test_missing_words_alias_and_facets(self):

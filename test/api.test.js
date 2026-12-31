@@ -74,6 +74,20 @@ test('Jellyfin fMP4 corrects wrapped encoder preroll without changing payloads o
     return Buffer.concat(await Array.fromAsync(normalizeJellyfinFragment(parts)));
   };
   assert.deepEqual(await normalize(fragment(-2048n)), fragment(0n));
+  const original = fragment(-2048n);
+  const boundary = original.indexOf('mdat') + 4;
+  let bytesRead = 0;
+  async function* splitHeader() {
+    for (const chunk of [original.subarray(0, boundary - 1), original.subarray(boundary - 1, boundary),
+      original.subarray(boundary)]) {
+      bytesRead += chunk.length;
+      yield chunk;
+    }
+  }
+  const stream = normalizeJellyfinFragment(splitHeader());
+  const prefix = (await stream.next()).value;
+  assert.equal(bytesRead, boundary, 'no payload read needed before forwarding a corrected header');
+  assert.deepEqual(Buffer.concat([prefix, ...await Array.fromAsync(stream)]), fragment(0n));
   for (const value of [188408n, 380944n, -99999999n]) {
     assert.deepEqual(await normalize(fragment(value)), fragment(value));
   }

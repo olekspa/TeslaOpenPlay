@@ -10,6 +10,27 @@ spec.loader.exec_module(release)
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_companion_record_excludes_private_files_and_detects_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gateways, catalog = base / 'gateways', base / 'catalog'
+            gateways.mkdir()
+            catalog.mkdir()
+            files = {}
+            for name in release.COMPANIONS:
+                file = (catalog if name.endswith('.py') else gateways) / name
+                file.write_bytes(name.encode())
+                files[name] = dict(revision='a'*40, sha256=release.digest(file.read_bytes()))
+            (gateways / '.env').write_text('private')
+            manifest = dict(companions=files)
+            release.verify_companions(manifest, gateways, catalog)
+            (gateways / 'public_gateway.mjs').write_text('changed')
+            (catalog / 'modern_series_catalog.py').unlink()
+            with self.assertRaisesRegex(ValueError, 'public_gateway.mjs, modern_series_catalog.py'):
+                release.verify_companions(manifest, gateways, catalog)
+            with self.assertRaisesRegex(ValueError, 'unexpected companion'):
+                release.verify_companions(dict(companions={**files, '.env': {}}), gateways, catalog)
+
     def test_release_includes_capture_helpers(self):
         import ast
         proxy = Path(release.__file__).with_name('capture_proxy.py')
@@ -26,6 +47,12 @@ class ReleaseTests(unittest.TestCase):
             system.assert_not_called()
         with patch.object(release, 'fetch', return_value=b'{"state":"idle"}'), patch.object(release, 'output', return_value='busy'):
             with self.assertRaisesRegex(RuntimeError, 'connections'):
+                release.idle()
+        with patch.object(release, 'fetch', return_value=b'{"state":"idle","opening":true}'):
+            with self.assertRaisesRegex(RuntimeError, 'Capture is active'):
+                release.idle()
+        with patch.object(release, 'fetch', side_effect=[b'{"state":"idle"}', b'{"playbackActive":true}']):
+            with self.assertRaisesRegex(RuntimeError, 'Playback is active'):
                 release.idle()
 
     def test_failed_verification_restores_both_service_overrides(self):

@@ -46,6 +46,9 @@ const server = http.createServer((req, res) => {
       return;
     }
     const resultHeaders = { 'cache-control':'no-store', 'x-content-type-options':'nosniff' };
+    if (jellyfinMedia.test(url.pathname) && /^jellyfin;dur=\d+$/.test(response.headers['server-timing'])) {
+      resultHeaders['server-timing'] = response.headers['server-timing'];
+    }
     for (const key of ['content-type','content-length','content-range','accept-ranges','etag','last-modified','content-security-policy','cache-control','retry-after','content-encoding','vary']) if(response.headers[key]) resultHeaders[key]=response.headers[key];
     if (jellyfinSession.test(url.pathname) && response.headers['set-cookie']) resultHeaders['set-cookie'] = response.headers['set-cookie'];
     res.writeHead(response.statusCode || 502, resultHeaders);

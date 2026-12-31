@@ -73,6 +73,14 @@ export class YouTubePlayback {
     this.healthTimer = setTimeout(() => this.checkCapture(session, lease), 4000);
   }
 
+  recoveryPosition(session, failedAt) {
+    // Firefox may be far ahead of the audio that actually reached the viewer.
+    // A stalled source can also produce silence after its last known position.
+    const consumed = this.player.consumedCaptureTime?.();
+    const position = Number.isFinite(consumed) ? viewerPosition(session, consumed) : session.position;
+    return Number.isSafeInteger(failedAt) && failedAt >= 0 ? Math.min(position, failedAt) : position;
+  }
+
   async checkCapture(session, lease) {
     let status;
     try {
@@ -100,11 +108,12 @@ export class YouTubePlayback {
     }
     const failure = captureError(status, this.capture.tag);
     if (failure) {
-      const position = status.firefoxFailedAt;
-      if (status.state === 'source-error' && status.tag === this.capture.tag && !session.item.live &&
-          Number.isSafeInteger(position) && position >= 0) {
+      const ownFailure = status.state === 'source-error' && status.tag && status.tag === this.capture.tag;
+      const position = this.recoveryPosition(session, ownFailure ? status.firefoxFailedAt : undefined);
+      if (ownFailure && !session.item.live) {
         return this.recoverCapture(session, lease, position);
       }
+      if (!session.item.live) session.position = position;
       this.setMode('starting');
       return this.enqueue(() => this.reportFailure(session, new Error(failure)));
     }
@@ -117,7 +126,8 @@ export class YouTubePlayback {
     return this.enqueue(async () => {
       if (this.session !== session) return;
       try {
-        this.message('Firefox playback failed twice. Switching to direct playback...');
+        session.position = position;
+        this.message('Firefox playback failed. Switching to direct playback…');
         await this.player.stop({ keepAudio: true });
         if (this.session !== session) return;
         const warning = await this.releaseSource();
@@ -127,7 +137,6 @@ export class YouTubePlayback {
         session.fellBack = true;
         session.started = false;
         session.refreshed = false;
-        session.position = position;
         session.deadline = Date.now() + DIRECT_START_MS;
         session.sponsors = session.skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
         await this.openDirectOrCapture(session, position);
@@ -179,10 +188,13 @@ export class YouTubePlayback {
       }
       return;
     }
-    // Opening Firefox may have started the source before a capture lease exists.
-    // Cancel the selection and let its queued control finish before stopping it.
+    // Keep ordering with the pending open even when the page is leaving.
     if (this.sourceOwned) {
-      void this.stop().catch(error => { if (!this.session) this.message(error.message); });
+      this.session?.controller.abort();
+      this.session = null;
+      this.setMode('idle');
+      void this.player.stop();
+      void this.enqueue(() => this.releaseSource({ keepalive: true })).catch(() => {});
       return;
     }
     // A seek or decoder retry can be opening again after the first frame.
@@ -323,6 +335,7 @@ export class YouTubePlayback {
       }
     }
     if (this.mode === 'capture') {
+      if (!session.item.live) session.position = this.recoveryPosition(session);
       this.setMode('capture-starting');
       void this.enqueue(() => this.reportFailure(session, error)).catch(() => {});
       return true;
@@ -386,12 +399,14 @@ export class YouTubePlayback {
     await this.player.stop({ keepAudio: true });
     if (this.session !== session) return;
     this.message(status);
+    const lease = this.captureLease = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
     this.sourceOwned = true;
     const lookupAt = performance.now();
-    const opened = await this.capture.open(session.item, position, session.skipSponsors, session.quality);
+    const opened = await this.capture.open(session.item, position, session.skipSponsors, session.quality, lease);
     const playAt = performance.now();
     if (this.session !== session) return;
-    const source = await this.capture.play(session.item.id, position);
+    const source = await this.capture.play(session.item.id, position, lease);
     if (this.session !== session) return;
     const captureAt = performance.now();
     this.message('Waiting for Firefox to present the video…');
@@ -414,7 +429,7 @@ export class YouTubePlayback {
   async startCapture(session) {
     // Retain the lease even if polling fails or is cancelled during startup.
     const { signal } = session.controller;
-    this.captureLease = await this.capture.start(session.item.id, signal, session.quality);
+    this.captureLease = await this.capture.start(session.item.id, signal, session.quality, this.captureLease) ?? this.captureLease;
     if (this.session === session) await this.capture.waitUntilReady?.(signal);
   }
 
@@ -443,17 +458,10 @@ export class YouTubePlayback {
           }
           return;
         }
-        if (!session.item.live) {
-          await this.openCapture(session, session.position, 'Resuming Firefox near the last displayed frame…');
-          return;
-        }
-        this.sourceOwned = true;
-        await this.capture.play(session.item.id, 0);
-        if (this.session !== session) return;
-        await this.startCapture(session);
-        if (this.session !== session) return;
-        this.setMode('capture');
-        this.begin(session.item.title, '/capture/index.m3u8', { live: true });
+        // A pause releases ownership. Even a live broadcast must acquire a
+        // fresh lease rather than playing whichever tab happens to be open.
+        await this.openCapture(session, session.item.live ? 0 : session.position,
+          session.item.live ? 'Reopening the live broadcast…' : 'Resuming Firefox near the last displayed frame…');
       } catch (error) {
         await this.reportFailure(session, error);
       }

@@ -22,6 +22,10 @@ tools/capture_proxy.py tools/firefox_native.py tools/firefox_relay.py tools/star
 tools/vm_capture_reader.py tools/vm_source_control.py tools/vm_youtube_feed.py tools/issue_pairing_pin.mjs tools/public_pairing.mjs package.json package-lock.json
 requirements-youtube.txt LICENSE dist/index.html""".split())
 ASSET = re.compile(r'dist/assets/[\w-]+\.(?:js|css)(?:\.gz|\.br)?')
+# Installed outside the app/capture archive. Never collect runtime config,
+# pairing state, credentials, databases or arbitrary files from these roots.
+COMPANIONS = ('public_gateway.mjs', 'tailnet_gateway.mjs', 'public_pairing.mjs',
+              'modern_series_catalog.py', 'series_collections.py')
 
 
 def output(*args):
@@ -32,11 +36,39 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def build(target):
+def companion_record(rev):
+    result = {}
+    for name in COMPANIONS:
+        path = 'tools/' + name
+        data = subprocess.check_output(['git', 'show', rev + ':' + path])
+        result[name] = dict(revision=output('git', 'log', '-1', '--format=%H', rev, '--', path),
+                            sha256=digest(data))
+    return result
+
+
+def verify_companions(manifest, gateway_dir, catalogue_dir):
+    records = manifest.get('companions', {})
+    if set(records) != set(COMPANIONS):
+        raise ValueError('Missing or unexpected companion records')
+    mismatches = []
+    for name in COMPANIONS:
+        record = records[name]
+        file = (catalogue_dir if name.endswith('.py') else gateway_dir) / name
+        if (not re.fullmatch('[a-f0-9]{40}', record.get('revision', '')) or not file.is_file()
+                or digest(file.read_bytes()) != record.get('sha256')):
+            mismatches.append(name)
+    if mismatches:
+        raise ValueError('Missing or different companion files: ' + ', '.join(mismatches))
+
+
+def build(target, companions=None):
     os.chdir(Path(__file__).resolve().parents[1])
     if output('git', 'status', '--porcelain'):
         raise SystemExit('Commit or isolate outstanding changes before packaging.')
     rev = output('git', 'rev-parse', 'HEAD')
+    records = companion_record(rev)
+    if companions and companions.exists():
+        raise SystemExit('Provide an unused companion directory')
     with tempfile.TemporaryDirectory() as temp:
         # Never ship local public/, .env files, old dist/, or unrelated tools.
         subprocess.run(['node', '--input-type=module', '-e',
@@ -52,7 +84,13 @@ def build(target):
                 files[name] = path.read_bytes()
         if output('git', 'status', '--porcelain') or output('git', 'rev-parse', 'HEAD') != rev:
             raise SystemExit('Checkout changed during build')
-        manifest = dict(revision=rev, files={name: digest(data) for name, data in files.items()})
+        manifest = dict(revision=rev, files={name: digest(data) for name, data in files.items()},
+                        companions=records)
+        if companions:
+            companions.mkdir()
+            for name in COMPANIONS:
+                (companions / name).write_bytes(subprocess.check_output(['git', 'show', rev + ':tools/' + name]))
+            verify_companions(manifest, companions, companions)
         with zipfile.ZipFile(target, 'x', zipfile.ZIP_DEFLATED) as archive:
             for name in sorted(files):
                 archive.writestr(zipfile.ZipInfo(name), files[name], zipfile.ZIP_DEFLATED)
@@ -120,8 +158,11 @@ def fetch(path):
 
 
 def idle():
-    if json.loads(fetch('/capture/status'))['state'] not in ('idle', 'stopped'):
+    capture = json.loads(fetch('/capture/status'))
+    if capture.get('opening') or capture['state'] not in ('idle', 'stopped'):
         raise RuntimeError('Capture is active')
+    if json.loads(fetch('/api/health')).get('playbackActive'):
+        raise RuntimeError('Playback is active or media was recently requested')
     if output('ss', '-Htn', 'state', 'established', 'sport', '=', ':18787'):
         raise RuntimeError('App connections still active')
 
@@ -241,14 +282,28 @@ def report():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['build', 'stage', 'activate', 'rollback', 'status', 'report'])
+    parser.add_argument('action', choices=['build', 'stage', 'activate', 'rollback', 'status', 'report', 'verify-companions'])
     parser.add_argument('path', type=Path, nargs='?')
     parser.add_argument('--sha256')
+    parser.add_argument('--companions', type=Path, help='Export separately deployed tools to a new directory')
+    parser.add_argument('--gateway-dir', type=Path)
+    parser.add_argument('--catalogue-dir', type=Path)
     args = parser.parse_args()
     if args.action == 'build':
         if not args.path:
             parser.error('Provide an unused zip path')
-        return build(args.path.resolve())
+        return build(args.path.resolve(), args.companions.resolve() if args.companions else None)
+    if args.action == 'verify-companions':
+        if not (args.path and args.gateway_dir and args.catalogue_dir):
+            parser.error('Provide an app archive or manifest, --gateway-dir and --catalogue-dir')
+        if zipfile.is_zipfile(args.path):
+            with zipfile.ZipFile(args.path) as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+        else:
+            manifest = json.loads(args.path.read_bytes())
+        verify_companions(manifest, args.gateway_dir, args.catalogue_dir)
+        print('Companion files match the release manifest.')
+        return
     if args.action == 'report':
         return report()
     import fcntl

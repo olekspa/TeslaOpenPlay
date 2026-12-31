@@ -11,7 +11,7 @@ jobs:
   test:
     name: Test and build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -76,4 +76,6 @@ jobs:
           npm run test:browser -- "http://$endpoint"
           npm run test:browser -- "http://$endpoint" --paired-lan
           CHROME_PATH="$(command -v google-chrome)" node test/background-playback.mjs "http://$endpoint" --headless --jellyfin-fixture
+          CHROME_PATH="$(command -v google-chrome)" node test/background-playback.mjs "http://$endpoint" --headless --jellyfin-fixture --public-reserve --delay-timers
           CHROME_PATH="$(command -v google-chrome)" node test/background-playback.mjs "http://$endpoint" --headless --youtube-fixture --delay-timers
+          CHROME_PATH="$(command -v google-chrome)" node test/background-playback.mjs "http://$endpoint" --headless --capture-fixture

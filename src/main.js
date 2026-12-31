@@ -1,6 +1,7 @@
 import { createWatchSync } from './jellyfin-progress.js';
 import { createTrackControls } from './jellyfin-tracks.js';
 import { initialSaver, rememberWeakConnection, monitorDelivery } from './player/jellyfin-quality.js';
+import { alternateVersion, selectionQuery, selectedVersion } from './player/jellyfin-selection.js';
 import { shell } from './shell.js';
 import './style.css';
 import './interface.css';
@@ -396,6 +397,10 @@ function renderDiagnostics() {
     longFrameGaps: stats?.width ? stats.longFrameGaps : '—',
     frameWait: ms(stats?.frameWaitMaxMs),
     audioAhead: stats?.audioAheadMs == null ? '—' : `${ms(stats.audioAheadMs)} · ${stats.audioOutput}`,
+    sourceTime: youtube.mode === 'capture' && youtube.session?.samples?.length
+      ? fmt(youtube.session.samples.at(-1).source) : '—',
+    audioActivity: stats?.audioBuffers ? stats.activeBuffers + ' / ' + stats.audioBuffers : '—',
+    audioGaps: stats?.audioBuffers ? stats.audioGaps + ' · ' + ms(stats.maxAudioGapMs) : '—',
   };
   for (const [name, value] of Object.entries(values)) {
     if (diagnosticFields[name].textContent !== String(value)) diagnosticFields[name].textContent = value;
@@ -792,19 +797,20 @@ const youtube = new YouTubePlayback({
       captureCapability = checkCaptureCapability();
       return captureCapability;
     },
-    open: (item, position, skipSponsors, quality) => capturePost('control', {
+    open: (item, position, skipSponsors, quality, lease) => capturePost('control', {
       live: Boolean(item.live), skipSponsors, quality,
-      action: 'open', videoId: item.id, title: item.title,
+      action: 'open', videoId: item.id, lease,
       ...(position >= 1 ? { startAt: Math.floor(position) } : {}),
     }),
-    play: (videoId, position) => capturePost('control', {
-      action: 'play', videoId,
+    play: (videoId, position, lease) => capturePost('control', {
+      action: 'play', videoId, lease,
       ...(position >= 1 ? { startAt: Math.floor(position) } : {}),
     }),
-    stop: (lease, options) => capturePost('stop', lease ? { lease } : {}, options),
+    stop: (lease, options) => capturePost('stop', { lease }, options),
     control: (action, lease) => capturePost('control', { action, lease }),
-    async start(videoId, signal, quality) {
-      const { lease, tag } = await capturePost('start', { quality, videoId });
+    async start(videoId, signal, quality, owner) {
+      const { lease, tag } = await capturePost('start', { quality, videoId, lease: owner });
+      if (lease !== owner) throw new Error('Firefox ownership changed. Reload the player and try again.');
       this.tag = tag;
       return lease;
     },
@@ -1040,7 +1046,8 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
   let bandwidthSaver = resume?.bandwidthSaver ?? initialSaver(jellyfinQuality.value, qualitySelect.value, navigator.connection);
   let reducedOnStall = resume?.reducedOnStall ?? false;
   let saverUnavailable = resume?.saverUnavailable ?? false;
-  let alternateTried = false;
+  let alternateTried = resume?.alternateTried ?? false;
+  let lighterTried = resume?.lighterTried ?? false;
   let renewed = false;
   let choices = resume ?? {};
   let attempts = 0;
@@ -1072,7 +1079,7 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
     jellyfinWaitTimer = setInterval(tick, 1000);
   }
 
-  async function open(conversion, source = 0, alternateSource = null, position = startAt) {
+  async function open(conversion, source = 0, alternateSource = null, position = startAt, lighter = false) {
     if (request !== playbackRequest) return;
     attempts++;
     jellyfinRetryPosition = position;
@@ -1081,17 +1088,17 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
     try {
       await releaseJellyfinGrant();
       if (request !== playbackRequest) return;
-      const query = new URLSearchParams({ source });
-      if (choices.audioIndex != null) query.set('audio', choices.audioIndex);
-      else if (tracks.language) query.set('language', tracks.language);
-      if (conversion) query.set('conversion', conversion);
-      if (bandwidthSaver) query.set('quality', '480');
+      const query = selectionQuery(choices, tracks.language, { source, conversion, bandwidthSaver, lighter });
       const media = await api('/api/jellyfin/playback/' + encodeURIComponent(item.id) + '?' + query, {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(75_000)]),
       });
       if (request !== playbackRequest) {
         void releaseJellyfinGrant(media.grant).catch(() => {});
         return;
+      }
+      if (lighter && media.duration > 0 && position >= media.duration) {
+        await releaseJellyfinGrant(media.grant);
+        throw Object.assign(new Error('The lighter version ends before your current position.'), { status: 409 });
       }
       jellyfinGrant = media.grant;
       // A different edition may be shorter than Jellyfin's stored resume point.
@@ -1100,9 +1107,8 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
         jellyfinRetryPosition = 0;
       }
       jellyfinResume = choices = {
-        audioIndex: media.audioIndex ?? choices.audioIndex, subtitleIndex: choices.subtitleIndex, delay: choices.delay,
-        automatic, bandwidthSaver, reducedOnStall, saverUnavailable, conversion, source: media.sourceIndex,
-        alternateSource: media.nextSource ?? alternateSource,
+        ...selectedVersion(media, choices, tracks.language), alternateTried, lighterTried,
+        automatic, bandwidthSaver, reducedOnStall, saverUnavailable, conversion,
       };
       tracks.attach(media, jellyfinResume);
       watchSync.attach(media.grant, item, media.duration);
@@ -1116,7 +1122,12 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
         adaptOnLateFrames: canReduceQuality,
         fetchFn: fetchJellyfinMedia, jellyfinHls: media.serverTranscoding,
         audioOrdinal: media.audioOrdinal, onCaptionTime: tracks.render,
-        monitorDelivery: automatic && canReduceQuality && media.streamUrl.includes('.m3u8') ? monitorDelivery : undefined,
+        monitorDelivery: automatic && (canReduceQuality || media.serverTranscoding) &&
+          media.streamUrl.includes('.m3u8') ? monitorDelivery : undefined,
+        canSwitchVersion: media.hasLighter && !lighterTried && attempts < 4,
+        onDeliveryLimit() {
+          if (request === playbackRequest) message('Jellyfin is preparing video slower than playback. No further automatic switch is available.');
+        },
         onPlaybackStage(stage) {
           if (request !== playbackRequest) return;
           if (stage === 'playing') {
@@ -1126,7 +1137,7 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
             const route = media.serverTranscoding ? 'Jellyfin converted stream' : 'Jellyfin direct stream';
             const quality = saverUnavailable ? '480p unavailable · using preferred quality' :
               automatic && bandwidthSaver ? 'Auto selected 480p' : reducedOnStall ? '480p bandwidth saver' : route;
-            message(wasPlaying ? '' : 'Playing · ' + quality);
+            message(wasPlaying ? '' : 'Playing · ' + (lighter ? 'Auto selected a lighter version' : quality));
           } else {
             wait({
               opening: media.serverTranscoding ? 'Waiting for Jellyfin to prepare the stream' : 'Waiting for stream data',
@@ -1146,12 +1157,20 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
             void checkJellyfinSession();
             return true;
           }
-          if (error.code === 'PLAYBACK_MEDIA_STALLED' && played && canReduceQuality && attempts < 4) {
-            if (automatic && !document.hidden) rememberWeakConnection();
-            bandwidthSaver = reducedOnStall = true;
-            const position = player.position;
-            wait('Switching Jellyfin to 480p bandwidth saver');
-            void releasing.then(() => open(conversion, media.sourceIndex, media.nextSource ?? alternateSource, position)).catch(failure => {
+          const switchFile = error.code === 'JELLYFIN_SOURCE_SLOW' && automatic && media.version && !lighterTried;
+          const reduce = error.code === 'PLAYBACK_MEDIA_STALLED' && canReduceQuality;
+          if (played && attempts < 4 && (switchFile || reduce)) {
+            const at = player.position;
+            if (switchFile) {
+              lighterTried = choices.lighterTried = true;
+              wait('Switching to a lighter Jellyfin version');
+            } else {
+              if (automatic && !document.hidden) rememberWeakConnection();
+              bandwidthSaver = reducedOnStall = true;
+              wait('Switching Jellyfin to 480p bandwidth saver');
+            }
+            void releasing.then(() => switchFile ? open(undefined, media.sourceIndex, null, at, true)
+              : open(conversion, media.sourceIndex, media.nextSource ?? alternateSource, at)).catch(failure => {
               if (request !== playbackRequest) return;
               clearJellyfinElapsed();
               player.discardPreparedAudio();
@@ -1184,13 +1203,20 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
     } catch (error) {
       if (request !== playbackRequest || controller.signal.aborted) return;
       clearJellyfinElapsed();
+      if (lighter && error.status === 409 && attempts < 4) {
+        // Source availability changed between the two lookups. Return to the
+        // original position once, with further version switches suppressed.
+        if (!saverUnavailable) bandwidthSaver = true;
+        wait('The lighter version is unavailable. Reopening the current version');
+        return open(choices.conversion, choices.source, null, position);
+      }
       // Some servers cannot transcode to the lower profile. Auto gets one
       // attempt at preferred quality without entering a downgrade loop.
       if (automatic && bandwidthSaver && !saverUnavailable && error.status === 415 && attempts < 4) {
         saverUnavailable = true;
         bandwidthSaver = reducedOnStall = false;
         wait('Trying preferred quality');
-        return open(conversion, source, alternateSource, position);
+        return open(conversion, source, alternateSource, position, lighter);
       }
       if (attempts < 4 && tryAnother(alternateSource)) return;
       player.discardPreparedAudio();
@@ -1201,7 +1227,7 @@ async function playJellyfin(item, startAt = 0, resume, queued) {
     function tryAnother(nextSource) {
       if (alternateTried || !Number.isInteger(nextSource)) return false;
       alternateTried = true;
-      choices = {};
+      choices = alternateVersion(choices);
       void open(undefined, nextSource, null, position);
       return true;
     }
@@ -1373,7 +1399,14 @@ function addJellyfinCards(grid, items, path) {
       card.append(meta);
     }
     if (item.folder) {
-      card.onclick = () => browseJellyfin([...path, item]);
+      card.onclick = () => {
+        const parent = catalogueTrail[path.length];
+        if (parent) {
+          parent.scrollY = window.scrollY;
+          parent.width = window.innerWidth;
+        }
+        return browseJellyfin([...path, item]);
+      };
       grid.append(card);
       continue;
     }
@@ -1455,19 +1488,17 @@ async function browseJellyfin(path, start = 0, search = '', restore = undefined)
         // Start optional shelf requests together, after rendering libraries.
         const collections = data.libraries.find(item => item.collections);
         const shelves = collections ? ['collections', 'resume', 'latest'] : ['resume', 'latest'];
-        const loads = shelves.map(shelf => {
+        // Fill the next free position as soon as a section is ready. A late
+        // response can never insert a row above an existing touch target.
+        await Promise.all(shelves.map(async shelf => {
           const query = shelf === 'collections' ? 'parent=' + encodeURIComponent(collections.id) : 'shelf=' + shelf;
-          return api('/api/jellyfin/catalogue?' + query + watchSync.query, {
+          const result = await api('/api/jellyfin/catalogue?' + query + watchSync.query, {
             signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
           }).catch(() => null);
-        });
-        // Commit in order so late results never move a button under a finger.
-        for (const [index, shelf] of shelves.entries()) {
-          const result = await loads[index];
           if (request.signal.aborted || catalogueRequest !== request) return;
           const resume = shelf === 'resume';
           const items = resume ? result?.continuing : result?.items;
-          if (!items?.length) continue;
+          if (!items?.length) return;
           const categories = shelf === 'collections';
           if (categories) {
             const order = new Map([['Still Running', 0], ['Classics', 1]]);
@@ -1477,7 +1508,7 @@ async function browseJellyfin(path, start = 0, search = '', restore = undefined)
             ? jellyfinShelf('Browse collections', items, [collections], 'jf-libraries')
             : jellyfinShelf(resume ? 'Continue watching' : 'Recently added', items, [], resume ? 'jf-continuing' : ''));
           status.textContent = '';
-        }
+        }));
         if (!request.signal.aborted && catalogueRequest === request && !content.childElementCount) {
           status.textContent = 'Nothing to show here.';
         }
@@ -1536,7 +1567,11 @@ $('#jf-back').onclick = async () => {
   const index = previous.items.findIndex(item => (item.id ?? item.Id) === selected);
   if (previous.query) $('#jf-search input').value = previous.query;
   await browseJellyfin(path, 0, previous.query, previous);
-  $('#jf-catalogue').querySelectorAll('.jf-card')[index]?.focus();
+  if (cataloguePath !== path) return;
+  const card = $('#jf-catalogue').querySelectorAll('.jf-card')[index];
+  card?.focus({ preventScroll: true });
+  if (previous.width === window.innerWidth && previous.scrollY != null) window.scrollTo(0, previous.scrollY);
+  else card?.scrollIntoView({ block: 'nearest' });
 };
 $('#jf-top').onclick = () => window.scrollTo(0, 0);
 $('#jf-home').onclick = () => { $('#jf-search').reset(); return browseJellyfin([]); };

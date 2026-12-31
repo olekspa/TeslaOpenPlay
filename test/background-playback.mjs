@@ -1,4 +1,5 @@
 import { installYouTubeFixture } from './background-youtube.mjs';
+import { publicReserveFixture } from './public-reserve.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -12,7 +13,7 @@ import { once } from 'node:events';
 const fixture = process.argv.includes('--jellyfin-fixture');
 const capture = process.argv.includes('--capture-fixture');
 const youtube = capture || process.argv.includes('--youtube-fixture');
-function installJellyfinFixture() {
+function installJellyfinFixture(seek) {
   const nativeFetch = window.fetch;
   window.reports = [];
   window.stops = [];
@@ -22,7 +23,7 @@ function installJellyfinFixture() {
     if (!path.startsWith('/api/jellyfin/')) return nativeFetch(input, options);
     if (path.endsWith('/me')) return Response.json({ user: { id: 'fixture' } });
     if (path.endsWith('/catalogue')) return Response.json({
-      libraries: [], items: [{ id: 'c'.repeat(32), type: 'Movie', name: 'Hidden tab' }],
+      libraries: [], items: [{ id: 'c'.repeat(32), type: 'Movie', name: 'Hidden tab', duration: 60, resumeAt: seek ? 6 : 0 }],
     });
     if (path.includes('/playback/')) return Response.json({
       streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, sourceIndex: 0,
@@ -42,13 +43,17 @@ function installJellyfinFixture() {
 }
 const delayTimers = process.argv.includes('--delay-timers');
 const headless = process.argv.includes('--headless');
+const url = process.argv.slice(2).find(arg => !arg.startsWith('--')) || 'http://127.0.0.1:8787';
+const publicTest = process.argv.includes('--public-reserve');
+if (publicTest && !fixture) throw new Error('Use --public-reserve with --jellyfin-fixture');
 const dir = await mkdtemp(join(tmpdir(), 'openplay-background-'));
+const gateway = publicTest ? await publicReserveFixture(url, dir) : null;
 const chrome = spawn(process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  [...(headless ? ['--headless=new'] : []), '--user-data-dir=' + dir, '--remote-debugging-port=0', '--mute-audio', '--no-first-run', '--no-default-browser-check', 'about:blank'],
+  [...(gateway?.args ?? []), ...(headless ? ['--headless=new'] : []), '--user-data-dir=' + dir, '--remote-debugging-port=0', '--mute-audio', '--no-first-run', '--no-default-browser-check', 'about:blank'],
   { stdio: 'ignore' });
 const exited = once(chrome, 'exit');
-async function until(check) {
-  for (let i = 0; i < 100; ++i) {
+async function until(check, attempts = 100) {
+  for (let i = 0; i < attempts; ++i) {
     const result = await check();
     if (result) return result;
     await wait(100);
@@ -86,6 +91,12 @@ try {
     window.maxAudioGap = 0;
     window.scheduled = 0;
     AudioBufferSourceNode.prototype.start = function(...args) {
+      // A failed source can continue to schedule quiet buffers. The fixture
+      // contains a tone, so also require decoded signal to keep arriving.
+      const channel = this.buffer.getChannelData(0);
+      for (let i = 0; i < channel.length; i += 16) {
+        if (Math.abs(channel[i]) > 0.002) { window.withSound = (window.withSound || 0) + 1; break; }
+      }
       window.output = this.context;
       if (window.scheduled && args[0] - window.scheduled > window.maxAudioGap) {
         window.maxAudioGap = args[0] - window.scheduled;
@@ -115,15 +126,16 @@ try {
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + throttle + ')()' });
   }
   if (youtube) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installYouTubeFixture + ')(' + capture + ')' });
-  if (fixture) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installJellyfinFixture + ')()' });
-  await send('Page.navigate', { url: process.argv.slice(2).find(arg => !arg.startsWith('--')) || 'http://127.0.0.1:8787' });
+  if (fixture) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installJellyfinFixture + ')(' + publicTest + ')' });
+  await send('Page.navigate', { url: gateway?.url ?? url });
   const ready = () => until(() => js("document.querySelector('#playback-check')?.hidden === false"));
   await ready();
   const option = "document.querySelector('#background-playback').checked";
   assert.equal(await js(option), true);
   const sample = () => js(`({ time: output.currentTime, audio: output.state, hidden: document.hidden,
     progress: +document.querySelector('#seek').value, state: document.querySelector('.player-panel').dataset.state,
-    frames: window.copies, scheduled: window.scheduled, maxAudioGap: window.maxAudioGap, gapStart: window.gapStart })`);
+    frames: window.copies, withSound: window.withSound || 0,
+    scheduled: window.scheduled, maxAudioGap: window.maxAudioGap, gapStart: window.gapStart })`);
   const play = async () => {
     if (fixture) {
       await click('[data-tab=jellyfin]');
@@ -146,6 +158,10 @@ try {
   await state('playing');
   await wait(capture ? 7300 : 2000);
   const before = await sample();
+  if (publicTest) {
+    assert.ok(before.progress >= 100, 'playback did not resume at the six-second mark');
+    assert.ok(before.scheduled - before.time >= 9.5, 'public seek must have ten seconds of scheduled audio');
+  }
   if (fixture) assert.equal(await js("document.querySelector('#caption-layer').textContent"), 'Before');
   const { windowId } = await send('Browser.getWindowForTarget');
   const setHidden = async hidden => {
@@ -164,6 +180,7 @@ try {
   assert.equal(hidden.audio, 'running');
   assert.ok(hidden.scheduled > hidden.time, 'audio must still be queued when sampled');
   assert.ok(hidden.scheduled > before.scheduled + 22, 'scheduled audio must advance with the clock');
+  assert.ok(hidden.withSound > before.withSound + 30, 'decoded sound must continue while hidden');
   assert.ok(hidden.maxAudioGap < 0.01, 'audio scheduling gap exceeded 10 ms');
   assert.ok(hidden.time > before.time + 23);
   if (!capture) assert.ok(hidden.progress > before.progress + 330);
@@ -174,6 +191,10 @@ try {
   await setHidden(false);
   await until(async () => (await sample()).frames > hidden.frames + 10);
   assert.ok((await sample()).progress >= hidden.progress);
+  // The scheduler can go from 12 s queued to a 2 s horizon on return.
+  // Allow that audio to drain and the next five-second test tone to arrive.
+  await until(async () => (await sample()).withSound > hidden.withSound, 200);
+  assert.ok((await sample()).maxAudioGap < 0.01, 'audio gap on return exceeded 10 ms');
   if (fixture) {
     assert.equal(await js('window.openings'), 1);
     assert.equal(await js('window.stops.length'), 0);
@@ -212,6 +233,7 @@ try {
   console.log('Background audio, video return, manual pause and saved opt-out passed.');
   await send('Browser.close');
 } finally {
+  gateway?.close();
   if (chrome.exitCode === null) chrome.kill();
   await exited;
   await rm(dir, { recursive: true, force: true, maxRetries: 5 });

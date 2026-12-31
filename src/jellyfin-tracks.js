@@ -20,6 +20,8 @@ export function createTrackControls({ post, persistSelect, position, changeAudio
   for (const select of [preferredAudio, preferredSub]) {
     select.add(new Option(select === preferredAudio ? 'Jellyfin default' : 'Off', ''));
     for (const [code, language] of Object.entries(languages)) select.add(new Option(language, code));
+    // An explicit saved preference (including Jellyfin default) still wins.
+    if (select === preferredAudio) select.value = 'rus';
     persistSelect(select);
   }
   for (const property of ['caption-size', 'caption-color', 'caption-bg']) {
@@ -89,6 +91,8 @@ export function createTrackControls({ post, persistSelect, position, changeAudio
   subtitles.onchange = load;
   audio.onchange = () => {
     selection.audioIndex = Number(audio.value);
+    selection.language = media.audioTracks.find(t => t.index === selection.audioIndex)?.language;
+    selection.manualAudio = true;
     panel.close();
     changeAudio(selection);
   };

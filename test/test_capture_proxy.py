@@ -89,12 +89,15 @@ class CaptureControlTests(unittest.TestCase):
         with self.assertRaises(ValueError): module.control_commands('anything-else')
 
     def test_capture_requires_confirmed_fullscreen_before_starting(self):
+        owner = patch.multiple(module, source_video_id='abcdefghijk', source_owner='a'*32, capture_lease=None)
+        owner.start()
+        self.addCleanup(owner.stop)
         server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         request = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/start',
-            data=b'{"videoId":"abcdefghijk","quality":"360p15"}',
+            data=json.dumps(dict(videoId='abcdefghijk', quality='360p15', lease='a'*32)).encode(),
             headers={'Origin':'http://127.0.0.1:5173','Content-Type':'application/json'})
         with patch.object(module, 'require_video_fullscreen', side_effect=module.VideoPresentationError), patch.object(module, 'start_capture') as start:
             with self.assertRaises(urllib.error.HTTPError) as rejected:
@@ -201,7 +204,8 @@ class CaptureControlTests(unittest.TestCase):
 
     def test_capture_status_distinguishes_source_failure_from_encoder_health(self):
         with patch.object(module, 'capture_status', return_value='ready'), patch.multiple(
-                module, capture_lease='active', monitor_lease='active', monitor_retries=2, monitor_position=37):
+                module, capture_lease='active', capture_monitor=module.CaptureMonitor('active', 37)):
+            module.capture_monitor.failed = True
             status = module.capture_details()
             self.assertEqual(status['state'], 'source-error')
             self.assertEqual(status['firefoxFailedAt'], 37)
@@ -210,8 +214,7 @@ class CaptureControlTests(unittest.TestCase):
             self.assertNotIn('firefoxFailedAt', module.capture_details())
             self.assertEqual(module.capture_details()['state'], 'ready')
             self.assertEqual(module.capture_details()['tag'], module.capture_tag('other'))
-            module.monitor_lease = 'other'
-            module.monitor_retries = 1
+            module.capture_monitor = module.CaptureMonitor('other')
             self.assertEqual(module.capture_details()['state'], 'ready')
 
     def test_library_disconnect_does_not_escape_response_writer(self):
@@ -236,7 +239,7 @@ class CaptureControlTests(unittest.TestCase):
 
     def test_end_time_is_stable_and_scoped_to_the_lease(self):
         with patch.multiple(module, VM_LOCAL=True, capture_lease='lease1', source_video_id='abcdefghijk',
-                            monitor_lease=None, monitor_end=None, monitor_next=0, capture_started_at=10), \
+                            capture_monitor=None, capture_started_at=10), \
                 patch.object(module.subprocess, 'run') as run, patch.object(module, 'capture_status', return_value='ready'), \
                 patch.object(module.time, 'monotonic', side_effect=[30, 35]):
             run.return_value.stdout = b'"ended"'
@@ -248,7 +251,7 @@ class CaptureControlTests(unittest.TestCase):
 
     def test_monitor_retries_only_twice_and_resets_with_new_lease(self):
         with patch.multiple(module, VM_LOCAL=True, capture_lease='lease1', source_video_id='abcdefghijk',
-                            monitor_lease=None, monitor_position=0, monitor_retries=0, monitor_next=0), \
+                            capture_monitor=None), \
                 patch.object(module.subprocess, 'run') as run:
             run.return_value.stdout = b'39'
             module.monitor_capture(1)
@@ -257,14 +260,41 @@ class CaptureControlTests(unittest.TestCase):
             self.assertIn('abcdefghijk 39 1', run.call_args.args[0][-1])
             module.monitor_capture(7)
             module.monitor_capture(20)
+            self.assertFalse(module.capture_monitor.failed)
+            run.return_value.stdout = b'"watch-error"'
             module.monitor_capture(40)
-            self.assertEqual(run.call_count, 3)
+            self.assertIn('abcdefghijk 39 0', run.call_args.args[0][-1])
+            self.assertTrue(module.capture_monitor.failed)
+            module.monitor_capture(45)
+            self.assertEqual(run.call_count, 4)
             module.capture_lease = None
             module.monitor_capture(50)
-            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_count, 4)
             module.capture_lease = 'lease2'
             module.monitor_capture(51)
             self.assertIn('abcdefghijk 0 1', run.call_args.args[0][-1])
+
+    def test_final_reload_is_confirmed_and_repeated_stalls_are_bounded(self):
+        with patch.multiple(module, VM_LOCAL=True, capture_lease='t', source_video_id='abcdefghijk',
+                            capture_monitor=None), \
+                patch.object(module, 'capture_status', return_value='ready'), \
+                patch.object(module.subprocess, 'run') as run:
+            def poll(now, reply):
+                run.return_value.stdout = json.dumps(reply).encode()
+                module.monitor_capture(now)
+                return module.capture_details()
+            for now, reply in [(1, 35), (5, 'retried'), (20, 'retried'), (35, 49), (39, 53)]:
+                self.assertEqual(poll(now, reply)['state'], 'ready')
+            self.assertEqual(module.capture_monitor.retries, 0)
+            self.assertEqual(module.capture_monitor.total, 2)
+            for now, reply in [(43, 'retried'), (58, 60), (62, 64), (66, 'retried'), (81, None)]:
+                self.assertEqual(poll(now, reply)['state'], 'ready')
+            self.assertIn('abcdefghijk 64 0', run.call_args.args[0][-1])
+            self.assertEqual(poll(96, None)['state'], 'source-error')
+            self.assertEqual(module.capture_monitor.total, 4)
+            module.capture_lease = 'next'
+            self.assertEqual(poll(97, 0)['reloads'], 0)
+            self.assertEqual(poll(102, 'native-error')['state'], 'source-error')
 
     def test_idle_source_yields_to_playback_and_pending_controls(self):
         proc = Mock()
@@ -308,9 +338,9 @@ class CaptureControlTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         request = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/control',
-            data=b'{"action":"play","videoId":"abcdefghijk"}',
+            data=json.dumps(dict(action='play', videoId='abcdefghijk', lease='a'*32)).encode(),
             headers={'Origin':'http://127.0.0.1:5173','Content-Type':'application/json'})
-        with patch.object(module, 'source_video_id', 'abcdefghijk'), \
+        with patch.multiple(module, source_video_id='abcdefghijk', source_owner='a'*32, capture_lease=None), \
                 patch.object(module, 'source_resume_at', 42), patch.object(module, 'source_idle_at', None), \
                 patch.object(module, 'wait_for_blank_title') as blank, patch.object(module, 'open_source') as reopen, \
                 patch.object(module, 'ensure_source_playing', return_value=True) as play, \
@@ -344,12 +374,12 @@ class CaptureControlTests(unittest.TestCase):
         with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0, stdout=b'12000000')), patch.object(module.time, 'sleep'):
             self.assertFalse(module.confirm_source_position('abcdefghijk', 42))
 
-    def test_fallback_uses_video_id_even_with_an_unrelated_title(self):
+    def test_fallback_uses_video_id_without_a_title(self):
         ready = Mock(returncode=0, stdout=b'"ready"')
         with patch.object(module.subprocess, 'run', return_value=ready) as run, \
                 patch.object(module, 'wait_for_blank_title'), patch.object(module.time, 'sleep'), \
                 patch.object(module, 'native_relay', None), patch.object(module.time, 'monotonic', side_effect=[0, 21]):
-            module.open_source('abcdefghijk', 0, 'Different translated label', live=True)
+            module.open_source('abcdefghijk', 0, live=True)
             self.assertTrue(run.call_args.args[0][-1].endswith('source-ready abcdefghijk'))
 
     def test_navigation_rejects_mismatch_and_untrusted_helper_output(self):
@@ -359,8 +389,6 @@ class CaptureControlTests(unittest.TestCase):
                     module.wait_for_source_video('abcdefghijk')
         with self.assertRaises(ValueError):
             module.wait_for_source_video('../invalid')
-        for title in ('', '\n', 'x' * 201, None):
-            with self.assertRaises(ValueError): module.normalize_source_title(title)
 
     def test_blank_readiness_requires_a_blank_browser_title(self):
         matching = Mock(returncode=0, stdout=b'Mozilla Firefox\n')
@@ -611,8 +639,10 @@ class CaptureControlTests(unittest.TestCase):
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        with patch.object(module, 'stop_capture'), patch.object(module, 'pause_source', side_effect=OSError('no media session')):
-            req = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/stop', data=b'{}',
+        with patch.object(module, 'source_owner', 'a'*32), patch.object(module, 'stop_capture'), \
+                patch.object(module, 'pause_source', side_effect=OSError('no media session')):
+            req = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/capture/stop',
+                data=json.dumps(dict(lease='a'*32)).encode(),
                 headers={'Origin':'http://127.0.0.1:5173', 'Content-Type':'application/json'})
             with urllib.request.urlopen(req, timeout=3) as response:
                 self.assertEqual(json.load(response), {'ok': True, 'sourcePaused': False})
@@ -667,15 +697,28 @@ adapter.serve(int(sys.argv[2]))
             with urllib.request.urlopen(req, timeout=3) as response:
                 return json.load(response)
 
-        with patch.object(module, 'capture_lease', None), patch.object(module, 'require_video_fullscreen'), \
+        with patch.multiple(module, capture_lease=None, source_owner=None, source_video_id=None, source_preferences={}), \
+                patch.object(module, 'open_source'), patch.object(module, 'require_video_fullscreen'), \
                 patch.object(module, 'start_capture'), patch.object(module, 'ensure_source_playing', return_value=True), \
                 patch.object(module, 'stop_capture') as stop, \
                 patch.object(module, 'pause_source', side_effect=[OSError('busy'), 'paused']) as pause:
-            first = post('start', {'videoId': 'abcdefghijk'})['lease']
-            self.assertRegex(first, r'^[0-9a-f]{32}$')
-            post('control', {'action': 'play', 'videoId': 'lmnopqrstuv'})
+            first, second = 'a'*32, 'b'*32
+            post('control', dict(action='open', lease=first, videoId='abcdefghijk', title='A\u00a0B'))
+            post('control', dict(action='open', lease=second, videoId='lmnopqrstuv', title='👩\u200d👧', startAt=55))
+            self.assertEqual(module.capture_monitor.position, 55)
+            for action, fields in [('control', {'action': 'play'}), ('start', {})]:
+                for stale, video in [(first, 'abcdefghijk'), (second, 'abcdefghijk')]:
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        post(action, dict(fields, lease=stale, videoId=video))
+                    self.assertEqual(denied.exception.code, 409)
+                    denied.exception.close()
+            post('control', dict(action='play', lease=second, videoId='lmnopqrstuv'))
             self.assertFalse(post('stop', {'lease': first})['released'])
-            second = post('start', {'videoId': 'lmnopqrstuv'})['lease']
+            self.assertEqual(post('start', dict(lease=second, videoId='lmnopqrstuv'))['lease'], second)
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                post('stop', {})
+            self.assertEqual(missing.exception.code, 400)
+            missing.exception.close()
             self.assertNotEqual(first, second)
             with patch.object(module.subprocess, 'run', return_value=Mock(returncode=0)) as run:
                 for fields, code in [({}, 400), ({'lease': first}, 409)]:
