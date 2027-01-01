@@ -62,6 +62,8 @@ export class YouTubePlayback {
 
   setMode(mode) {
     clearTimeout(this.healthTimer);
+    this.recoveryLookup?.abort();
+    this.recoveryLookup = undefined;
     this.mode = mode;
     if (mode === 'capture' && this.capture.status) {
       this.watchCapture(this.session, this.captureLease);
@@ -117,10 +119,36 @@ export class YouTubePlayback {
       this.setMode('starting');
       return this.enqueue(() => this.reportFailure(session, new Error(failure)));
     }
+    // A signed-in page can keep encoding silent pictures while it retries.
+    // Start preparing an alternative on an explicit player error, not silence.
+    if (status?.state === 'ready' && status.tag && status.tag === this.capture.tag && !session.item.live &&
+        !Number.isFinite(status.endedAtCapture) && Number.isInteger(status.reloads) &&
+        status.reloads > session.checkedReloads && this.player.playing) {
+      session.checkedReloads = status.reloads;
+      const controller = this.recoveryLookup = new AbortController();
+      const signal = AbortSignal.any([session.controller.signal, controller.signal, AbortSignal.timeout(12000)]);
+      const sponsors = session.skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
+      let prepared;
+      try {
+        const direct = await this.lookupDirect(session, signal, true);
+        const [segments, latest] = await Promise.all([sponsors, this.capture.status(signal)]);
+        if (latest?.tag === status.tag && ['ready', 'source-error'].includes(latest.state) &&
+            !Number.isFinite(latest.endedAtCapture)) {
+          prepared = { ...direct, segments, failedAt: status.sourceSeconds };
+        }
+      } catch {
+        // Keep the existing capture and bounded source retries on a miss.
+      }
+      if (this.recoveryLookup !== controller) return;
+      this.recoveryLookup = undefined;
+      if (prepared && !signal.aborted) {
+        return this.recoverCapture(session, lease, this.recoveryPosition(session, prepared.failedAt), prepared);
+      }
+    }
     this.watchCapture(session, lease);
   }
 
-  recoverCapture(session, lease, position) {
+  recoverCapture(session, lease, position, prepared) {
     if (this.mode !== 'capture' || this.session !== session || this.captureLease !== lease || session.item.live) return;
     this.setMode('starting');
     return this.enqueue(async () => {
@@ -128,18 +156,25 @@ export class YouTubePlayback {
       try {
         session.position = position;
         this.message('Firefox playback failed. Switching to direct playback…');
-        await this.player.stop({ keepAudio: true });
-        if (this.session !== session) return;
-        const warning = await this.releaseSource();
-        if (this.session !== session) return;
-        if (this.sourceOwned) throw new Error(warning);
+        if (!prepared) {
+          await this.player.stop({ keepAudio: true });
+          if (this.session !== session) return;
+          const warning = await this.releaseSource();
+          if (this.session !== session) return;
+          if (this.sourceOwned) throw new Error(warning);
+        }
         session.firefox = false;
         session.fellBack = true;
         session.started = false;
         session.refreshed = false;
         session.deadline = Date.now() + DIRECT_START_MS;
-        session.sponsors = session.skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
-        await this.openDirectOrCapture(session, position);
+        session.sponsors = prepared ? Promise.resolve(prepared.segments) :
+          session.skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
+        await this.openDirectOrCapture(session, position, true, prepared);
+        if (prepared && this.session === session) {
+          const warning = await this.releaseSource().catch(() => 'Firefox cleanup failed. Press Stop to retry.');
+          if (warning && this.session === session) this.message(warning);
+        }
       } catch (error) {
         await this.reportFailure(session, error);
       }
@@ -261,23 +296,27 @@ export class YouTubePlayback {
     }
   }
 
-  async openDirectOrCapture(session, position, allowCapture = true) {
+  async lookupDirect(session, signal, recovery = false) {
+    const query = new URLSearchParams();
+    if (session.audioOnly) query.set('quality', 'audio');
+    else {
+      if (session.quality === '480p30') query.set('quality', '480');
+      if (globalThis.document?.createElement?.('audio').canPlayType('audio/webm; codecs="opus"')) query.set('opus', '1');
+      if (recovery) query.set('recovery', '1');
+    }
+    const lookupAt = performance.now();
+    const media = await this.api('/api/youtube/streams/' + session.item.id + (query.size ? '?' + query : ''), { signal });
+    return { media, lookupAt, lookupMs: performance.now() - lookupAt };
+  }
+
+  async openDirectOrCapture(session, position, allowCapture = true, prepared) {
     try {
       const remaining = session.deadline - Date.now();
       if (remaining <= 0) throw new Error('Direct playback took too long to start.');
       const signal = AbortSignal.any([session.controller.signal, AbortSignal.timeout(remaining)]);
       this.message(!allowCapture ? 'Trying a lighter YouTube stream…' :
         session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
-      const query = new URLSearchParams();
-      if (session.audioOnly) query.set('quality', 'audio');
-      else {
-        if (session.quality === '480p30') query.set('quality', '480');
-        if (globalThis.document?.createElement?.('audio').canPlayType('audio/webm; codecs="opus"')) query.set('opus', '1');
-      }
-      const qualityQuery = query.size ? '?' + query : '';
-      const lookupAt = performance.now();
-      const media = await this.api('/api/youtube/streams/' + session.item.id + qualityQuery, { signal });
-      const lookupMs = performance.now() - lookupAt;
+      const { media, lookupAt, lookupMs } = prepared ?? await this.lookupDirect(session, signal);
       if (session.audioOnly && !media.audioOnly) throw new Error('This server does not offer audio-only playback.');
       const segments = await session.sponsors;
       // Opting out while a lookup is pending also applies to automatic retries.
@@ -294,7 +333,8 @@ export class YouTubePlayback {
         audioOnly: session.audioOnly, audioUrl: media.audioUrl, duration: media.duration, sponsors: sponsors || [],
         // A fresh HTMLAudioElement may defer play() indefinitely in a hidden tab.
         // Continue on the gesture-unlocked Web Audio clock during recovery.
-        browserAudio: Boolean(media.audioUrl) && !globalThis.document?.hidden,
+        browserAudio: !prepared && Boolean(media.audioUrl) && !globalThis.document?.hidden,
+        captureTail: Number.isFinite(prepared?.failedAt) ? Math.max(0, prepared.failedAt - position) : 0,
         adaptOnLateFrames: media.height > 480 && session.quality !== '480p30',
         startAt: position, startupMs, fetchFn: fetchYouTubeMedia, preserveAudioOnError: true,
       });
@@ -414,6 +454,7 @@ export class YouTubePlayback {
     // The live HLS timeline starts at zero and is unrelated to the title's position.
     session.position = position;
     session.samples = [];
+    session.checkedReloads = 0;
     session.started = false;
     session.fellBack = Boolean(directError);
     this.setMode('capture-starting');

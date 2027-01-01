@@ -761,7 +761,8 @@ async function route(req, res) {
       const quality = url.searchParams.get('quality');
       if (quality !== null && !['480', 'audio'].includes(quality)) return send(res, 400, { error: 'Invalid playback quality.' });
       const streams = await getYouTubeStreams(id, controller.signal, quality === '480' ? 480 : undefined, quality === 'audio',
-        url.searchParams.get('reuse') === '1', url.searchParams.get('opus') === '1');
+        url.searchParams.get('reuse') === '1',
+        { opus: url.searchParams.get('opus') === '1', recovery: url.searchParams.get('recovery') === '1' });
       if (!controller.signal.aborted) return send(res, 200, streams);
     } catch (error) {
       if (!controller.signal.aborted) throw error;

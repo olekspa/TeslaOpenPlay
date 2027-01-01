@@ -422,6 +422,76 @@ test('Firefox recovery preserves consumed time across source, idle and transport
   }
 });
 
+test('a confirmed Firefox reload prepares direct playback before releasing the capture', async () => {
+  const pending = Promise.withResolvers();
+  const { playback, calls, player } = fixture({ captureLease: 'active', resolve: () => pending.promise });
+  await playback.select(first, { firefox: true, quality: '480p30' });
+  playback.capture.tag = 'mine';
+  playback.capture.status = async () => ({ state: 'ready', tag: 'mine', sourceSeconds: 55, captureSeconds: 52, reloads: 1 });
+  player.playing = true;
+  let elapsed = 40;
+  player.consumedCaptureTime = () => elapsed;
+  playback.session.samples = [{ source: 40, capture: 37 }];
+  const check = playback.checkCapture(playback.session, 'active');
+  await Promise.resolve();
+  assert.equal(playback.mode, 'capture');
+  assert.match(calls.at(-1)[1], /quality=480&recovery=1/);
+  assert.ok(!calls.some(c => c[0] === 'capture:stop'));
+  elapsed = 43;
+  pending.resolve({ streamUrl: '/recovered', height: 480, hls: true });
+  await check;
+  assert.equal(playback.mode, 'direct');
+  const [begin, release] = calls.slice(-2);
+  assert.deepEqual(begin.slice(0, 2), ['begin', '/recovered']);
+  assert.equal(begin[2].startAt, 46);
+  assert.equal(begin[2].captureTail, 9);
+  assert.equal(begin[2].browserAudio, false);
+  assert.deepEqual(release, ['capture:stop', 'active', undefined]);
+  assert.equal(calls.filter(c => c[0] === 'resolve').length, 1);
+});
+
+test('a pending Firefox repair cannot resume a paused, stopped or replaced selection', async () => {
+  for (const action of ['pause', 'stop', 'replace']) {
+    let signal;
+    const pending = Promise.withResolvers();
+    const { playback, player, calls } = fixture({
+      captureLease: 'active', resolve: options => { signal = options.signal; return pending.promise; },
+    });
+    await playback.select(first, { firefox: true });
+    playback.capture.tag = 'mine';
+    playback.capture.status = async () => ({ state: 'ready', tag: 'mine', sourceSeconds: 60, reloads: 1 });
+    player.playing = true;
+    const check = playback.checkCapture(playback.session, 'active');
+    await Promise.resolve();
+    assert.ok(signal && !signal.aborted);
+    if (action === 'pause') await playback.toggleCapture();
+    if (action === 'stop') await playback.stop();
+    if (action === 'replace') await playback.select(second, { firefox: true });
+    assert.ok(signal.aborted);
+    pending.resolve({ streamUrl: '/stale', height: 480 });
+    await check;
+    assert.ok(!calls.some(c => c[0] === 'begin' && c[1] === '/stale'));
+    assert.equal(playback.mode, { pause: 'capture-paused', stop: 'idle', replace: 'capture' }[action]);
+    await playback.stop();
+  }
+});
+
+test('an unavailable early alternative leaves Firefox playing and avoids duplicate lookups', async () => {
+  const { playback, player, calls } = fixture({ captureLease: 'active', resolve() { throw new Error('Unavailable'); } });
+  await playback.select(first, { firefox: true });
+  player.playing = true;
+  playback.capture.tag = 'mine';
+  playback.capture.status = async () => ({ state: 'ready', tag: 'mine', reloads: 1 });
+  for (let i = 0; i < 2; i++) {
+    clearTimeout(playback.healthTimer);
+    await playback.checkCapture(playback.session, 'active');
+  }
+  assert.equal(calls.filter(c => c[0] === 'resolve').length, 1);
+  assert.ok(!calls.some(c => c[0] === 'capture:stop'));
+  assert.equal(playback.mode, 'capture');
+  await playback.stop();
+});
+
 test('repeated Firefox errors resume direct media only for the active lease', async () => {
   const { playback, calls } = fixture({ captureLease: 'current' });
   await playback.select(first, { firefox: true });

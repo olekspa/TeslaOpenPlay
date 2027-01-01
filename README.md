@@ -104,6 +104,8 @@ Direct YouTube playback prefers explicitly marked original audio, including numb
 
 When background playback is enabled, native audio events and Web Audio completions can wake a delayed video clock. On return, a direct YouTube picture more than a second behind can restart at the current audio position while sound continues. If sustained foreground trouble leads to an unavailable 480p downgrade, the player retries the existing stream once. A browser that completely suspends the page can still interrupt playback.
 
+If the signed-in watch page reports a playback error on a prerecorded title, OpenPlay prepares a direct alternative while Firefox retries. The server can recheck the two playlist references from a failed relay lookup for up to five minutes. A successful switch keeps up to 2.5 seconds of already scheduled audio before the last confirmed source position, then continues on the same audio clock. If preparation fails, the existing capture keeps its bounded retries. Silence by itself never triggers a switch.
+
 The playback report also includes media request counts, failed requests and the longest time spent waiting for response headers. These cover decoder fetches, excluding native browser audio. A long wait may include server preparation time. It does not measure download speed.
 
 Desktop Chromium and synthetic media are used for development verification. Tesla compatibility, physical audio synchronization, and live media integrations depend on the car firmware, network, and server configuration.
@@ -119,6 +121,7 @@ node test/background-playback.mjs http://127.0.0.1:8787 --headless --jellyfin-fi
 node test/background-playback.mjs http://127.0.0.1:8787 --headless --youtube-fixture --delay-timers
 node test/background-playback.mjs http://127.0.0.1:8787 --headless --split-fixture
 node test/background-playback.mjs http://127.0.0.1:8787 --headless --capture-fixture
+node test/background-playback.mjs http://127.0.0.1:8787 --headless --handoff-fixture
 ```
 
 The public reserve check needs OpenSSL on PATH. A temporary loopback TLS listener and a mapping inside the disposable Chrome profile exercise the public buffering policy after a seek. The test checks for ten seconds of queued audio before the tab switch. All hidden-tab fixtures require continued decoded test tones, canvas progress, no scheduling gap over 10 ms and new audio on return. The clip contains a short tone every five seconds. Allow time for the queued audio to drain before judging foreground recovery.

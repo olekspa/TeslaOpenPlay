@@ -163,12 +163,12 @@ else:
     await assert.rejects(getYouTubeStreams('abcdefghijk'), /refused/);
     assert.deepEqual(requested, ['/video', '/audio']);
     requested.length = 0;
-    const stream = await getYouTubeStreams('abcdefghijk', undefined, undefined, false, false, true);
+    const stream = await getYouTubeStreams('abcdefghijk', undefined, undefined, false, false, { opus: true });
     assert.equal(stream.audioContainer, 'webm');
     assert.ok(stream.audioUrl && stream.streamUrl);
     assert.deepEqual(requested, ['/video', '/audio', '/original-opus']);
     requested.length = 0;
-    await assert.rejects(getYouTubeStreams('abcdefghijk', undefined, undefined, true, false, true), /audio-only/);
+    await assert.rejects(getYouTubeStreams('abcdefghijk', undefined, undefined, true, false, { opus: true }), /audio-only/);
     assert.deepEqual(requested, ['/audio']);
   });
 
@@ -242,6 +242,15 @@ else:
     requested.length = 0;
     await assert.rejects(getYouTubeStreams('abcdefghijk', undefined, 480, false, true), /refused/);
     assert.deepEqual(requested, ['/fixture'], 'Firefox byte relay must not get a VOD playlist');
+    requested.length = 0;
+    const before = await readFile(calls, 'utf8');
+    const recovered = await getYouTubeStreams('abcdefghijk', undefined, 480, false, false, { recovery: true });
+    assert.ok(recovered.hls);
+    assert.notEqual(recovered.streamUrl, media.streamUrl);
+    assert.deepEqual(requested, ['/v480', '/high']);
+    assert.equal(await readFile(calls, 'utf8'), before, 'revalidate both playlists without another extraction');
+    await getYouTubeStreams('abcdefghijk', undefined, 480, false, false, { recovery: true });
+    assert.notEqual(await readFile(calls, 'utf8'), before, 'saved references are single use');
   });
 
   await t.test('after a refusal, probe two alternatives together but prefer the higher rank', async () => {

@@ -1,6 +1,6 @@
 // Runs in the disposable test tab, with no signed-in browser or capture
 // service. Serve the same synthetic clip as VOD or a growing live playlist.
-export function installYouTubeFixture(capture, split) {
+export function installYouTubeFixture(capture, split, handoff) {
   const nativeFetch = window.fetch;
   let audioUrl;
   if (split) {
@@ -34,9 +34,11 @@ export function installYouTubeFixture(capture, split) {
       signedIn: true, items: [{ id: 'abcdefghijk', title: 'Hidden tab', duration: 60 }],
     });
     if (path.startsWith('/api/youtube/streams/')) {
-      if (capture) throw new Error('Unexpected direct fallback');
+      if (capture && !(handoff && new URL(input.url ?? input, location.href).searchParams.get('recovery') === '1')) {
+        throw new Error('Unexpected direct fallback');
+      }
       window.openings++;
-      return Response.json({ streamUrl: '/assets/openplay-check-720.m3u8', audioUrl, duration: 60, height: 720 });
+      return Response.json({ streamUrl: '/assets/openplay-check-720.m3u8', audioUrl, hls: handoff, duration: 60, height: 720 });
     }
     if (path === '/capture/control') {
       const body = JSON.parse(options.body);
@@ -50,7 +52,11 @@ export function installYouTubeFixture(capture, split) {
       started = performance.now();
       return Response.json({ lease: owner, tag: 'fixture' });
     }
-    if (path === '/capture/status') return Response.json({ state: 'ready', tag: 'fixture' });
+    if (path === '/capture/status') {
+      const elapsed = (performance.now() - started) / 1000;
+      return Response.json({ state: 'ready', tag: 'fixture', reloads: handoff && elapsed > 15 ? 1 : 0,
+        sourceSeconds: Math.floor(elapsed), captureSeconds: elapsed });
+    }
     if (path === '/capture/stop') {
       if (!owner || JSON.parse(options.body).lease !== owner) throw new Error('Stale capture stop');
       window.stops.push('local-test');

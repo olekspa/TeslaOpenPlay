@@ -2,6 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { initialReserve, audioHorizon, audioStarved, CanvasPlayer, captureReserveSeconds, publicJellyfinReserve } from '../src/player/canvas-player.js';
 
+test('Firefox recovery can carry only queued audio before the last confirmed source position', () => {
+  for (const [limit, queued, kept] of [[10, 8, 2.5], [1, 5, 1], [10, 1.25, 1.25], [0, 5, 0]]) {
+    const player = new CanvasPlayer({ getContext: () => ({}) });
+    const context = { currentTime: 25, state: 'running' };
+    Object.assign(player, { playing: true, options: { live: true }, audio: context, metrics: { audioEnd: 25 + queued } });
+    const stopped = [];
+    const node = { stop: at => stopped.push(at) };
+    player.nodes.add(node);
+    const tail = player.takeCaptureTail(limit);
+    assert.equal(tail?.seconds ?? 0, kept);
+    assert.equal(player.preparedAudio, context);
+    assert.deepEqual(stopped, kept ? [25 + kept] : []);
+    assert.ok(kept ? tail.nodes.has(node) && !player.nodes.has(node) : player.nodes.has(node));
+  }
+});
+
 test('playback diagnostics expose timing and scheduled audio, without retaining mutable output', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
   assert.equal(player.getDiagnostics(), null);

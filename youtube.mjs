@@ -124,6 +124,10 @@ export function pickVideoCandidates(formats, maxHeight = 1080) {
 // Keep references to existing opaque grants only. A resume must recheck
 // each track, and the viewer always gets independent, newly issued grants.
 const recent = new Map();
+// The Firefox file relay can't consume segmented VOD. Retain only the two
+// eligible playlist references from a failed lookup, never a browser profile
+// or a response body. Fetch and validate both on an explicit recovery.
+const watchFallbacks = new Map();
 const refusals = new Map();
 const refusalWindow = 45000;
 async function reuseMedia(key, signal, stats) {
@@ -143,11 +147,20 @@ async function reuseMedia(key, signal, stats) {
   recent.delete(key);
 }
 
-export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false, reuse = false, opus = false) {
+export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false, reuse = false, capabilities = {}) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
   return withLookupSlot('playback', signal, async lookupSignal => {
     const key = id + '/' + (maxHeight ?? 1080);
-    if (audioOnly || !reuse) return resolveYouTubeStreams(id, lookupSignal, maxHeight, { audioOnly, opus: !audioOnly && opus, hls: !audioOnly });
+    if (!audioOnly && !reuse && capabilities.recovery) {
+      const saved = watchFallbacks.get(key);
+      watchFallbacks.delete(key);
+      if (saved?.expires > Date.now()) {
+        const vod = await resolveVod(saved.pair, lookupSignal);
+        if (vod) return { ...saved.info, ...vod };
+      }
+    }
+    if (audioOnly || !reuse) return resolveYouTubeStreams(id, lookupSignal, maxHeight,
+      { audioOnly, opus: !audioOnly && capabilities.opus, hls: !audioOnly });
     const last = refusals.get(key);
     const repeated = last && last.until > Date.now();
     if (repeated && last.twice) {
@@ -166,7 +179,7 @@ export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false
         outcome = 'revalidated';
         return cached;
       }
-      const media = await resolveYouTubeStreams(id, lookupSignal, maxHeight, { opus: true, stats });
+      const media = await resolveYouTubeStreams(id, lookupSignal, maxHeight, { opus: true, stats, relayKey: key });
       outcome = 'fresh';
       // Never pin a lower quality fallback when the relay asks for an upgrade.
       if (media.height >= (maxHeight ?? 720)) {
@@ -215,13 +228,18 @@ async function loadPlaylist(format, signal) {
   throw new Error('YouTube playlist unavailable.');
 }
 
-async function resolveVod(formats, signal, maxHeight, allowed) {
+function selectVod(formats, maxHeight, allowed) {
   const hls = formats.filter(f => f.protocol === 'm3u8_native' && validStream(f.url));
   const [video] = pickVideoCandidates(hls.filter(f => f.acodec === 'none'), maxHeight);
   const [audio] = hls.filter(f => f.vcodec === 'none' && f.ext === 'mp4' && allowed(f) &&
     (!f.acodec || /^mp4a\./.test(f.acodec))).sort((a, b) =>
     Number(/\bhigh\b/i.test(b.format_note)) - Number(/\bhigh\b/i.test(a.format_note)) || (b.tbr || 0) - (a.tbr || 0));
   if (!video || !audio) return;
+  const reference = f => ({ url: f.url, http_headers: mediaHeaders(f) });
+  return { video: { ...reference(video), height: video.height, tbr: video.tbr }, audio: reference(audio) };
+}
+
+async function resolveVod({ video, audio }, signal) {
   const controller = new AbortController();
   const deadline = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(5000)]);
   try {
@@ -236,7 +254,7 @@ async function resolveVod(formats, signal, maxHeight, allowed) {
   }
 }
 
-async function resolveYouTubeStreams(id, signal, maxHeight, { audioOnly, opus, hls, stats }) {
+async function resolveYouTubeStreams(id, signal, maxHeight, { audioOnly, opus, hls, stats, relayKey }) {
   const started = performance.now();
   const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
   if (stats) stats.extractMs = Math.round(performance.now() - started);
@@ -312,10 +330,17 @@ async function resolveYouTubeStreams(id, signal, maxHeight, { audioOnly, opus, h
   signal.throwIfAborted();
   // Only the canvas client understands segmented VOD. The Firefox relay
   // requires byte-addressable files and must never receive a playlist.
-  if (!video && hls) {
-    const vod = await resolveVod(extracted, signal, maxHeight, f => allowed(f) &&
+  if (!video) {
+    const info = { id, title: data.title || 'YouTube', duration: data.duration || 0 };
+    const pair = selectVod(extracted, maxHeight, f => allowed(f) &&
       (hasOriginal || !/-\d+$/.test(f.format_id || '')));
-    if (vod) return { id, title: data.title || 'YouTube', duration: data.duration || 0, ...vod };
+    if (pair && hls) {
+      const vod = await resolveVod(pair, signal);
+      if (vod) return { ...info, ...vod };
+    } else if (pair && relayKey) {
+      while (watchFallbacks.size >= 8) watchFallbacks.delete(watchFallbacks.keys().next().value);
+      watchFallbacks.set(relayKey, { info, pair, expires: Date.now() + 300000 });
+    }
   }
   if (!videos.length) throw new Error(maxHeight === 480
     ? 'No compatible 480p or lower H.264 stream was found. Try 720p preferred.'

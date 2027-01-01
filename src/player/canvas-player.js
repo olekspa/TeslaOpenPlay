@@ -127,7 +127,24 @@ export class CanvasPlayer {
     prepared.audio.removeAttribute('src');
     prepared.audio.load();
   }
+  takeCaptureTail(limit) {
+    if (!this.playing || !this.options?.live || !this.audio || this.preparedAudio || this.audio.state !== 'running') return;
+    const now = this.audio.currentTime;
+    const seconds = Math.min(2.5, limit, (this.metrics?.audioEnd ?? now) - now);
+    this.retainAudio();
+    if (!(seconds > 0)) return;
+    // Continue the already queued, known-good prefix during decoder startup.
+    // Retire the old scheduler, and let Stop/Pause still own these nodes.
+    const nodes = this.nodes;
+    this.nodes = new Set();
+    for (const node of nodes) {
+      try { node.stop(now + seconds); } catch { /* Already ended. */ }
+    }
+    return { nodes, end: now + seconds, seconds };
+  }
   async play(url, options = {}) {
+    const tail = options.youtubeDirect && !options.browserAudio && this.takeCaptureTail(options.captureTail);
+    if (options.captureTail) options = { ...options, captureTail: 0, startAt: (options.startAt || 0) + (tail?.seconds || 0) };
     const generation = ++this.generation;
     const hardwareAcceleration = options.useBrowserDecoderDefault ? 'no-preference' : 'prefer-hardware';
     const metrics = this.metrics = {
@@ -150,6 +167,7 @@ export class CanvasPlayer {
       this.position = openingSkip.segment[1] + 0.05;
     }
     this.cleanup();
+    if (tail) this.nodes = tail.nodes;
     this.onState('loading');
     if (generation !== this.generation) return;
     const startupMs = options.startupMs ?? 45000;
@@ -297,7 +315,8 @@ export class CanvasPlayer {
         this.canvas.height = first.value.canvas.height;
         this.ctx.drawImage(first.value.canvas, 0, 0);
       }
-      const base = options.browserAudio ? start : audio.currentTime + (options.live ? 1.2 + reserve : 0.4);
+      const base = options.browserAudio ? start : tail ? Math.max(tail.end, audio.currentTime + 0.02)
+        : audio.currentTime + (options.live ? 1.2 + reserve : 0.4);
       this.base = base; this.start = start; this.playing = true;
       this.onState('playing');
       options.onPlaybackStage?.('playing');

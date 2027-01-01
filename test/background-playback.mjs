@@ -11,7 +11,8 @@ import { once } from 'node:events';
 // Playwright forces focus emulation. Use a temporary Chrome profile so
 // document.hidden and background throttling reflect a real tab switch.
 const fixture = process.argv.includes('--jellyfin-fixture');
-const capture = process.argv.includes('--capture-fixture');
+const handoff = process.argv.includes('--handoff-fixture');
+const capture = handoff || process.argv.includes('--capture-fixture');
 const split = process.argv.includes('--split-fixture');
 const youtube = capture || split || process.argv.includes('--youtube-fixture');
 function installJellyfinFixture(seek) {
@@ -157,7 +158,24 @@ try {
     }
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + throttle + ')(' + split + ')' });
   }
-  if (youtube) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installYouTubeFixture + ')(' + capture + ',' + split + ')' });
+  if (handoff) await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const stop = AudioBufferSourceNode.prototype.stop;
+    AudioBufferSourceNode.prototype.stop = function(when) {
+      if (when > this.context.currentTime) {
+        window.tailEnd = when;
+        window.scheduled = Math.min(window.scheduled, when);
+        window.originalContext = this.context;
+      }
+      return stop.apply(this, arguments);
+    };
+    const schedule = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function(when) {
+      if (window.tailEnd) window.junction ??= when - window.tailEnd;
+      return schedule.apply(this, arguments);
+    };` });
+  if (youtube) await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: '(' + installYouTubeFixture + ')(' + [capture, split, handoff].join(',') + ')',
+  });
   if (fixture) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installJellyfinFixture + ')(' + publicTest + ')' });
   await send('Page.navigate', { url: gateway?.url ?? url });
   const ready = () => until(() => js("document.querySelector('#playback-check')?.hidden === false"));
@@ -235,8 +253,13 @@ try {
   assert.ok(hidden.time > before.time + 23);
   if (!capture) assert.ok(hidden.progress > before.progress + 330);
   if (youtube) {
-    assert.equal(await js('window.openings'), 1);
-    assert.equal(await js('window.stops.length'), 0);
+    assert.equal(await js('window.openings'), handoff ? 2 : 1);
+    assert.equal(await js('window.stops.length'), handoff ? 1 : 0);
+    if (handoff) {
+      assert.equal(await js('window.originalContext === window.output'), true);
+      assert.ok(await js('Math.abs(window.junction) < 0.01'), 'a gap or overlap at the recovery boundary');
+      console.log('Firefox to direct audio boundary in seconds', await js('window.junction'));
+    }
   }
   await setHidden(false);
   await until(async () => (await sample()).frames > hidden.frames + 10, split ? 30 : 100);
