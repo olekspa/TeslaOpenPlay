@@ -450,6 +450,51 @@ test('a confirmed Firefox reload prepares direct playback before releasing the c
   assert.equal(calls.filter(c => c[0] === 'resolve').length, 1);
 });
 
+test('Firefox keeps playing while replacement media opens and rechecks the lease before switching', async () => {
+  for (const action of ['ready', 'changed', 'pause', 'unavailable']) {
+    const { playback, calls, player } = fixture({ captureLease: 'active' });
+    await playback.select(first, { firefox: true });
+    playback.capture.tag = 'mine';
+    let tag = 'mine';
+    playback.capture.status = async () => ({ state: 'ready', tag, sourceSeconds: 55, captureSeconds: 55, reloads: 1 });
+    player.playing = true;
+    let elapsed = 44;
+    player.consumedCaptureTime = () => elapsed;
+    const opening = Promise.withResolvers();
+    const media = Promise.withResolvers();
+    let disposed = 0;
+    player.prepareYouTubeRecovery = (direct, at, fetchFn, signal) => {
+      opening.resolve({ direct, at, fetchFn, signal });
+      return media.promise;
+    };
+    const pending = playback.checkCapture(playback.session, 'active');
+    const request = await opening.promise;
+    assert.equal(request.direct.streamUrl, '/media/1');
+    assert.equal(request.at, 48);
+    assert.equal(request.fetchFn, fetchYouTubeMedia);
+    assert.equal(playback.mode, 'capture');
+    assert.ok(!calls.some(c => c[0] === 'capture:stop'));
+    elapsed = 48;
+    if (action === 'changed') tag = 'replacement';
+    if (action === 'pause') await playback.toggleCapture();
+    assert.equal(request.signal.aborted, action === 'pause');
+    if (action === 'unavailable') media.reject(new Error('No usable media'));
+    else media.resolve({ dispose: () => disposed++ });
+    await pending;
+    const direct = calls.find(c => c[0] === 'begin' && c[1] === '/media/1');
+    if (action === 'ready') {
+      assert.equal(direct[2].startAt, 48);
+      assert.equal(direct[2].captureTail, 7);
+      assert.ok(direct[2].recoveryInputs);
+    } else {
+      assert.equal(direct, undefined);
+      assert.equal(playback.mode, action === 'pause' ? 'capture-paused' : 'capture');
+    }
+    assert.equal(disposed, action === 'unavailable' ? 0 : 1);
+    await playback.stop();
+  }
+});
+
 test('a pending Firefox repair cannot resume a paused, stopped or replaced selection', async () => {
   for (const action of ['pause', 'stop', 'replace']) {
     let signal;

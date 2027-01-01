@@ -158,6 +158,12 @@ export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false
         const vod = await resolveVod(saved.pair, lookupSignal);
         if (vod) return { ...saved.info, ...vod };
       }
+      // A working relay can have a transient Firefox failure. Recheck
+      // its files before spending the entire audio reserve on extraction.
+      if (capabilities.opus || recent.get(key)?.media.audioContainer !== 'webm') {
+        const cached = await reuseMedia(key, lookupSignal);
+        if (cached) return cached;
+      }
     }
     if (audioOnly || !reuse) return resolveYouTubeStreams(id, lookupSignal, maxHeight,
       { audioOnly, opus: !audioOnly && capabilities.opus, hls: !audioOnly });

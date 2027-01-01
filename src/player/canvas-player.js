@@ -46,6 +46,9 @@ const rangeCacheBytes = 16 * 1024 * 1024;
 const timelineUpdateIntervalMs = 250;
 const longFrameGapMs = 250;
 const videoDecoderErrors = new Set(['NotSupportedError', 'OperationError', 'EncodingError']);
+const mediaRetry = live => (attempt, error) =>
+  !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE', 'JELLYFIN_AUTH_REQUIRED'].includes(error?.code) &&
+  attempt < (live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;
 
 // Approximate signal activity for diagnostics only. No samples are retained,
 // and quiet content never participates in stall detection or recovery.
@@ -62,8 +65,8 @@ function hasSignal(buffer, offset) {
 let decoderModule;
 function loadDecoder() {
   return decoderModule ??= import('mediabunny')
-    .then(({ ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource }) =>
-      ({ ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource }))
+    .then(({ ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, EncodedPacketSink, Input, UrlSource }) =>
+      ({ ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, EncodedPacketSink, Input, UrlSource }))
     .catch(error => {
       decoderModule = undefined;
       throw error;
@@ -127,6 +130,53 @@ export class CanvasPlayer {
     prepared.audio.removeAttribute('src');
     prepared.audio.load();
   }
+  // A cold file seek can need several network round trips. Open both
+  // tracks and fill the decoder's own range caches while capture still
+  // supplies picture and sound. This never starts another audio output.
+  async prepareYouTubeRecovery(media, position, fetchMedia, signal) {
+    const { ALL_FORMATS, EncodedPacketSink, Input, UrlSource } = await loadDecoder();
+    signal.throwIfAborted();
+    const inputs = [];
+    const open = url => {
+      const input = new Input({ formats: ALL_FORMATS, source: new UrlSource(url, {
+        fetchFn: (...args) => fetchMedia(...args), maxCacheSize: rangeCacheBytes,
+        getRetryDelay: mediaRetry(false),
+      }) });
+      inputs.push(input);
+      return input;
+    };
+    const dispose = () => {
+      signal.removeEventListener('abort', dispose);
+      for (const input of inputs.splice(0)) input.dispose();
+    };
+    signal.addEventListener('abort', dispose, { once: true });
+    try {
+      const input = open(media.streamUrl);
+      const audioInput = media.audioUrl ? open(media.audioUrl) : input;
+      const [video, audio] = await Promise.all([input.getPrimaryVideoTrack(), audioInput.getPrimaryAudioTrack()]);
+      if (!video || !audio) throw new Error('Incomplete replacement stream.');
+      const [videoOrigin, audioFirst, videoOk, audioOk] = await Promise.all([
+        video.getFirstTimestamp(), audio.getFirstTimestamp(), video.canDecode(), audio.canDecode(),
+      ]);
+      if (!videoOk || !audioOk) throw codecError(videoOk ? 'audio' : 'video');
+      const origin = audioTimelineOrigin(videoOrigin, audioFirst, Boolean(media.audioUrl));
+      const [picture, sound] = await Promise.all([
+        new EncodedPacketSink(video).getKeyPacket(videoOrigin + position),
+        new EncodedPacketSink(audio).getPacket(origin + position),
+      ]);
+      signal.throwIfAborted();
+      if (!picture || !sound) throw new Error('Replacement stream is missing media at the resume point.');
+      return { dispose, claim: owner => {
+        if (!inputs.length) return;
+        signal.removeEventListener('abort', dispose);
+        owner.push(...inputs.splice(0));
+        return { input, audioInput, setFetch: fn => { fetchMedia = fn; } };
+      } };
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
   takeCaptureTail(limit) {
     if (!this.playing || !this.options?.live || !this.audio || this.preparedAudio || this.audio.state !== 'running') return;
     const now = this.audio.currentTime;
@@ -169,6 +219,8 @@ export class CanvasPlayer {
     }
     const target = this.position;
     this.cleanup();
+    const primed = options.recoveryInputs?.claim(this.inputs);
+    if (options.recoveryInputs) this.options = options = { ...options, recoveryInputs: undefined };
     if (tail) {
       // The old audio is still playing. Keep its last picture and Pause
       // available, and report consumed time rather than the upcoming seek.
@@ -225,8 +277,6 @@ export class CanvasPlayer {
       if (generation !== this.generation) return;
       const { ALL_FORMATS, HLS_FORMATS, AudioBufferSink, CanvasSink, Input, UrlSource } = await loadDecoder();
       if (generation !== this.generation) return;
-      const retry = (attempt, error) => !['YOUTUBE_MEDIA_REJECTED', 'JELLYFIN_MEDIA_GONE', 'JELLYFIN_AUTH_REQUIRED'].includes(error?.code) &&
-        attempt < (options.live ? 5 : 2) ? Math.min(2.5, 0.5 * (attempt + 1)) : null;
       // Measure only requests made by the decoder, without buffering the
       // response or retaining request URLs, headers, or media contents.
       const reads = this.reads = new AbortController();
@@ -252,16 +302,17 @@ export class CanvasPlayer {
           throw error;
         }
       };
-      const sourceOptions = { getRetryDelay: retry, fetchFn, maxCacheSize: rangeCacheBytes };
-      const input = new Input({ formats: options.live ? HLS_FORMATS : ALL_FORMATS, source: new UrlSource(url, sourceOptions) });
-      this.inputs.push(input);
+      const sourceOptions = { getRetryDelay: mediaRetry(options.live), fetchFn, maxCacheSize: rangeCacheBytes };
+      primed?.setFetch(fetchFn);
+      const input = primed?.input ?? new Input({ formats: options.live ? HLS_FORMATS : ALL_FORMATS, source: new UrlSource(url, sourceOptions) });
+      if (!primed) this.inputs.push(input);
       const video = options.audioOnly ? null : await input.getPrimaryVideoTrack();
       if (generation !== this.generation) return;
       options.onPlaybackStage?.('checking');
       if (!options.audioOnly && (!video || !(await video.canDecode()))) throw codecError('video');
-      let audioInput = input;
+      let audioInput = primed?.audioInput ?? input;
       if (generation !== this.generation) return;
-      if (options.audioUrl && !options.browserAudio) {
+      if (options.audioUrl && !options.browserAudio && !primed) {
         audioInput = new Input({ formats: ALL_FORMATS, source: new UrlSource(options.audioUrl, sourceOptions) });
         this.inputs.push(audioInput);
       }

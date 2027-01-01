@@ -76,6 +76,14 @@ export function installYouTubeFixture(capture, split, handoff) {
       return new Response(manifest, { headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
     }
     if (path.startsWith('/capture/') || path.startsWith('/api/')) return Response.json({}, { status: 404 });
+    if (handoff && path === '/assets/openplay-check-720.m3u8' && !window.delayStarted) {
+      // A real recovery took 4.45 s to open the replacement. Make the
+      // first read longer than the queued tail and require live playback.
+      window.delayStarted = performance.now();
+      const frames = window.copies;
+      await new Promise(resolve => setTimeout(resolve, 3300));
+      window.playedDuringOpen = Boolean(owner) && window.copies > frames + 10 && !window.tailEnd;
+    }
     if (path.startsWith('/assets/openplay-check-')) return nativeFetch(input, options);
     throw new Error('Unexpected media URL in the background fixture');
   };

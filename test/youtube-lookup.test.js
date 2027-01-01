@@ -283,6 +283,12 @@ else:
     assert.deepEqual(requested.sort(), ['/audio', '/video']);
     assert.notEqual(warm.streamUrl, first.streamUrl);
     assert.notEqual(warm.audioUrl, first.audioUrl);
+    requested.length = 0;
+    const recovered = await getYouTubeStreams(splitId, undefined, undefined, false, false, { recovery: true });
+    assert.equal(await count(), coldCount);
+    assert.deepEqual(requested.sort(), ['/audio', '/video']);
+    assert.notEqual(recovered.streamUrl, warm.streamUrl);
+    assert.notEqual(recovered.audioUrl, warm.audioUrl);
     let denied = false;
     respond = (name, _signal, send) => {
       if (name === '/audio' && !denied) { denied = true; send(403); } else send(206);

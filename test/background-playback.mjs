@@ -243,7 +243,17 @@ try {
     await wait(8000);
     assert.equal(await js('window.copies === window.heldFrames'), true, 'the picture must be stale before restore');
   } else await wait(25000);
-  const hidden = await sample();
+  let hidden = await sample();
+  if (capture && !handoff && hidden.scheduled <= before.scheduled + 22) {
+    // Live audio arrives in two-second segments. At the sampling boundary
+    // Chrome can still have the next segment in flight. Require a healthy
+    // reserve here and check progress again after one playlist refresh.
+    assert.ok(hidden.hidden && hidden.state === 'playing' && hidden.audio === 'running');
+    assert.ok(hidden.scheduled > hidden.time + 3 && hidden.maxAudioGap < 0.01);
+    await wait(2200);
+    hidden = await sample();
+  }
+  assert.ok(hidden.hidden);
   console.log({ before, hidden });
   if (delayTimers || split) {
     assert.ok(await js('window.timerDelayed'), 'The timer delay must actually be exercised');
@@ -270,6 +280,7 @@ try {
     if (handoff) {
       const timing = await js('({ tail: window.tailLength, junction: window.junction })');
       console.log('Firefox to direct audio timing in seconds', timing);
+      assert.equal(await js('window.playedDuringOpen'), true, 'keep capture running during the cold media read');
       assert.equal(await js('window.originalContext === window.output'), true);
       assert.equal(await js('Boolean(window.lostPause)'), false, 'Pause must remain available while captured sound plays');
       assert.ok(timing.tail > 2 && timing.tail <= 2.500001, 'fixture must exercise the full capture tail');

@@ -129,20 +129,32 @@ export class YouTubePlayback {
       const signal = AbortSignal.any([session.controller.signal, controller.signal, AbortSignal.timeout(12000)]);
       const sponsors = session.skipSponsors ? this.loadSponsors(session) : Promise.resolve([]);
       let prepared;
+      let recoveryInputs;
       try {
         const direct = await this.lookupDirect(session, signal, true);
+        signal.throwIfAborted();
+        const consumed = this.recoveryPosition(session, status.sourceSeconds);
+        const target = Number.isSafeInteger(status.sourceSeconds)
+          ? Math.max(0, Math.min(consumed + 4, status.sourceSeconds)) : consumed;
+        recoveryInputs = await this.player.prepareYouTubeRecovery?.(direct.media, target, fetchYouTubeMedia, signal);
         const [segments, latest] = await Promise.all([sponsors, this.capture.status(signal)]);
         if (latest?.tag === status.tag && ['ready', 'source-error'].includes(latest.state) &&
             !Number.isFinite(latest.endedAtCapture)) {
-          prepared = { ...direct, segments, failedAt: status.sourceSeconds };
+          prepared = { ...direct, segments, recoveryInputs, failedAt: status.sourceSeconds };
         }
       } catch {
         // Keep the existing capture and bounded source retries on a miss.
       }
-      if (this.recoveryLookup !== controller) return;
-      this.recoveryLookup = undefined;
-      if (prepared && !signal.aborted) {
-        return this.recoverCapture(session, lease, this.recoveryPosition(session, prepared.failedAt), prepared);
+      try {
+        if (this.recoveryLookup !== controller) return;
+        this.recoveryLookup = undefined;
+        if (prepared && !signal.aborted) {
+          return await this.recoverCapture(session, lease, this.recoveryPosition(session, prepared.failedAt), prepared);
+        }
+      } finally {
+        // The new player claims its inputs synchronously. Dispose only
+        // unclaimed inputs, including a cancelled seek or replaced lease.
+        recoveryInputs?.dispose();
       }
     }
     this.watchCapture(session, lease);
@@ -334,6 +346,7 @@ export class YouTubePlayback {
         // A fresh HTMLAudioElement may defer play() indefinitely in a hidden tab.
         // Continue on the gesture-unlocked Web Audio clock during recovery.
         browserAudio: !prepared && Boolean(media.audioUrl) && !globalThis.document?.hidden,
+        recoveryInputs: prepared?.recoveryInputs,
         captureTail: Number.isFinite(prepared?.failedAt) ? Math.max(0, prepared.failedAt - position) : 0,
         adaptOnLateFrames: media.height > 480 && session.quality !== '480p30',
         startAt: position, startupMs, fetchFn: fetchYouTubeMedia, preserveAudioOnError: true,
