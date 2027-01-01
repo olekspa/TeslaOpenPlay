@@ -201,6 +201,25 @@ test('a failed automatic downgrade preserves direct mode without starting captur
   assert.ok(!calls.some(call => call[0] === 'capture:open'));
 });
 
+test('a refused downgrade reopens the current grants once without another lookup or switching to Firefox', async () => {
+  const { playback, player, calls } = fixture({
+    resolve(_, url) {
+      if (url.includes('quality=480')) throw new Error('Unavailable');
+      return { streamUrl: '/existing', audioUrl: '/audio', height: 1080 };
+    },
+  });
+  await playback.select(first);
+  playback.markFrame();
+  Object.assign(player, { position: 127.6, url: '/existing', options: calls.at(-1)[2] });
+  assert.equal(playback.handlePlayerError(stalled()), true);
+  await playback.pending;
+  const [action, url, options] = calls.at(-1);
+  assert.deepEqual([action, url, options.audioUrl, options.startAt], ['begin', '/existing', '/audio', 127.6]);
+  assert.equal(playback.handlePlayerError(stalled()), false);
+  assert.equal(calls.filter(call => call[0] === 'resolve').length, 2);
+  assert.ok(!calls.some(call => call[0] === 'capture:open'));
+});
+
 test('a failed Firefox readiness check releases the newly issued lease rather than a later capture', async () => {
   const { playback, calls } = fixture({ captureLease: 'new-lease' });
   playback.capture.waitUntilReady = async () => { throw new Error('Status unavailable'); };

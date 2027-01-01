@@ -268,7 +268,13 @@ export class YouTubePlayback {
       const signal = AbortSignal.any([session.controller.signal, AbortSignal.timeout(remaining)]);
       this.message(!allowCapture ? 'Trying a lighter YouTube stream…' :
         session.refreshed ? 'Refreshing YouTube playback…' : 'Preparing direct playback…');
-      const qualityQuery = session.audioOnly ? '?quality=audio' : session.quality === '480p30' ? '?quality=480' : '';
+      const query = new URLSearchParams();
+      if (session.audioOnly) query.set('quality', 'audio');
+      else {
+        if (session.quality === '480p30') query.set('quality', '480');
+        if (globalThis.document?.createElement?.('audio').canPlayType('audio/webm; codecs="opus"')) query.set('opus', '1');
+      }
+      const qualityQuery = query.size ? '?' + query : '';
       const lookupAt = performance.now();
       const media = await this.api('/api/youtube/streams/' + session.item.id + qualityQuery, { signal });
       const lookupMs = performance.now() - lookupAt;
@@ -282,8 +288,9 @@ export class YouTubePlayback {
       session.height = media.height;
       this.setMode('direct');
       this.begin(media.title || session.item.title, media.streamUrl, {
-        startup: { route: session.audioOnly ? 'YouTube audio' : 'YouTube direct', lookupMs,
+        startup: { route: session.audioOnly ? 'YouTube audio' : media.hls ? 'YouTube HLS' : 'YouTube direct', lookupMs,
           selectedAt: session.selectedAt ?? lookupAt },
+        youtubeDirect: true, youtubeHls: media.hls === true,
         audioOnly: session.audioOnly, audioUrl: media.audioUrl, duration: media.duration, sponsors: sponsors || [],
         // A fresh HTMLAudioElement may defer play() indefinitely in a hidden tab.
         // Continue on the gesture-unlocked Web Audio clock during recovery.
@@ -342,7 +349,9 @@ export class YouTubePlayback {
     }
     if (this.mode !== 'direct') return false;
     if (session.started && error.code === 'PLAYBACK_MEDIA_STALLED' && session.quality !== '480p30' && session.height > 480) {
+      if (session.retriedOriginal) return false;
       const position = this.player.position;
+      const original = this.player.url;
       const previousQuality = session.quality;
       session.quality = '480p30';
       session.deadline = Date.now() + DIRECT_START_MS;
@@ -355,6 +364,18 @@ export class YouTubePlayback {
           if (this.session !== session) return;
           session.quality = previousQuality;
           this.setMode('direct');
+          // A failed lookup for a different rendition doesn't invalidate the
+          // current grants. Reopen once at the consumed position, with the
+          // same audio preference unless the tab is already hidden.
+          const options = this.player.options;
+          if (original && original === this.player.url && options?.youtubeDirect && !this.player.paused) {
+            session.retriedOriginal = true;
+            this.begin(session.item.title, original, { ...options, startAt: position,
+              browserAudio: options.browserAudio && !globalThis.document?.hidden,
+              skipFrom: undefined, startupMs: DIRECT_START_MS });
+            this.message('Could not switch to a lighter stream. Resuming the original stream.');
+            return;
+          }
           this.player.discardPreparedAudio?.();
           this.message('Could not switch to a lighter stream. ' + failure.message);
         }

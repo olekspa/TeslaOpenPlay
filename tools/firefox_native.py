@@ -96,7 +96,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not size:
                 return self.send_error(502)
             content_range = f'bytes {start}-{start+size-1}/{total}'
-            mime = track + '/mp4'
+            mime = 'audio/' + self.server.audio_container if track == 'audio' else 'video/mp4'
         else:
             return self.send_error(404)
         self.send_response(206 if content_range else 200)
@@ -116,9 +116,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    video_id, offset, separate, skips = sys.argv[1:]
+    video_id, offset, separate, skips = sys.argv[1:5]
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         server.output = threading.Lock()
+        server.audio_container = 'webm' if sys.argv[5:] == ['webm'] else 'mp4'
         server.closed = threading.Event()
         server.locks = {k: threading.Lock() for k in ('audio', 'video')}
         server.events = {k: threading.Event() for k in server.locks}

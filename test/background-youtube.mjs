@@ -1,7 +1,26 @@
 // Runs in the disposable test tab, with no signed-in browser or capture
 // service. Serve the same synthetic clip as VOD or a growing live playlist.
-export function installYouTubeFixture(capture) {
+export function installYouTubeFixture(capture, split) {
   const nativeFetch = window.fetch;
+  let audioUrl;
+  if (split) {
+    audioUrl = '/assets/openplay-split-test.wav';
+    const NativeAudio = window.Audio;
+    window.Audio = class extends NativeAudio {
+      constructor(...args) {
+        super(...args);
+        window.nativeAudio = this;
+        this.addEventListener('timeupdate', event => {
+          if (window.holdVideo) event.stopImmediatePropagation();
+        });
+      }
+    };
+    const Decoder = window.VideoDecoder;
+    window.decoders = 0;
+    window.VideoDecoder = class extends Decoder {
+      constructor(init) { super(init); window.decoders++; }
+    };
+  }
   window.openings = 0;
   window.stops = [];
   let started, playlist, owner;
@@ -17,7 +36,7 @@ export function installYouTubeFixture(capture) {
     if (path.startsWith('/api/youtube/streams/')) {
       if (capture) throw new Error('Unexpected direct fallback');
       window.openings++;
-      return Response.json({ streamUrl: '/assets/openplay-check-720.m3u8', duration: 60, height: 720 });
+      return Response.json({ streamUrl: '/assets/openplay-check-720.m3u8', audioUrl, duration: 60, height: 720 });
     }
     if (path === '/capture/control') {
       const body = JSON.parse(options.body);
@@ -51,4 +70,21 @@ export function installYouTubeFixture(capture) {
     if (path.startsWith('/assets/openplay-check-')) return nativeFetch(input, options);
     throw new Error('Unexpected media URL in the background fixture');
   };
+}
+
+// Give the native element a seekable, same-origin test tone without changing
+// the server's media policy or shipping another asset in the application.
+export function splitAudioFixture() {
+  const samples = 8000 * 60;
+  const bytes = Buffer.alloc(44 + samples);
+  bytes.write('RIFF', 0);
+  bytes.write('WAVEfmt ', 8);
+  bytes.write('data', 36);
+  for (const [offset, value] of [[4, samples + 36], [16, 16], [24, 8000], [28, 8000], [40, samples]]) {
+    bytes.writeUInt32LE(value, offset);
+  }
+  for (const offset of [20, 22, 32]) bytes.writeUInt16LE(1, offset);
+  bytes.writeUInt16LE(8, 34);
+  for (let i = 0; i < samples; i++) bytes[i + 44] = 128 + 16 * Math.sin(i * Math.PI / 10);
+  return bytes;
 }

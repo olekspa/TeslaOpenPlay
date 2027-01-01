@@ -436,7 +436,10 @@ class CaptureMonitor:
             self.total += 1
             self.advances = 0
             self.deadline = now + 30
-            self.next_poll = now + 15
+            # A confirmed recurrence can exhaust the viewer's entire audio
+            # reserve. Check at the usual cadence, keeping the full deadline
+            # when the player is still loading or the observation is unclear.
+            self.next_poll = now + 4
             print(f'Firefox player error: retry {self.retries} at {self.position}s', flush=True)
         if self.deadline is not None and now >= self.deadline:
             self.failed = True

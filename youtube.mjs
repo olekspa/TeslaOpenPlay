@@ -1,4 +1,5 @@
 import { extractorCommand } from './extractor-command.mjs';
+import { parseYouTubeVod, validStream, youtubeManifest } from './youtube-hls.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
@@ -48,15 +49,30 @@ async function extract(target, flat, signal) {
     await closed;
   }
 }
-function validStream(url) {
-  try { const u = new URL(url); return u.protocol === 'https:' && !u.username && !u.password && (u.hostname === 'googlevideo.com' || u.hostname.endsWith('.googlevideo.com')); } catch { return false; }
+// Keep probes, revalidation and range reads consistent. Never forward
+// credentials, cookies, routing or range headers from extractor metadata.
+function mediaHeaders(format) {
+  const headers = { 'user-agent': 'Python-urllib/3.12' };
+  for (const [key, value] of Object.entries(format.http_headers ?? {})) {
+    const name = key.toLowerCase();
+    if (['user-agent', 'accept', 'accept-language'].includes(name) &&
+        typeof value === 'string' && /^[\x20-\x7e]{1,512}$/.test(value)) headers[name] = value;
+  }
+  return headers;
 }
 function register(format) {
   if (!validStream(format.url)) throw new Error('Unsupported YouTube media host.');
+  return grantMedia({ url: format.url, http_headers: mediaHeaders(format) });
+}
+function grantMedia(entry) {
   for (const [key, value] of entries) if (value.expires < Date.now()) entries.delete(key);
+  if (entry.hls) {
+    const playlists = [...entries].filter(([, row]) => row.hls);
+    if (playlists.length >= 8) entries.delete(playlists[0][0]);
+  }
   while (entries.size >= 200) entries.delete(entries.keys().next().value);
   const key = randomBytes(24).toString('base64url');
-  entries.set(key, { url: format.url, expires: Date.now() + idleTtl });
+  entries.set(key, { ...entry, expires: Date.now() + idleTtl });
   return `/api/youtube/media/${key}`;
 }
 export async function searchYouTube(query, signal) {
@@ -127,11 +143,11 @@ async function reuseMedia(key, signal, stats) {
   recent.delete(key);
 }
 
-export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false, reuse = false) {
+export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false, reuse = false, opus = false) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
   return withLookupSlot('playback', signal, async lookupSignal => {
     const key = id + '/' + (maxHeight ?? 1080);
-    if (audioOnly || !reuse) return resolveYouTubeStreams(id, lookupSignal, maxHeight, audioOnly);
+    if (audioOnly || !reuse) return resolveYouTubeStreams(id, lookupSignal, maxHeight, { audioOnly, opus: !audioOnly && opus, hls: !audioOnly });
     const last = refusals.get(key);
     const repeated = last && last.until > Date.now();
     if (repeated && last.twice) {
@@ -150,7 +166,7 @@ export async function getYouTubeStreams(id, signal, maxHeight, audioOnly = false
         outcome = 'revalidated';
         return cached;
       }
-      const media = await resolveYouTubeStreams(id, lookupSignal, maxHeight, false, stats);
+      const media = await resolveYouTubeStreams(id, lookupSignal, maxHeight, { opus: true, stats });
       outcome = 'fresh';
       // Never pin a lower quality fallback when the relay asks for an upgrade.
       if (media.height >= (maxHeight ?? 720)) {
@@ -176,7 +192,51 @@ function originalAudio(format) {
   return format.language_preference === 10 || /\boriginal\b/i.test(format.format_note || '');
 }
 
-async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly, stats) {
+async function loadPlaylist(format, signal) {
+  const headers = mediaHeaders(format);
+  let url = format.url;
+  for (let redirects = 0; redirects < 4 && validStream(url); redirects++) {
+    const response = await upstreamRequest(url, 'GET', headers, signal);
+    if (response.statusCode !== 200) {
+      response.destroy();
+      if (![301, 302, 303, 307, 308].includes(response.statusCode) || !response.headers.location) break;
+      url = new URL(response.headers.location, url).href;
+      continue;
+    }
+    const parts = [];
+    let size = 0;
+    for await (const chunk of response) {
+      size += chunk.length;
+      if (size > 4 * 1024 * 1024) throw new Error('YouTube playlist too large.');
+      parts.push(chunk);
+    }
+    return { headers, segments: parseYouTubeVod(Buffer.concat(parts).toString('utf8')) };
+  }
+  throw new Error('YouTube playlist unavailable.');
+}
+
+async function resolveVod(formats, signal, maxHeight, allowed) {
+  const hls = formats.filter(f => f.protocol === 'm3u8_native' && validStream(f.url));
+  const [video] = pickVideoCandidates(hls.filter(f => f.acodec === 'none'), maxHeight);
+  const [audio] = hls.filter(f => f.vcodec === 'none' && f.ext === 'mp4' && allowed(f) &&
+    (!f.acodec || /^mp4a\./.test(f.acodec))).sort((a, b) =>
+    Number(/\bhigh\b/i.test(b.format_note)) - Number(/\bhigh\b/i.test(a.format_note)) || (b.tbr || 0) - (a.tbr || 0));
+  if (!video || !audio) return;
+  const controller = new AbortController();
+  const deadline = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(5000)]);
+  try {
+    const [v, a] = await Promise.all([loadPlaylist(video, deadline), loadPlaylist(audio, deadline)]);
+    signal.throwIfAborted();
+    const bandwidth = Math.ceil((Number.isFinite(video.tbr) && video.tbr > 0 ? video.tbr + 192 : 4000) * 1000);
+    return { streamUrl: grantMedia({ hls: { v, a, bandwidth } }), height: video.height, audioUrl: null, hls: true };
+  } catch {
+    signal.throwIfAborted();
+  } finally {
+    controller.abort();
+  }
+}
+
+async function resolveYouTubeStreams(id, signal, maxHeight, { audioOnly, opus, hls, stats }) {
   const started = performance.now();
   const data = await extract(`https://www.youtube.com/watch?v=${id}`, false, signal);
   if (stats) stats.extractMs = Math.round(performance.now() - started);
@@ -188,10 +248,13 @@ async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly, stats) {
     f.language_preference !== -10 && !/\b(?:dubbed|descriptive)\b/i.test(f.format_note || '');
   const formats = extracted.filter(f => f.protocol === 'https' && validStream(f.url));
   const videos = pickVideoCandidates(formats.filter(f => f.acodec === 'none' || allowed(f)), maxHeight);
-  const audioFormats = formats.filter(f => f.vcodec === 'none' && f.ext === 'm4a' &&
-    /^mp4a\.40\.2(?:\.|$)/.test(f.acodec || '') && allowed(f) &&
+  const audioFormats = formats.filter(f => f.vcodec === 'none' && allowed(f) &&
     (hasOriginal || !/-\d+$/.test(f.format_id || '')));
-  const audios = [...new Map(audioFormats.map(f => [f.url, f])).values()].sort((a,b) => (b.abr || 0)-(a.abr || 0));
+  const ranked = [...new Map(audioFormats.map(f => [f.url, f])).values()].sort((a,b) => (b.abr || 0)-(a.abr || 0));
+  const audios = ranked.filter(f => f.ext === 'm4a' && /^mp4a\.40\.2(?:\.|$)/.test(f.acodec || ''));
+  // A usable video can outlive both AAC representations. Keep the same
+  // original-language filter and probe budget for capable split players.
+  if (opus) audios.push(...ranked.filter(f => f.ext === 'webm' && f.acodec === 'opus'));
   if (audioOnly) {
     for (const track of audios.slice(0, 4)) {
       if (await probeFormat(track, signal)) {
@@ -201,9 +264,6 @@ async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly, stats) {
     }
     throw new Error('No compatible audio-only track is available for this video.');
   }
-  if (!videos.length) throw new Error(maxHeight === 480
-    ? 'No compatible 480p or lower H.264 stream was found. Try 720p preferred.'
-    : 'No compatible H.264 MP4 stream was found for this video.');
   let audio;
   let video;
   let firstAudioProbe;
@@ -250,8 +310,20 @@ async function resolveYouTubeStreams(id, signal, maxHeight, audioOnly, stats) {
     await Promise.all([firstAudioProbe, pending]);
   }
   signal.throwIfAborted();
+  // Only the canvas client understands segmented VOD. The Firefox relay
+  // requires byte-addressable files and must never receive a playlist.
+  if (!video && hls) {
+    const vod = await resolveVod(extracted, signal, maxHeight, f => allowed(f) &&
+      (hasOriginal || !/-\d+$/.test(f.format_id || '')));
+    if (vod) return { id, title: data.title || 'YouTube', duration: data.duration || 0, ...vod };
+  }
+  if (!videos.length) throw new Error(maxHeight === 480
+    ? 'No compatible 480p or lower H.264 stream was found. Try 720p preferred.'
+    : 'No compatible H.264 MP4 stream was found for this video.');
   if (!video) throw new Error('YouTube refused the available streams. Try another video or refresh the extractor.');
-  return { id, title:data.title || 'YouTube', duration:data.duration || 0, streamUrl:register(video), audioUrl:video.acodec === 'none' ? register(audio) : null, height:video.height };
+  const separate = video.acodec === 'none';
+  return { id, title: data.title || 'YouTube', duration: data.duration || 0, streamUrl: register(video),
+    audioUrl: separate ? register(audio) : null, audioContainer: separate ? audio.ext : undefined, height: video.height };
 }
 export async function getSponsors(id, signal) {
   if (!idPattern.test(id)) throw new TypeError('Invalid YouTube video id.');
@@ -284,7 +356,7 @@ async function probeFormat(format, signal, stats) {
     let response;
     try {
       const timeout = AbortSignal.timeout(6000);
-      response = await upstreamRequest(url, 'GET', { 'user-agent': 'Python-urllib/3.12', range: 'bytes=0-0' },
+      response = await upstreamRequest(url, 'GET', { ...mediaHeaders(format), range: 'bytes=0-0' },
         signal ? AbortSignal.any([signal, timeout]) : timeout);
     } catch {
       signal?.throwIfAborted();
@@ -299,25 +371,42 @@ async function probeFormat(format, signal, stats) {
   }
   return false;
 }
-export async function proxyYouTube(req, res, key) {
+export async function proxyYouTube(req, res, path) {
   if (!['GET','HEAD'].includes(req.method)) { res.writeHead(405); return res.end(); }
+  const match = /^([\w-]{32})(?:_([av])(?:_(0|[1-9]\d{0,3}))?)?$/.exec(path);
+  if (!match) { res.writeHead(404); return res.end(); }
+  const [, key, track, index] = match;
   const entry = entries.get(key);
   if (!entry || entry.expires < Date.now()) { entries.delete(key); res.writeHead(404); return res.end(); }
+  const headers = { 'cache-control':'private, no-store', 'x-content-type-options':'nosniff', 'content-security-policy':"sandbox; default-src 'none'" };
+  if (entry.hls && index === undefined) {
+    const body = youtubeManifest(key, entry.hls, track);
+    res.writeHead(200, { ...headers, 'content-type': 'application/vnd.apple.mpegurl', 'content-length': Buffer.byteLength(body) });
+    return res.end(req.method === 'HEAD' ? undefined : body);
+  }
+  const source = entry.hls?.[track];
+  let url = track ? source?.segments[index]?.url : entry.url;
+  if (!url) { res.writeHead(404); return res.end(); }
   const controller = new AbortController();
   res.on('close', () => controller.abort());
-  let url = entry.url, response;
+  let response;
   for (let n=0;n<4;n++) {
     if (!validStream(url)) throw new Error('Invalid media redirect.');
-    const headers = { 'user-agent':'Python-urllib/3.12' };
-    for (const h of ['range','if-range']) if (req.headers[h]) headers[h] = req.headers[h];
-    response = await upstreamRequest(url, req.method, headers, controller.signal);
+    const requestHeaders = { ...(source?.headers ?? entry.http_headers) };
+    // Each HLS segment is a complete, independent resource.
+    if (!source) for (const h of ['range','if-range']) if (req.headers[h]) requestHeaders[h] = req.headers[h];
+    response = await upstreamRequest(url, req.method, requestHeaders, controller.signal);
     if (![301,302,303,307,308].includes(response.statusCode)) break;
     const location = response.headers.location;
     response.resume();
     if (!location || n === 3) throw new Error('Media redirect failed.');
     url = new URL(location,url).href;
   }
-  const headers = { 'cache-control':'private, no-store', 'x-content-type-options':'nosniff', 'content-security-policy':"sandbox; default-src 'none'" };
+  if (source && response.statusCode !== 200) {
+    response.destroy();
+    res.writeHead([401,403,404,410].includes(response.statusCode) ? response.statusCode : 502, headers);
+    return res.end();
+  }
   for (const h of ['content-type','content-length','content-range','accept-ranges','etag','last-modified']) if (response.headers[h]) headers[h] = response.headers[h];
   res.writeHead(response.statusCode,headers);
   if (req.method === 'HEAD') { response.resume(); return res.end(); }

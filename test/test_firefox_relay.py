@@ -67,7 +67,7 @@ class RelayTests(unittest.TestCase):
 
     def test_loopback_player_routes_and_shutdown(self):
         proc = subprocess.Popen([sys.executable, str(TOOLS / 'firefox_native.py'),
-            'abcdefghijk', '17', 'true', '[[30,50]]'], stdin=subprocess.PIPE,
+            'abcdefghijk', '17', 'true', '[[30,50]]', 'webm'], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             url = proc.stdout.readline().decode().strip()
@@ -90,6 +90,7 @@ class RelayTests(unittest.TestCase):
             def fetch(track):
                 req = urllib.request.Request(url.rsplit('/', 1)[0] + '/' + track, headers={'Range': 'bytes=0-3'})
                 with urllib.request.urlopen(req, timeout=3) as response:
+                    self.assertEqual(response.headers['Content-Type'], 'audio/webm' if track == 'audio' else 'video/mp4')
                     return response.read()
             with ThreadPoolExecutor(max_workers=4) as pool:
                 video = pool.submit(fetch, 'video')

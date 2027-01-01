@@ -1343,6 +1343,7 @@ document.addEventListener('visibilitychange', () => {
   } else {
     player.wakeVideoClock?.();
     player.syncOnDemandTime();
+    player.recoverVideo?.(true);
     if (jellyfinItem) tracks.render(player.position);
     resumeVisibleBrowsing();
   }

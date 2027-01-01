@@ -8,6 +8,7 @@
 !requirements-youtube.txt
 !server.mjs
 !youtube.mjs
+!youtube-hls.mjs
 !extractor-command.mjs
 !jellyfin-hls.mjs
 !jellyfin-playback.mjs

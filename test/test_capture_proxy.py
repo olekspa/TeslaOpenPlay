@@ -274,6 +274,17 @@ class CaptureControlTests(unittest.TestCase):
             module.monitor_capture(51)
             self.assertIn('abcdefghijk 0 1', run.call_args.args[0][-1])
 
+    def test_repeated_confirmed_watch_errors_are_checked_before_the_audio_reserve_runs_out(self):
+        with patch.multiple(module, VM_LOCAL=True, capture_lease='current', source_video_id='abcdefghijk',
+                            capture_monitor=None), patch.object(module.subprocess, 'run') as run:
+            for now, reply in [(1, 60), (5, 'retried'), (9, 'retried'), (13, 'watch-error')]:
+                run.return_value.stdout = json.dumps(reply).encode()
+                module.monitor_capture(now)
+            self.assertEqual(run.call_count, 4)
+            self.assertIn('abcdefghijk 60 0', run.call_args.args[0][-1])
+            self.assertTrue(module.capture_monitor.failed)
+            self.assertEqual(module.capture_monitor.total, 2)
+
     def test_final_reload_is_confirmed_and_repeated_stalls_are_bounded(self):
         with patch.multiple(module, VM_LOCAL=True, capture_lease='t', source_video_id='abcdefghijk',
                             capture_monitor=None), \

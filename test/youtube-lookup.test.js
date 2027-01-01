@@ -152,6 +152,98 @@ else:
     assert.deepEqual(requested, []);
   });
 
+  await t.test('Opus is opt-in for split playback, follows original AAC and never substitutes a dub', async () => {
+    const requested = [];
+    const original = { ...split.formats[1], format_id: '140-1', language_preference: 10 };
+    const alternate = { ...original, format_id: '251-1', acodec: 'opus', ext: 'webm',
+      url: 'https://media.googlevideo.com/original-opus', abr: 190 };
+    const dub = { ...alternate, language_preference: -10, url: 'https://media.googlevideo.com/dub', abr: 200 };
+    await setFormats([split.formats[0], dub, alternate, original]);
+    respond = (name, _signal, send) => { requested.push(name); send(name === '/audio' ? 403 : 206); };
+    await assert.rejects(getYouTubeStreams('abcdefghijk'), /refused/);
+    assert.deepEqual(requested, ['/video', '/audio']);
+    requested.length = 0;
+    const stream = await getYouTubeStreams('abcdefghijk', undefined, undefined, false, false, true);
+    assert.equal(stream.audioContainer, 'webm');
+    assert.ok(stream.audioUrl && stream.streamUrl);
+    assert.deepEqual(requested, ['/video', '/audio', '/original-opus']);
+    requested.length = 0;
+    await assert.rejects(getYouTubeStreams('abcdefghijk', undefined, undefined, true, false, true), /audio-only/);
+    assert.deepEqual(requested, ['/audio']);
+  });
+
+  await t.test('only safe per-format headers reach probes, revalidation and media reads', async sub => {
+    const expected = { 'user-agent': 'Fixture browser', accept: '*/*' };
+    const requestHeaders = { ...expected, 'Accept-Language': 'en\r\nInvalid: yes',
+      Host: 'private.invalid', Authorization: 'private', Cookie: 'private', Range: 'bytes=11-' };
+    await setFormats([{ ...result.formats[0], height: 720, http_headers: requestHeaders }]);
+    respond = (_name, _signal, send) => send(206);
+    const lookup = () => getYouTubeStreams('hdrfixture1', undefined, undefined, false, true);
+    const first = await lookup();
+    const warm = await lookup();
+    assert.notEqual(first.streamUrl, warm.streamUrl);
+    for (const call of probes.mock.calls.slice(-2)) {
+      assert.deepEqual(call.arguments[1].headers, { ...expected, range: 'bytes=0-0' });
+    }
+    assert.ok(!JSON.stringify(warm).includes('Fixture browser'));
+    const upstream = sub.mock.method(https, 'request', (_url, _options, callback) => ({
+      setTimeout() {}, on() {},
+      end() { callback(Object.assign(Readable.from(['abc']), { statusCode: 206, headers: {} })); },
+    }));
+    const response = new Writable({ write(_chunk, _enc, done) { done(); } });
+    response.writeHead = status => assert.equal(status, 206);
+    await proxyYouTube({ method: 'GET', headers: { range: 'bytes=13-15', cookie: 'local' } },
+      response, warm.streamUrl.split('/').at(-1));
+    assert.deepEqual(upstream.mock.calls[0].arguments[1].headers, { ...expected, range: 'bytes=13-15' });
+  });
+
+  await t.test('VOD survives rejected file probes, honors the cap, and keeps every CDN URL on the server', async sub => {
+    const requested = [];
+    const format = (path, extra) => ({ protocol: 'm3u8_native', ext: 'mp4',
+      url: 'https://media.googlevideo.com/' + path, ...extra });
+    await setFormats([result.formats[0],
+      ...[720, 480].map(height => format('v' + height, { vcodec: 'avc1', acodec: 'none', height })),
+      format('dub', { vcodec: 'none', format_note: 'dubbed, high' }),
+      format('high', { vcodec: 'none', format_note: 'Default, high' }),
+      format('low', { vcodec: 'none', format_note: 'Default, low' })]);
+    sub.mock.method(https, 'request', (url, options, callback) => ({
+      setTimeout() {}, on() {},
+      end() {
+        const path = new URL(url).pathname;
+        requested.push(path);
+        const segment = path.startsWith('/segment/');
+        if (segment) assert.equal(options.headers.range, undefined);
+        const data = segment ? 'sound' : '#EXTM3U\n#EXTINF:6,\nhttps://media.googlevideo.com/segment' + path + '\n#EXT-X-ENDLIST\n';
+        callback(Object.assign(Readable.from([Buffer.from(data)]), { statusCode: path === '/fixture' ? 403 : 200, headers: {} }));
+      },
+    }));
+    const media = await getYouTubeStreams('abcdefghijk', undefined, 480);
+    assert.equal(media.height, 480);
+    assert.equal(media.hls, true);
+    assert.equal(media.audioUrl, null);
+    assert.deepEqual(requested, ['/fixture', '/v480', '/high']);
+    const key = media.streamUrl.split('/').at(-1);
+    const read = async (suffix, method = 'GET') => {
+      let body = '';
+      const response = new Writable({ write(chunk, _enc, done) { body += chunk; done(); } });
+      response.writeHead = status => { response.status = status; };
+      await proxyYouTube({ method, headers: { range: 'bytes=0-1023' } }, response, key + suffix);
+      assert.doesNotMatch(body, /googlevideo|https:/);
+      return [response.status, body];
+    };
+    assert.ok((await read(''))[1].includes(key + '_v'));
+    assert.ok((await read('_a'))[1].includes(key + '_a_0'));
+    assert.deepEqual(await read('_v', 'HEAD'), [200, '']);
+    assert.deepEqual(await read('_a_0'), [200, 'sound']);
+    assert.equal(requested.at(-1), '/segment/high');
+    for (const path of ['_a_1', '_v_-1', '_x_0', '_a_00', '_v_0?src=other']) {
+      assert.deepEqual(await read(path), [404, '']);
+    }
+    requested.length = 0;
+    await assert.rejects(getYouTubeStreams('abcdefghijk', undefined, 480, false, true), /refused/);
+    assert.deepEqual(requested, ['/fixture'], 'Firefox byte relay must not get a VOD playlist');
+  });
+
   await t.test('after a refusal, probe two alternatives together but prefer the higher rank', async () => {
     await setFormats([720, 540, 480].map(height => ({ ...result.formats[0], height,
       url: 'https://media.googlevideo.com/v' + height })));

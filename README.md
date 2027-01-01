@@ -100,7 +100,9 @@ Production builds include precompressed Brotli and gzip variants of the JavaScri
 
 The decoder bundle loads after you select a video. It can download while the server finds the stream, so the library can stay lightweight while you browse.
 
-Direct YouTube playback prefers explicitly marked original audio, including numbered AAC tracks. If the only identified original is incompatible, the normal Firefox fallback can try the web player. Firefox requests a labelled original when its player exposes the necessary controls. Audio selection is best effort. Successful direct media reads extend OpenPlay's 45-minute idle expiry. Upstream YouTube URLs can still expire independently.
+Direct YouTube playback prefers explicitly marked original audio, including numbered AAC tracks. Compatible split players can use an original Opus track if the AAC tracks fail. When file playback is unavailable, OpenPlay checks for an on-demand H.264 HLS video and matching audio before opening Firefox. The server accepts only complete, unencrypted media playlists from the YouTube CDN. It rewrites them to short-lived local handles and keeps signed URLs on the server. The Firefox relay still requires range-readable media files. Firefox requests a labelled original when its player exposes the necessary controls. Audio selection is best effort. Successful media reads extend OpenPlay's 45-minute idle expiry. Upstream YouTube URLs can still expire independently.
+
+When background playback is enabled, native audio events and Web Audio completions can wake a delayed video clock. On return, a direct YouTube picture more than a second behind can restart at the current audio position while sound continues. If sustained foreground trouble leads to an unavailable 480p downgrade, the player retries the existing stream once. A browser that completely suspends the page can still interrupt playback.
 
 The playback report also includes media request counts, failed requests and the longest time spent waiting for response headers. These cover decoder fetches, excluding native browser audio. A long wait may include server preparation time. It does not measure download speed.
 
@@ -115,6 +117,7 @@ node test/background-playback.mjs http://127.0.0.1:8787 --headless
 node test/background-playback.mjs http://127.0.0.1:8787 --headless --jellyfin-fixture
 node test/background-playback.mjs http://127.0.0.1:8787 --headless --jellyfin-fixture --public-reserve --delay-timers
 node test/background-playback.mjs http://127.0.0.1:8787 --headless --youtube-fixture --delay-timers
+node test/background-playback.mjs http://127.0.0.1:8787 --headless --split-fixture
 node test/background-playback.mjs http://127.0.0.1:8787 --headless --capture-fixture
 ```
 

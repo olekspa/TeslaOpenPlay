@@ -1,4 +1,4 @@
-import { installYouTubeFixture } from './background-youtube.mjs';
+import { installYouTubeFixture, splitAudioFixture } from './background-youtube.mjs';
 import { publicReserveFixture } from './public-reserve.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -12,7 +12,8 @@ import { once } from 'node:events';
 // document.hidden and background throttling reflect a real tab switch.
 const fixture = process.argv.includes('--jellyfin-fixture');
 const capture = process.argv.includes('--capture-fixture');
-const youtube = capture || process.argv.includes('--youtube-fixture');
+const split = process.argv.includes('--split-fixture');
+const youtube = capture || split || process.argv.includes('--youtube-fixture');
 function installJellyfinFixture(seek) {
   const nativeFetch = window.fetch;
   window.reports = [];
@@ -81,6 +82,22 @@ try {
   const click = selector => js('document.querySelector(' + JSON.stringify(selector) + ').click()');
   const state = name => until(async () => await js("document.querySelector('.player-panel')?.dataset.state") === name);
   await send('Page.enable');
+  if (split) {
+    const audio = splitAudioFixture();
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*/assets/openplay-split-test.wav' }] });
+    socket.addEventListener('message', ({ data }) => {
+      const event = JSON.parse(data);
+      if (event.method !== 'Fetch.requestPaused') return;
+      const range = event.params.request.headers.Range ?? event.params.request.headers.range;
+      const offset = Number(/^bytes=(\d+)-/.exec(range)?.[1] || 0);
+      socket.send(JSON.stringify({ id: ++id, method: 'Fetch.fulfillRequest', params: {
+        requestId: event.params.requestId, responseCode: 206, body: audio.subarray(offset).toString('base64'),
+        responseHeaders: [{ name: 'Content-Type', value: 'audio/wav' }, { name: 'Accept-Ranges', value: 'bytes' },
+          { name: 'Content-Length', value: String(audio.length - offset) },
+          { name: 'Content-Range', value: `bytes ${offset}-${audio.length - 1}/${audio.length}` }],
+      } }));
+    });
+  }
   await send('Page.addScriptToEvaluateOnNewDocument', { source: `const orig = AudioBufferSourceNode.prototype.start;
     window.copies = 0;
     const draw = CanvasRenderingContext2D.prototype.drawImage;
@@ -112,17 +129,24 @@ try {
       window.scheduled = args[0] + this.buffer.duration - (args[1] || 0);
       return orig.apply(this, args);
     };` });
-  if (delayTimers) {
+  if (delayTimers || split) {
     // Delay timer wake-ups for four seconds while the audio clock continues.
     // Do not busy-loop or freeze the browser's audio process.
-    function throttle() {
+    function throttle(split) {
       const native = window.setTimeout;
       let hiddenAt;
       document.addEventListener('visibilitychange', () => {
         hiddenAt = document.hidden ? performance.now() : undefined;
+        window.holdVideo = false;
       });
       window.setTimeout = (callback, delay, ...args) => {
         const elapsed = performance.now() - hiddenAt;
+        if (split && elapsed > 13000 && delay <= 250) {
+          // Simulate a suspended page after the normal timer-throttling test.
+          // Audio keeps playing while no frame clock notifications arrive.
+          window.holdVideo = true;
+          delay = 30000;
+        }
         if (elapsed >= 7000 && elapsed < 11000) {
           window.timerDelayed = true;
           window.delayedUntil = performance.now() + 11000 - elapsed;
@@ -131,16 +155,18 @@ try {
         return native(callback, delay, ...args);
       };
     }
-    await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + throttle + ')()' });
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + throttle + ')(' + split + ')' });
   }
-  if (youtube) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installYouTubeFixture + ')(' + capture + ')' });
+  if (youtube) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installYouTubeFixture + ')(' + capture + ',' + split + ')' });
   if (fixture) await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installJellyfinFixture + ')(' + publicTest + ')' });
   await send('Page.navigate', { url: gateway?.url ?? url });
   const ready = () => until(() => js("document.querySelector('#playback-check')?.hidden === false"));
   await ready();
   const option = "document.querySelector('#background-playback').checked";
   assert.equal(await js(option), true);
-  const sample = () => js(`({ time: output.currentTime, audio: output.state, hidden: document.hidden,
+  const sample = () => js(`({ time: (window.nativeAudio ?? window.output).currentTime,
+    audio: window.nativeAudio ? (nativeAudio.paused ? 'paused' : 'running') : output.state, hidden: document.hidden,
+    decoded: window.nativeAudio?.webkitAudioDecodedByteCount, decoders: window.decoders,
     progress: +document.querySelector('#seek').value, state: document.querySelector('.player-panel').dataset.state,
     frames: window.copies, withSound: window.withSound || 0,
     scheduled: window.scheduled, maxAudioGap: window.maxAudioGap, gapStart: window.gapStart })`);
@@ -179,10 +205,17 @@ try {
     await until(async () => await js('document.hidden') === hidden);
   };
   await setHidden(true);
-  await wait(25000);
+  if (split) {
+    await js('window.initialAudio = window.nativeAudio');
+    await wait(17000);
+    assert.equal(await js('window.holdVideo'), true);
+    await js('window.heldFrames = window.copies');
+    await wait(8000);
+    assert.equal(await js('window.copies === window.heldFrames'), true, 'the picture must be stale before restore');
+  } else await wait(25000);
   const hidden = await sample();
   console.log({ before, hidden });
-  if (delayTimers) {
+  if (delayTimers || split) {
     assert.ok(await js('window.timerDelayed'), 'The timer delay must actually be exercised');
     const draws = await js('window.framesWhileDelayed || 0');
     console.log('Canvas frames during timer delay', draws);
@@ -191,10 +224,14 @@ try {
   assert.ok(hidden.frames > before.frames + 30, 'canvas must advance in the background');
   assert.equal(hidden.state, 'playing');
   assert.equal(hidden.audio, 'running');
-  assert.ok(hidden.scheduled > hidden.time, 'audio must still be queued when sampled');
-  assert.ok(hidden.scheduled > before.scheduled + 22, 'scheduled audio must advance with the clock');
-  assert.ok(hidden.withSound > before.withSound + 30, 'decoded sound must continue while hidden');
-  assert.ok(hidden.maxAudioGap < 0.01, 'audio scheduling gap exceeded 10 ms');
+  if (split) {
+    assert.ok(hidden.decoded > before.decoded, 'native audio must continue decoding');
+  } else {
+    assert.ok(hidden.scheduled > hidden.time, 'audio must still be queued when sampled');
+    assert.ok(hidden.scheduled > before.scheduled + 22, 'scheduled audio must advance with the clock');
+    assert.ok(hidden.withSound > before.withSound + 30, 'decoded sound must continue while hidden');
+    assert.ok(hidden.maxAudioGap < 0.01, 'audio scheduling gap exceeded 10 ms');
+  }
   assert.ok(hidden.time > before.time + 23);
   if (!capture) assert.ok(hidden.progress > before.progress + 330);
   if (youtube) {
@@ -202,11 +239,18 @@ try {
     assert.equal(await js('window.stops.length'), 0);
   }
   await setHidden(false);
-  await until(async () => (await sample()).frames > hidden.frames + 10);
+  await until(async () => (await sample()).frames > hidden.frames + 10, split ? 30 : 100);
   assert.ok((await sample()).progress >= hidden.progress);
   // The scheduler can go from 12 s queued to a 2 s horizon on return.
   // Allow that audio to drain and the next five-second test tone to arrive.
-  await until(async () => (await sample()).withSound > hidden.withSound, 200);
+  if (split) {
+    const restored = await sample();
+    console.log({ restored });
+    assert.equal(restored.decoders, hidden.decoders + 1, 'replace the stale decoder exactly once');
+    assert.ok(restored.time > hidden.time && restored.decoded > hidden.decoded);
+    assert.equal(await js('window.nativeAudio === window.initialAudio && window.openings === 1'), true);
+    assert.ok(Math.abs(restored.progress * 0.06 - restored.time) < 0.6);
+  } else await until(async () => (await sample()).withSound > hidden.withSound, 200);
   assert.ok((await sample()).maxAudioGap < 0.01, 'audio gap on return exceeded 10 ms');
   if (fixture) {
     assert.equal(await js('window.openings'), 1);
@@ -233,6 +277,10 @@ try {
   await play();
   await state('playing');
   if (fixture) await until(() => js('window.reports.length > 0'));
+  if (split) {
+    await wait(1000);
+    console.log('Resumed native audio after reload', await sample());
+  }
   if (youtube && !capture) await until(() => js('window.copies > 0'));
   await setHidden(true);
   // A shared capture must relinquish its lease on opt-out. Direct and

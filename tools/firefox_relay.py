@@ -83,7 +83,8 @@ class Relay:
                 pass
         code = pathlib.Path(__file__).with_name('firefox_native.py').read_text()
         self.proc = subprocess.Popen(['docker','exec','-i','--user','1000:1000',CONTAINER,
-            'python3','-c',code,video_id,str(offset),json.dumps(bool(self.paths['audio'])),json.dumps(skips)],
+            'python3','-c',code,video_id,str(offset),json.dumps(bool(self.paths['audio'])),json.dumps(skips),
+            'webm' if item.get('audioContainer') == 'webm' else 'mp4'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.done = threading.Event()
         if select.select([self.proc.stdout],[],[],5)[0]:

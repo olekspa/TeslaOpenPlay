@@ -17,6 +17,7 @@
 !/jellyfin-playback.mjs
 !/jellyfin-sessions.mjs
 !/youtube.mjs
+!/youtube-hls.mjs
 !/extractor-command.mjs
 !/src/
 !/test/
