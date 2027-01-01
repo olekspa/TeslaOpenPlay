@@ -143,8 +143,9 @@ export class CanvasPlayer {
     return { nodes, end: now + seconds, seconds };
   }
   async play(url, options = {}) {
+    const consumed = options.startAt || 0;
     const tail = options.youtubeDirect && !options.browserAudio && this.takeCaptureTail(options.captureTail);
-    if (options.captureTail) options = { ...options, captureTail: 0, startAt: (options.startAt || 0) + (tail?.seconds || 0) };
+    if (options.captureTail) options = { ...options, captureTail: 0, startAt: consumed + (tail?.seconds || 0) };
     const generation = ++this.generation;
     const hardwareAcceleration = options.useBrowserDecoderDefault ? 'no-preference' : 'prefer-hardware';
     const metrics = this.metrics = {
@@ -166,14 +167,31 @@ export class CanvasPlayer {
       this.options = options = { ...options, skipFrom: this.position };
       this.position = openingSkip.segment[1] + 0.05;
     }
+    const target = this.position;
     this.cleanup();
-    if (tail) this.nodes = tail.nodes;
-    this.onState('loading');
+    if (tail) {
+      // The old audio is still playing. Keep its last picture and Pause
+      // available, and report consumed time rather than the upcoming seek.
+      this.nodes = tail.nodes;
+      this.playing = true;
+      this.start = this.position = consumed;
+      this.base = tail.end - tail.seconds;
+      metrics.audioOutput = 'Web Audio';
+      metrics.audioEnd = tail.end;
+    }
+    this.onState(tail ? 'playing' : 'loading');
     if (generation !== this.generation) return;
     const startupMs = options.startupMs ?? 45000;
     const loadingTimer = setTimeout(() => this.fail(new Error('Playback took too long to load. Try the video again.'), generation), startupMs);
+    const tailTimer = tail && setTimeout(() => {
+      if (generation !== this.generation) return;
+      this.syncOnDemandTime();
+      this.playing = false;
+      this.onState('loading');
+    }, tail.seconds * 1000);
     const stopLoading = this.stopLoadingWatch = () => {
       clearTimeout(loadingTimer);
+      if (tailTimer) clearTimeout(tailTimer);
       if (this.stopLoadingWatch === stopLoading) this.stopLoadingWatch = null;
     };
     let stopWatch;
@@ -272,7 +290,7 @@ export class CanvasPlayer {
       if (generation !== this.generation) return;
       metrics.audioOutput = options.browserAudio ? 'Browser audio' : track ? 'Web Audio' : null;
       options.onPlaybackStage?.('buffering');
-      const start = this.position;
+      const start = tail ? target : this.position;
       const sink = video && new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration } });
       const directVideo = sink && options.youtubeDirect && !options.live;
       const frames = directVideo ? new YouTubeFrames(sink, videoOrigin, start) : sink?.canvases(videoOrigin + start);
@@ -317,7 +335,9 @@ export class CanvasPlayer {
       }
       const base = options.browserAudio ? start : tail ? Math.max(tail.end, audio.currentTime + 0.02)
         : audio.currentTime + (options.live ? 1.2 + reserve : 0.4);
-      this.base = base; this.start = start; this.playing = true;
+      this.base = base - (tail?.seconds ?? 0);
+      this.start = start - (tail?.seconds ?? 0);
+      this.playing = true;
       this.onState('playing');
       options.onPlaybackStage?.('playing');
       if (options.skipFrom !== undefined) {
@@ -595,6 +615,11 @@ export class CanvasPlayer {
         // playback or advance the clock past audio actually consumed.
         const now = this.audio.currentTime;
         if (now >= this.videoWakeAt) this.wakeVideoClock?.();
+        // A pending decoder read can outlast the tab's progress timer too.
+        // Keep direct YouTube history close to the consumed audio clock.
+        if (this.options?.youtubeDirect && !this.options.audioOnly && start + now - base > this.position + 0.5) {
+          this.syncOnDemandTime();
+        }
         if (audioEnd - now < Math.max(reserve, audioHorizon(live, true)) - 1) {
           this.wakeAudioScheduler?.();
         }

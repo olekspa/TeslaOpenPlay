@@ -159,9 +159,19 @@ try {
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + throttle + ')(' + split + ')' });
   }
   if (handoff) await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    document.addEventListener('DOMContentLoaded', () => {
+      const panel = document.querySelector('.player-panel');
+      new MutationObserver(() => {
+        if (window.tailEnd > window.output?.currentTime &&
+            (panel.dataset.state !== 'playing' || document.querySelector('#toggle').getAttribute('aria-label') !== 'Pause')) {
+          window.lostPause = true;
+        }
+      }).observe(panel, { attributes: true, attributeFilter: ['data-state'] });
+    });
     const stop = AudioBufferSourceNode.prototype.stop;
     AudioBufferSourceNode.prototype.stop = function(when) {
-      if (when > this.context.currentTime) {
+      if (when > this.context.currentTime && this.context === window.output) {
+        window.tailLength ??= when - this.context.currentTime;
         window.tailEnd = when;
         window.scheduled = Math.min(window.scheduled, when);
         window.originalContext = this.context;
@@ -170,7 +180,9 @@ try {
     };
     const schedule = AudioBufferSourceNode.prototype.start;
     AudioBufferSourceNode.prototype.start = function(when) {
-      if (window.tailEnd) window.junction ??= when - window.tailEnd;
+      if (window.tailEnd && this.context === window.originalContext && Number.isFinite(when)) {
+        window.junction ??= when - window.tailEnd;
+      }
       return schedule.apply(this, arguments);
     };` });
   if (youtube) await send('Page.addScriptToEvaluateOnNewDocument', {
@@ -256,9 +268,12 @@ try {
     assert.equal(await js('window.openings'), handoff ? 2 : 1);
     assert.equal(await js('window.stops.length'), handoff ? 1 : 0);
     if (handoff) {
+      const timing = await js('({ tail: window.tailLength, junction: window.junction })');
+      console.log('Firefox to direct audio timing in seconds', timing);
       assert.equal(await js('window.originalContext === window.output'), true);
-      assert.ok(await js('Math.abs(window.junction) < 0.01'), 'a gap or overlap at the recovery boundary');
-      console.log('Firefox to direct audio boundary in seconds', await js('window.junction'));
+      assert.equal(await js('Boolean(window.lostPause)'), false, 'Pause must remain available while captured sound plays');
+      assert.ok(timing.tail > 2 && timing.tail <= 2.500001, 'fixture must exercise the full capture tail');
+      assert.ok(Math.abs(timing.junction) < 0.01, 'a gap or overlap at the recovery boundary');
     }
   }
   await setHidden(false);

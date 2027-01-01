@@ -18,6 +18,47 @@ test('Firefox recovery can carry only queued audio before the last confirmed sou
   }
 });
 
+test('Pause during Firefox recovery saves only the sound consumed and cancels the pending decoder', async () => {
+  const ready = Promise.withResolvers();
+  const states = [];
+  const player = new CanvasPlayer({ getContext: () => ({}) }, { onState: state => states.push(state) });
+  const audio = { currentTime: 20, state: 'running', resume: () => ready.promise, close: async () => {} };
+  Object.assign(player, { playing: true, options: { live: true }, audio, metrics: { audioEnd: 27 } });
+  const stopped = [];
+  player.nodes.add({ stop: at => stopped.push(at), disconnect() {} });
+  const pending = player.play('/new', { youtubeDirect: true, startAt: 40, duration: 240, captureTail: 6 });
+  assert.equal(player.playing, true);
+  assert.equal(player.position, 40);
+  audio.currentTime += 0.75;
+  await player.pause();
+  ready.resolve();
+  await pending;
+  assert.deepEqual(states, ['playing', 'paused']);
+  assert.deepEqual(stopped, [22.5, undefined]);
+  assert.equal(player.position, 40.75);
+  assert.equal(player.options.captureTail, 0);
+});
+
+test('an exhausted capture buffer exposes loading if the new decoder is still pending', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ready = Promise.withResolvers();
+  const states = [];
+  const player = new CanvasPlayer({ getContext: () => ({}) }, { onState: state => states.push(state) });
+  const audio = { currentTime: 20, state: 'running', resume: () => ready.promise, close: async () => {} };
+  Object.assign(player, { playing: true, options: { live: true }, audio, metrics: { audioEnd: 21 } });
+  const pending = player.play('/new', { youtubeDirect: true, startAt: 40, duration: 240, captureTail: 6 });
+  audio.currentTime = 21;
+  t.mock.timers.tick(1000);
+  assert.deepEqual(states, ['playing', 'loading']);
+  assert.equal(player.playing, false);
+  assert.equal(player.position, 41);
+  await player.stop();
+  ready.resolve();
+  await pending;
+  t.mock.timers.tick(60000);
+  assert.deepEqual(states, ['playing', 'loading', 'stopped']);
+});
+
 test('playback diagnostics expose timing and scheduled audio, without retaining mutable output', () => {
   const player = new CanvasPlayer({ getContext: () => ({}) });
   assert.equal(player.getDiagnostics(), null);

@@ -54,8 +54,11 @@ export function installYouTubeFixture(capture, split, handoff) {
     }
     if (path === '/capture/status') {
       const elapsed = (performance.now() - started) / 1000;
+      // Match the actual live edge advertised below, including the four
+      // segments present before the client starts decoding.
+      const edge = 2 * (4 + Math.floor(elapsed / 2));
       return Response.json({ state: 'ready', tag: 'fixture', reloads: handoff && elapsed > 15 ? 1 : 0,
-        sourceSeconds: Math.floor(elapsed), captureSeconds: elapsed });
+        sourceSeconds: edge, captureSeconds: edge });
     }
     if (path === '/capture/stop') {
       if (!owner || JSON.parse(options.body).lease !== owner) throw new Error('Stale capture stop');
