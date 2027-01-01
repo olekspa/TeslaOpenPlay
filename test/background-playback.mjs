@@ -159,6 +159,21 @@ try {
     await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + throttle + ')(' + split + ')' });
   }
   if (handoff) await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    // A replacement can fail its first hardware decode on Linux even
+    // though the original capture is already using a working decoder.
+    const NativeDecoder = window.VideoDecoder;
+    window.directDecoders = [];
+    window.VideoDecoder = class extends NativeDecoder {
+      configure(config) {
+        if (window.tailEnd) {
+          window.directDecoders.push(config.hardwareAcceleration);
+          if (config.hardwareAcceleration === 'prefer-hardware') {
+            throw new DOMException('Hardware unavailable during recovery', 'NotSupportedError');
+          }
+        }
+        super.configure(config);
+      }
+    };
     document.addEventListener('DOMContentLoaded', () => {
       const panel = document.querySelector('.player-panel');
       new MutationObserver(() => {
@@ -278,10 +293,11 @@ try {
     assert.equal(await js('window.openings'), handoff ? 2 : 1);
     assert.equal(await js('window.stops.length'), handoff ? 1 : 0);
     if (handoff) {
-      const timing = await js('({ tail: window.tailLength, junction: window.junction })');
+      const timing = await js('({ tail: window.tailLength, junction: window.junction, decoders: window.directDecoders })');
       console.log('Firefox to direct audio timing in seconds', timing);
       assert.equal(await js('window.playedDuringOpen'), true, 'keep capture running during the cold media read');
       assert.equal(await js('window.originalContext === window.output'), true);
+      assert.deepEqual(timing.decoders.slice(0, 2), ['prefer-hardware', 'no-preference']);
       assert.equal(await js('Boolean(window.lostPause)'), false, 'Pause must remain available while captured sound plays');
       assert.ok(timing.tail > 2 && timing.tail <= 2.500001, 'fixture must exercise the full capture tail');
       assert.ok(Math.abs(timing.junction) < 0.01, 'a gap or overlap at the recovery boundary');

@@ -342,9 +342,17 @@ export class CanvasPlayer {
       metrics.audioOutput = options.browserAudio ? 'Browser audio' : track ? 'Web Audio' : null;
       options.onPlaybackStage?.('buffering');
       const start = tail ? target : this.position;
-      const sink = video && new CanvasSink(video, { fit: 'contain', poolSize: 4, decoderOptions: { hardwareAcceleration } });
+      const videoSink = () => new CanvasSink(video, { fit: 'contain', poolSize: 4,
+        decoderOptions: { hardwareAcceleration: metrics.hardwareAcceleration } });
+      const sink = video && videoSink();
       const directVideo = sink && options.youtubeDirect && !options.live;
-      const frames = directVideo ? new YouTubeFrames(sink, videoOrigin, start) : sink?.canvases(videoOrigin + start);
+      const frames = directVideo ? new YouTubeFrames(sink, videoOrigin, start, error => {
+        if (generation !== this.generation || hardwareAcceleration !== 'prefer-hardware' ||
+            !videoDecoderErrors.has(error?.name)) return;
+        metrics.hardwareAcceleration = 'no-preference';
+        this.options = options = { ...this.options, useBrowserDecoderDefault: true };
+        return videoSink();
+      }) : sink?.canvases(videoOrigin + start);
       const decoded = track ? new AudioBufferSink(track).buffers(audioOrigin + start) : null;
       const audioBuffers = decoded && options.jellyfinHls && start > 0
         ? bufferJellyfinSeek(decoded, reads.signal, publicJellyfinReserve(options) || 4) : decoded;
@@ -598,7 +606,7 @@ export class CanvasPlayer {
       this.onTime(this.position, this.duration);
       this.onState('ended', true);
     } catch (error) {
-      if (generation === this.generation && hardwareAcceleration === 'prefer-hardware' &&
+      if (generation === this.generation && metrics.hardwareAcceleration === 'prefer-hardware' &&
           error === videoReadError && videoDecoderErrors.has(error?.name)) {
         const remaining = this.playing ? undefined : startupMs - (performance.now() - metrics.openedAt);
         if (remaining === undefined || remaining > 0) {

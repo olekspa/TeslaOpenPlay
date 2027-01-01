@@ -32,6 +32,41 @@ test('video recovery abandons a pending read and uses the audio position plus th
   assert.deepEqual(await frames.next(), { done: true });
 });
 
+test('hardware failure retries only video at the latest seek or next frame and never loops', async () => {
+  for (const phase of ['opening', 'playing', 'returning']) {
+    const calls = [];
+    const failed = new DOMException('Hardware decoder failed', 'EncodingError');
+    const sink = kind => ({
+      canvases(at) {
+        calls.push([kind, at]);
+        let first = true;
+        return {
+          async next() {
+            if (first && (kind === 'default' || phase === 'playing')) {
+              first = false;
+              return { value: { timestamp: at, duration: 0.25 }, done: false };
+            }
+            throw failed;
+          },
+          async return() {},
+        };
+      },
+    });
+    const frames = new YouTubeFrames(sink('hardware'), 2, 11, error => {
+      assert.equal(error, failed);
+      return sink('default');
+    });
+    if (phase === 'playing') await frames.next();
+    if (phase === 'returning') frames.restart(62);
+    const expected = phase === 'playing' ? 13.25 : phase === 'returning' ? 64 : 13;
+    assert.equal((await frames.next()).value.timestamp, expected);
+    assert.deepEqual(calls.at(-1), ['default', expected]);
+    await assert.rejects(frames.next(), failed);
+    assert.equal(calls.filter(([kind]) => kind === 'default').length, 1);
+    await frames.return();
+  }
+});
+
 test('a replacement read still surfaces a real error and can be closed once', async () => {
   let released = 0;
   const frames = new YouTubeFrames({
