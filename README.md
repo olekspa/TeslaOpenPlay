@@ -1,6 +1,6 @@
 # TeslaOpenPlay
 
-TeslaOpenPlay is a self-hosted, touch-friendly media browser for watching while parked. It brings YouTube search and Jellyfin browsing together in a web app that draws video on a canvas with WebCodecs and supports Web Audio playback.
+TeslaOpenPlay is a self-hosted, touch-friendly media browser for watching while "parked". It brings YouTube search and Jellyfin browsing together in a web app that draws video on a canvas with WebCodecs and supports Web Audio playback.
 
 In the expanded Jellyfin player, tap the picture to show the controls and select **Zoom · Fit**. Try **110%** or **120%** to reduce the black bars on a widescreen movie. Zoom crops the picture evenly around the center. Burned-in text near the edges may be cropped. OpenPlay’s separate text subtitle layer stays within the screen. Choose **Fit** to restore the full frame. Each new title starts at Fit.
 
